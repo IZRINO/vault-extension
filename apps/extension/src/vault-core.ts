@@ -10,14 +10,29 @@ const core = { WasmVaultEngine, wasm_create_prf_wrap, wasm_evaluate_password_str
 let initialized: Promise<typeof core> | undefined;
 
 export function loadVaultCore(): Promise<typeof core> {
-  initialized ??= WebAssembly.compileStreaming(fetch(coreUrl)).then(module => {
-    initSync({ module });
-    performance.mark('vault:wasm-loaded');
-    return core;
-  }).catch(error => {
-    initialized = undefined;
-    throw error;
-  });
+  if (!initialized) {
+    if (import.meta.env.WXT_WAKE_PROFILE === '1') performance.mark('vault:wake:wasm-fetch-start');
+    const response = fetch(coreUrl);
+    if (import.meta.env.WXT_WAKE_PROFILE === '1') {
+      void response.then(() => { performance.mark('vault:wake:wasm-headers'); }, () => undefined);
+    }
+    initialized = WebAssembly.compileStreaming(response).then(module => {
+      if (import.meta.env.WXT_WAKE_PROFILE === '1') performance.mark('vault:wake:wasm-compiled');
+      initSync({ module });
+      performance.mark('vault:wasm-loaded');
+      if (import.meta.env.WXT_WAKE_PROFILE === '1') {
+        const url = new URL(coreUrl, globalThis.location.href).href;
+        const resource = performance.getEntriesByName(url, 'resource').at(-1) as PerformanceResourceTiming | undefined;
+        if (resource && resource.responseEnd > 0) {
+          performance.mark('vault:wake:wasm-response-end', { startTime: resource.responseEnd });
+        }
+      }
+      return core;
+    }).catch(error => {
+      initialized = undefined;
+      throw error;
+    });
+  }
   return initialized;
 }
 

@@ -157,6 +157,7 @@ export interface VaultStatus {
   configured: boolean; unlocked: boolean; pinEnabled: boolean;
   prf?: { credentialId: number[]; salt: number[] };
   vaultId?: string; keyEpoch?: number; autoLockMinutes: number | null; changesSinceBackup: number;
+  localChangeCount?: number;
   localBackupConfirmedAt?: number;
   localBackupConfirmed?: true;
   remoteKeyUpdate?: boolean;

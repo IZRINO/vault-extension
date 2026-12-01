@@ -331,6 +331,22 @@ describe('WebDAV encrypted packs', () => {
     await expect(reader.download(version)).resolves.toEqual(uploaded);
   });
 
+  it('verifies an already published package when real sync encounters its version during publication', async () => {
+    const dav = server(), root = await genesisVersion();
+    await new PackTransport(cfg, {}, dav.fetcher).create(material, root, payload);
+    const version = await preparePackVersion({ id: 'b'.repeat(32), vaultId, parents: [root.id], createdAt: 2,
+      keyEpoch: 1 }, payload);
+    const writable = { ...cfg, writeVerified: true };
+    await new PackTransport(writable, {}, dav.fetcher).publish(material, version, payload);
+    const writer = new PackTransport(writable, {}, dav.fetcher), start = dav.requests.length;
+    await expect(writer.publish(material, version, payload, { verifyExistingPackage: true })).resolves.toMatchObject(version);
+    const packageName = `/dav/vault/packages/p_${version.id}.bin`;
+    expect(dav.requests.slice(start).filter(row => row.path === packageName)).toEqual([{ method: 'GET', path: packageName }]);
+    expect(writer.stats).toMatchObject({ packageDownloadBytes: payload.length, packageUploadBytes: 0 });
+    dav.files.delete(packageName);
+    await expect(writer.publish(material, version, payload, { verifyExistingPackage: true })).rejects.toBeInstanceOf(PackIntegrityError);
+  });
+
   it('finds wrapping material for the newest epoch without a package and rejects a forged version record', async () => {
     const dav = server(), genesis = await genesisVersion();
     const writer = new PackTransport(cfg, {}, dav.fetcher);

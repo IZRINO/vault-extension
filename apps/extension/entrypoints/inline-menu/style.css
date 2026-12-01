@@ -10,3 +10,4 @@ body { height: 100%; overflow: auto; background: var(--panel); }
 .inline-choice span { color: var(--ink-2); font-size: var(--t-s); }
 .inline-choice:hover { background: var(--well); }
 .inline-choice:disabled { opacity: .6; }
+.inline-selected { overflow-wrap: anywhere; }

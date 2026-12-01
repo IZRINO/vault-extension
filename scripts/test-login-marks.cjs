@@ -22,13 +22,24 @@ const markHost = '[data-vault-mark-picker]';
 const fillHost = '[data-vault-ui]';
 const nativeMenu = process.env.VAULT_NATIVE_MENU === '1';
 const label = '标记登录框';
+const nativeMarkLabel = '标记此登录框';
+const nativeField = 'Vault 标记测试输入框';
+const embeddedField = 'Vault 内嵌标记测试输入框';
+const embeddedNotice = '内嵌页面暂不支持标记登录框。请打开 Vault，在「当前网站」查看「填充诊断」。';
 
-async function fixture() {
+async function fixture(embeddedOrigin) {
   const server = http.createServer((request, response) => {
     const { pathname, searchParams } = new URL(request.url, 'http://localhost');
     const scenario = searchParams.get('scenario');
     const pass = `<input id="new-pin" name="new-pin" type="password" autocomplete="new-password"${scenario === 'hidden' ? ' hidden' : ''}>`;
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    if (pathname === '/embedded-mark' && embeddedOrigin) {
+      response.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>内嵌登录框标记测试</title>
+        <style>body{margin:24px;font:16px system-ui}iframe{display:block;width:min(100%,540px);height:410px;margin-top:12px}</style>
+        <label>顶层对照编号<input id="outer-badge" autocomplete="off"></label>
+        <iframe title="内嵌登录夹具" src="${embeddedOrigin}/embedded-input"></iframe></html>`);
+      return;
+    }
     if (pathname === '/steps') {
       response.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>同址分步登录</title>
         <style>body{margin:32px;font:16px system-ui}form{margin:16px 0}input{padding:6px}</style>
@@ -40,11 +51,12 @@ async function fixture() {
           .replaceChildren(document.querySelector('#second').content.cloneNode(true));</script></html>`);
       return;
     }
+    const fieldName = pathname === '/embedded-input' ? embeddedField : nativeField;
     response.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>登录框标记测试</title>
       <style>body{margin:32px;max-width:540px;color:#222;background:#fff;font:16px system-ui}
       label{display:grid;gap:3px;margin-block:10px}input{box-sizing:border-box;width:285px;padding:5px 8px;font:inherit}
       input[hidden]{display:none}</style><h1>合成登录表单</h1><form id="gate">
-      <label>通行编号<input id="badge" aria-label="Vault 标记测试输入框" name="badge" autocomplete="off"${scenario === 'hidden-user' ? ' hidden' : ''}></label>
+      <label>通行编号<input id="badge" aria-label="${fieldName}" name="badge" autocomplete="off"${scenario === 'hidden-user' ? ' hidden' : ''}></label>
       <label>暂存口令${pass}</label>
       ${scenario === 'duplicate' ? `<label>另一个口令${pass}</label>` : ''}
       <label>当班记录<input id="stamp" name="stamp" maxlength="8" autocomplete="off"></label>
@@ -93,31 +105,108 @@ async function withCurrentSite(context, page, id, action, expand = false) {
   }
 }
 
-async function openNativeMenu(context, page, profile) {
+async function openNativeMenu(context, worker, page, profile, documentTarget = page, fieldName = nativeField) {
   await page.bringToFront();
-  await page.locator('#badge').click();
-  await page.evaluate(() => {
+  await documentTarget.locator('#badge').click();
+  await documentTarget.evaluate(() => {
     document.addEventListener('contextmenu', event => {
       document.documentElement.dataset.fixtureContextMenu = `${event.isTrusted}:${event.target.id}`;
     }, { once: true });
   });
+  await worker.evaluate(({ tabUrl, fieldUrl }) => {
+    const events = [];
+    const listen = (info, tab) => {
+      if (info.menuItemId !== 'vault-mark') return;
+      events.push({
+        menuItemId: info.menuItemId, frameId: info.frameId ?? 0, editable: info.editable,
+        activeTab: tab?.active, tabMatches: tab?.url === tabUrl, pageMatches: info.pageUrl === tabUrl,
+        frameMatches: info.frameUrl == null ? undefined : info.frameUrl === fieldUrl,
+      });
+    };
+    globalThis.vaultFixtureNativeMark = { events, listen };
+    chrome.contextMenus.onClicked.addListener(listen);
+  }, { tabUrl: page.url(), fieldUrl: documentTarget.url() });
   const cdp = await context.browser().newBrowserCDPSession();
   try {
     const { processInfo } = await cdp.send('SystemInfo.getProcessInfo');
     const pid = processInfo.find(process => process.type === 'browser')?.id;
     assert(Number.isInteger(pid), 'The native menu must be restricted to the fixture browser');
     const options = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'test-native-mark-menu.ps1'),
-      '-BrowserPid', String(pid), '-FieldName', 'Vault 标记测试输入框',
-      '-ExtensionName', 'Vault · 本地密码库', '-ItemName', '标记此登录框', '-Profile', profile];
+      '-BrowserPid', String(pid), '-FieldName', fieldName,
+      '-ExtensionName', 'Vault · 本地密码库', '-ItemName', nativeMarkLabel, '-Profile', profile];
     let stdout;
     try {
       ({ stdout } = await promisify(execFile)('powershell.exe', options, { windowsHide: true, encoding: 'utf8', timeout: 12000 }));
     } catch (error) {
-      const observed = await page.evaluate(() => document.documentElement.dataset.fixtureContextMenu).catch(() => undefined);
+      const observed = await documentTarget.evaluate(() => document.documentElement.dataset.fixtureContextMenu).catch(() => undefined);
       throw new Error(`Native menu failed (page right-click: ${observed ?? 'not observed'}):\n${error.stderr || error.message}`);
     }
-    assert.equal(JSON.parse(stdout).item, '标记此登录框');
-  } finally { await cdp.detach(); }
+    const result = JSON.parse(stdout);
+    assert.equal(result.item, nativeMarkLabel);
+    assert.equal(await documentTarget.evaluate(() => document.documentElement.dataset.fixtureContextMenu), 'true:badge');
+    const observed = () => worker.evaluate(() => globalThis.vaultFixtureNativeMark?.events ?? []);
+    await expect.poll(observed, { message: `Browser received the native menu action (${result.activation})` }).toHaveLength(1);
+    const [event] = await observed();
+    console.log(`native marking action (${result.activation}): ${JSON.stringify(event)}`);
+    assert(documentTarget === page ? event.frameId === 0 : event.frameId > 0);
+    assert.equal(event.editable && event.activeTab && event.tabMatches && event.pageMatches, true);
+    assert.notEqual(event.frameMatches, false);
+  } finally {
+    await cdp.detach();
+    await worker.evaluate(() => {
+      const observer = globalThis.vaultFixtureNativeMark;
+      if (observer) chrome.contextMenus.onClicked.removeListener(observer.listen);
+      delete globalThis.vaultFixtureNativeMark;
+    }).catch(() => undefined);
+  }
+}
+
+async function checkEmbeddedNativeMenu(context, worker, page, cdp, vault, profile, primary, secondary) {
+  const childUrl = `${secondary.origin}/embedded-input`;
+  await page.goto(`${primary.origin}/embedded-mark`);
+  await expect.poll(() => Boolean(page.frame({ url: childUrl }))).toBe(true);
+  const child = page.frame({ url: childUrl });
+  const hasStoredMark = () => vault.evaluate(async () =>
+    Object.hasOwn(await chrome.storage.local.get('loginMarksSealed'), 'loginMarksSealed'));
+  assert.equal(await hasStoredMark(), false);
+  for (const target of [page, child]) {
+    await target.evaluate(() => {
+      const root = document.documentElement;
+      const noteWrite = () => { root.dataset.fixtureWrite = 'true'; };
+      for (const type of ['input', 'change', 'submit']) document.addEventListener(type, noteWrite, true);
+      new MutationObserver(records => {
+        for (const { addedNodes } of records) {
+          if ([...addedNodes].some(node => node instanceof Element && node.hasAttribute('data-vault-mark-picker'))) {
+            root.dataset.fixturePicker = 'true';
+          }
+        }
+      }).observe(root, { childList: true });
+    });
+  }
+  await openNativeMenu(context, worker, page, profile, child, embeddedField);
+  // The actual notice lives in a closed shadow root. Read the browser's AX tree for the clicked document.
+  const { frameTree } = await cdp.send('Page.getFrameTree');
+  const local = frameTree.childFrames?.find(({ frame }) => frame.url === childUrl);
+  const childSession = local ? undefined : await context.newCDPSession(child);
+  try {
+    await expect.poll(async () => {
+      const { nodes } = await (childSession ?? cdp).send('Accessibility.getFullAXTree', local ? { frameId: local.frame.id } : {});
+      return nodes.some(node => !node.ignored && node.name?.value === embeddedNotice);
+    }, { timeout: 4000, message: 'The native child-frame menu shows the Chinese diagnostic guidance' }).toBe(true);
+  } finally { await childSession?.detach(); }
+  for (const target of [page, child]) {
+    await expect(target.locator(markHost)).toHaveCount(0);
+    const observed = await target.evaluate(() => {
+      const { fixtureWrite, fixturePicker } = document.documentElement.dataset;
+      return {
+        write: !!fixtureWrite,
+        picker: !!fixturePicker,
+        populated: [...document.querySelectorAll('input')].some(input => input.value !== ''),
+      };
+    });
+    assert.deepEqual(observed, { write: false, picker: false, populated: false });
+  }
+  assert.equal(await hasStoredMark(), false);
 }
 
 async function checkSidePanel(context, page, vault, worker, id) {
@@ -254,12 +343,15 @@ async function run(name, primary, secondary, buildHash) {
     };
     if (nativeMenu) {
       stage('native context menu');
-      await openNativeMenu(context, page, profile);
+      await openNativeMenu(context, worker, page, profile);
       await expect(page.locator(markHost)).toBeVisible();
       await expect(page.locator('#badge')).toHaveValue('');
       await expect(page.locator('#new-pin')).toHaveValue('');
       await clickPicker('取消');
       await expect(page.locator(markHost)).toHaveCount(0);
+      stage('native context menu in an embedded frame');
+      await checkEmbeddedNativeMenu(context, worker, page, cdp, vault, profile, primary, secondary);
+      await page.goto(`${primary.origin}/gate`);
     }
     stage('cancel');
     await noMenu(page, '#new-pin');
@@ -369,7 +461,8 @@ async function run(name, primary, secondary, buildHash) {
       await expect(page.locator(markHost)).toHaveCount(0);
     }
     assert.deepEqual(errors, []);
-    const report = { browser: name, buildHash, nativeContextMenu: nativeMenu, nativeSidePanel: !headless,
+    const report = { browser: name, buildHash, nativeContextMenu: nativeMenu, nativeEmbeddedContextMenu: nativeMenu,
+      nativeSidePanel: !headless,
       popupEntry: true, noMatchGuidance: true, cancelledWithoutSaving: true, persistedAfterUnlockAndReload: true,
       selectedRoles: ['username', 'password', 'otp'], noAutofillBeforeUse: true, protectedFill: true,
       unmarkedFieldsUntouched: true, firstFocusAfterNavigation: true, ambiguityRejected: true, hiddenFallbackRejected: true,
@@ -388,15 +481,15 @@ async function run(name, primary, secondary, buildHash) {
 
 (async () => {
   const buildHash = await extensionBuildHash(extension);
-  const primary = await fixture();
-  let secondary;
+  const secondary = await fixture();
+  let primary;
   try {
-    secondary = await fixture();
+    primary = await fixture(secondary.origin);
     await fs.mkdir(output, { recursive: true });
     const requested = process.argv.slice(2);
     for (const name of requested.length ? requested : Object.keys(browsers)) await run(name, primary, secondary, buildHash);
   } finally {
-    primary.server.close();
-    secondary?.server.close();
+    primary?.server.close();
+    secondary.server.close();
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

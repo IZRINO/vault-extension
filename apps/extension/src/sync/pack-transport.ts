@@ -607,7 +607,8 @@ export class PackTransport {
     return true;
   }
 
-  async publish(material: Uint8Array, version: PackVersion, ciphertext: Uint8Array<ArrayBuffer>) {
+  async publish(material: Uint8Array, version: PackVersion, ciphertext: Uint8Array<ArrayBuffer>,
+    { verifyExistingPackage = false } = {}) {
     const mode = this.writeMode;
     if (!mode) throw new Error('网盘尚未通过整包写入验证，密码库目录仍只读。');
     if (!version.parents.length) throw malformed();
@@ -617,6 +618,7 @@ export class PackTransport {
     const existing = listing.versions.find(item => item.id === version.id);
     if (existing) {
       if (!sameVersion(existing, version)) throw untrusted();
+      if (verifyExistingPackage) await this.download(existing);
       return existing;
     }
     buildGraph(listing.root, [...listing.versions.slice(1), version], []);

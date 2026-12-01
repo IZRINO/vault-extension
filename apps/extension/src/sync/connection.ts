@@ -39,7 +39,7 @@ export interface DavTarget { vaultId: string; targetId: string }
 export type DavOutcome = 'failed' | 'empty' | 'confirm-deletion' | 'key-update' | 'waiting' | 'settled';
 interface DavProgress extends DavTarget {
   linked: boolean; writable: boolean; conflicts: number; pending: boolean; outcome?: DavOutcome; itemConflicts?: number;
-  lastSuccessAt?: number; cloudCopyAt?: number; writableSyncAt?: number;
+  lastSuccessAt?: number; cloudCopyAt?: number; writableSyncAt?: number; writableSyncChangeCount?: number;
 }
 type DavState = 'off' | 'blocked' | 'conflicts' | 'running' | 'failed' | 'waiting' | 'synced';
 export interface DavIndicator {
@@ -53,6 +53,7 @@ export interface DavIndicator {
   lastSuccessAt?: number;
   cloudCopyAt?: number;
   writableSyncAt?: number;
+  writableSyncChangeCount?: number;
 }
 
 async function davTarget(seal?: Seal): Promise<DavTarget | undefined> {
@@ -110,9 +111,9 @@ export async function davIndicator(running?: DavTarget, unlocked?: boolean): Pro
     unlocked = davSession?.vaultId === target.vaultId && (davSession.expiresAt === null || davSession.expiresAt > Date.now());
   }
   const progress = matchesTarget(target, state.webDavProgress) ? state.webDavProgress : undefined;
-  const { lastSuccessAt, cloudCopyAt, writableSyncAt, pending } = progress ?? {};
+  const { lastSuccessAt, cloudCopyAt, writableSyncAt, writableSyncChangeCount, pending } = progress ?? {};
   const result = (kind: DavState, action?: DavIndicator['action'], reason?: string): DavIndicator =>
-    ({ kind, label: labels[kind], action, reason, lastSuccessAt, cloudCopyAt, writableSyncAt, pending });
+    ({ kind, label: labels[kind], action, reason, lastSuccessAt, cloudCopyAt, writableSyncAt, writableSyncChangeCount, pending });
   const paused = pauseStatus(state);
   if (paused) return result('blocked', 'settings', pauseReasons[paused]);
   if (progress?.outcome === 'key-update') return result('blocked', 'settings', '请先验证网盘密码库的新主密码。');

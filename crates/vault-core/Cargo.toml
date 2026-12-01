@@ -6,6 +6,9 @@ edition = "2024"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+wake-profile = []
+
 [dependencies]
 wasm-bindgen.workspace = true
 zeroize.workspace = true

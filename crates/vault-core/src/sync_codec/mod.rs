@@ -1200,7 +1200,11 @@ pub fn open_snapshot(
 ) -> Result<VaultSnapshot, VaultError> {
     let env = SealedEnvelope::from_bytes(snap_bytes)?;
     let compressed = env.open_bucketed(keys.snap_key(), FileRole::Snap, expected_snapshot_id)?;
+    #[cfg(all(target_arch = "wasm32", feature = "wake-profile"))]
+    crate::wake_profile::mark("vault:rust-restore-snapshot-aead-done");
     let mut raw = Zeroizing::new(zstd_decompress_bounded(compressed.as_slice(), MAX_MSGPACK_BYTES)?);
+    #[cfg(all(target_arch = "wasm32", feature = "wake-profile"))]
+    crate::wake_profile::mark("vault:rust-restore-snapshot-decompress-done");
     // Authenticate the bytes actually stored. Re-encoding would invalidate older compact encodings.
     if raw.len() < 34 || raw[raw.len() - 34..raw.len() - 32] != [0xc4, 32] {
         return Err(mp_read_err());
@@ -1214,7 +1218,14 @@ pub fn open_snapshot(
         return Err(VaultError::CryptoAuthFailed);
     }
     raw[mac_start..].copy_from_slice(&recorded_mac);
-    MpReader::new(&raw).decode_object()
+    #[cfg(all(target_arch = "wasm32", feature = "wake-profile"))]
+    crate::wake_profile::mark("vault:rust-restore-snapshot-mac-done");
+    let snapshot = MpReader::new(&raw).decode_object();
+    #[cfg(all(target_arch = "wasm32", feature = "wake-profile"))]
+    if snapshot.is_ok() {
+        crate::wake_profile::mark("vault:rust-restore-snapshot-decode-done");
+    }
+    snapshot
 }
 
 pub fn export_vaultpack(

@@ -1,5 +1,5 @@
-import { useEffect, useId, useState } from 'react';
-import { autofillRequest, type MarkPage } from '../autofill-messages';
+import { useEffect, useId, useRef, useState } from 'react';
+import { autofillRequest, type FillDiagnosis, type MarkPage } from '../autofill-messages';
 import { SITE_FLAG_KEYS, type SiteFlags, type SiteRuleState } from '../autofill-settings';
 import { ChevronRight, ScanLine, Trash2 } from 'lucide-react';
 import { markKey, type LoginMark } from '../login-marks';
@@ -15,8 +15,20 @@ const labels: Record<keyof SiteFlags, string> = {
 };
 type SiteMark = { origin: string; marks: LoginMark[] };
 const markLabels = { username: '用户名', password: '密码', otp: '两步验证码' } as const;
+type Diagnosis = FillDiagnosis | { state: 'checking' };
+const diagnosisText: Record<Exclude<Diagnosis['state'], 'disabled'>, string> = {
+  checking: '正在检查当前网页…',
+  locked: '密码库已锁定。解锁后再检查。',
+  stale: '网页已变化。请重新检查。',
+  unavailable: '暂时无法检查这个网页。刷新网页后重试。',
+  embedded: '检测到内嵌页面，未检查其中的登录框。请核对来源，再在内嵌页面里选择凭证。',
+  'no-match': '当前网页没有匹配的登录凭证。可从上方新建，或核对同一登录服务的关联域名。',
+  'username-only': '只识别到账号框。如果还有密码步骤，进入后可以再次选择凭证。',
+  'no-form': '未识别到可用的登录框。若登录框已显示，可以手动标记。',
+  undetermined: '识别到了密码框，但未确认问题原因。回到网页重新点选；仍失败时可手动标记。',
+};
 
-export default function SiteSettings({ items }: { items?: ItemSummary[] }) {
+export default function SiteSettings({ items, onOpenDomains }: { items?: ItemSummary[]; onOpenDomains(): void }) {
   const { busy, work, fail, notify } = useOps();
   const dialogs = useDialogs();
   const heading = useId();
@@ -26,6 +38,10 @@ export default function SiteSettings({ items }: { items?: ItemSummary[] }) {
   const [scope, setScope] = useState<{ origin: string; rule: string }>();
   const [siteMark, setSiteMark] = useState<{ page: MarkPage; marks: LoginMark[] }>();
   const [selectedMarkId, setSelectedMarkId] = useState<string>();
+  const [checked, setChecked] = useState<{ page: MarkPage; result: Diagnosis }>();
+  const checking = useRef(0);
+  const checkButton = useRef<HTMLButtonElement>(null);
+  const options = useRef<HTMLDetailsElement>(null);
   useEffect(() => {
     let generation = 0;
     let tabId: number | undefined;
@@ -38,6 +54,7 @@ export default function SiteSettings({ items }: { items?: ItemSummary[] }) {
       }).catch(() => undefined);
     };
     const load = async () => {
+      checking.current++;
       const request = ++generation;
       const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
       if (request !== generation) return;
@@ -58,8 +75,13 @@ export default function SiteSettings({ items }: { items?: ItemSummary[] }) {
       refreshMarks(page);
     };
     const refresh = () => void load().catch(() => undefined);
-    const onUpdated = (id: number, change: { url?: string }) => {
-      if (id === tabId && change.url != null) refresh();
+    const onUpdated = (id: number, change: { url?: string; status?: string }) => {
+      if (id !== tabId) return;
+      if (change.status === 'loading') {
+        checking.current++;
+        setChecked(current => current && { page: current.page, result: { state: 'stale' } });
+      }
+      if (change.url != null) refresh();
     };
     const onChanged = (changes: Record<string, unknown>, area: string) => {
       if (area === 'local' && observedPage && Object.hasOwn(changes, 'loginMarksSealed')) refreshMarks(observedPage);
@@ -69,6 +91,7 @@ export default function SiteSettings({ items }: { items?: ItemSummary[] }) {
     browser.storage.onChanged.addListener(onChanged);
     refresh();
     return () => {
+      checking.current++;
       generation++;
       observedPage = undefined;
       browser.tabs.onActivated.removeListener(refresh);
@@ -103,14 +126,39 @@ export default function SiteSettings({ items }: { items?: ItemSummary[] }) {
     : undefined;
   const rule = wildcard?.rule ?? site.origin;
   const flags = wildcard?.flags ?? rules?.exact;
+  const diagnosis = checked?.page === site.page ? checked.result : checked ? { state: 'stale' } as const : undefined;
+  const highlightMarking = noMatch && diagnosis?.state !== 'no-match';
   const marks = siteMark?.page === site.page ? siteMark.marks : [];
   const mark = marks.find(mark => mark.id === selectedMarkId) ?? marks[0];
   const inherited = rules ? SITE_FLAG_KEYS.filter(key => rules.effective[key] && !rules.exact[key]) : [];
-  const update = (key: keyof SiteFlags, enabled: boolean) => void work(async () => {
-    await autofillRequest({ type: 'site', origin: rule, flags: { [key]: !enabled } });
+  const update = (key: keyof SiteFlags, enabled: boolean, target = rule) => void work(async () => {
+    await autofillRequest({ type: 'site', origin: target, flags: { [key]: !enabled } });
     const rules = await autofillRequest<SiteRuleState>({ type: 'site-rules', origin: site.origin });
     setSite(current => current?.page === site.page ? { ...current, rules } : current);
+    if (key === 'inlineDisabled') {
+      checking.current++;
+      setChecked(undefined);
+    }
   });
+  const check = () => {
+    if (busy || diagnosis?.state === 'checking') return;
+    const revision = ++checking.current;
+    setChecked({ page: site.page, result: { state: 'checking' } });
+    const { tabId, windowId } = site.page;
+    void autofillRequest<FillDiagnosis>({ type: 'diagnose', page: { tabId, windowId, origin: site.origin } })
+      .catch((): FillDiagnosis => ({ state: 'unavailable' })).then(result => {
+        if (checking.current === revision) setChecked({ page: site.page, result });
+      });
+  };
+  const viewRules = () => {
+    if (!options.current) return;
+    if (diagnosis?.state === 'disabled' && diagnosis.inherited) {
+      const restriction = rules?.wildcardRules.slice(0, -1).find(entry => entry.flags.inlineDisabled);
+      if (restriction) setScope({ origin: site.origin, rule: restriction.rule });
+    } else setScope(undefined);
+    options.current.open = true;
+    options.current.querySelector('summary')?.focus();
+  };
   const startMarking = (key?: string) => void work(async () => {
     await autofillRequest({ type: 'mark-start', key, page: site.page });
     notify('已在当前网页打开标记。');
@@ -128,11 +176,31 @@ export default function SiteSettings({ items }: { items?: ItemSummary[] }) {
         <h2 id={heading}>当前网站</h2>
         <p className="hint">{site.host}</p>
       </div>
-      <button type="button" className={noMatch ? 'btn btn-primary' : 'btn'} disabled={busy}
-        aria-describedby={noMatch ? helper : undefined} onClick={() => startMarking()}><Ico of={ScanLine} />标记登录框</button>
+      <button type="button" className={highlightMarking ? 'btn btn-primary' : 'btn'} disabled={busy}
+        aria-describedby={highlightMarking ? helper : undefined} onClick={() => startMarking()}><Ico of={ScanLine} />标记登录框</button>
     </div>
-    {noMatch && <p className="hint" id={helper}>识别不到登录框？在网页上点选输入框。</p>}
-    {(rules || mark) && <details className="fold site-options">
+    {highlightMarking && <p className="hint" id={helper}>识别不到登录框？在网页上点选输入框。</p>}
+    <details className="fold site-options" onToggle={event => {
+      if (event.currentTarget.open) check();
+    }}>
+      <summary>填充诊断<Ico of={ChevronRight} /></summary>
+      <div className="fold-body">
+        <button type="button" className="btn" ref={checkButton} aria-disabled={busy || diagnosis?.state === 'checking'} onClick={check}>检查当前网页</button>
+        <div className="hint" role="status">{diagnosis && (diagnosis.state === 'disabled'
+          ? diagnosis.inherited ? '子域规则关闭了此网页的填充图标。' : '此网站已关闭填充图标。'
+          : diagnosisText[diagnosis.state])}</div>
+        {diagnosis?.state === 'disabled' && (diagnosis.inherited
+          ? <button type="button" className="btn" disabled={busy || !rules} onClick={viewRules}>查看网站规则</button>
+          : <button type="button" className="btn" disabled={busy} onClick={() => {
+            checkButton.current?.focus();
+            update('inlineDisabled', true, site.origin);
+          }}>开启填充图标</button>)}
+        {diagnosis?.state === 'no-match' && <button type="button" className="btn" disabled={busy} onClick={onOpenDomains}>查看关联域名</button>}
+        {(diagnosis?.state === 'no-form' || diagnosis?.state === 'undetermined') &&
+          <button type="button" className="btn" disabled={busy} onClick={() => startMarking()}><Ico of={ScanLine} />去标记登录框</button>}
+      </div>
+    </details>
+    {(rules || mark) && <details className="fold site-options" ref={options}>
       <summary>网站设置<Ico of={ChevronRight} /></summary>
       <div className="fold-body">
         {rules && rules.wildcardRules.length > 0 && <SelectField label="设置范围" value={rule} disabled={busy}

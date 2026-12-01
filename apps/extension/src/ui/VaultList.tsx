@@ -43,9 +43,11 @@ export default function VaultList({ items, query, filter, status, sync, setFilte
   const filterName = filters.find(entry => entry.id === filter)?.label;
   const trash = filter === 'trash' ? (items ?? []).filter(item => item.trashed) : [];
   const now = Date.now();
-  const { changesSinceBackup, localBackupConfirmed, localBackupConfirmedAt } = status;
-  const backupAlert = !sync?.writableSyncAt &&
-    (changesSinceBackup >= 10 || (!!sync && sync.kind !== 'off' && !localBackupConfirmed));
+  const { localChangeCount, changesSinceBackup, localBackupConfirmed, localBackupConfirmedAt } = status;
+  const syncedThrough = sync?.writableSyncChangeCount;
+  const uncovered = localChangeCount !== undefined && syncedThrough !== undefined && syncedThrough >= 0 && syncedThrough <= localChangeCount
+    ? Math.min(changesSinceBackup, localChangeCount - syncedThrough) : changesSinceBackup;
+  const backupAlert = uncovered >= 10 || (!!sync && sync.kind !== 'off' && !sync.writableSyncAt && !localBackupConfirmed);
   return <div className="view">
     <div className="toolbar">
       <div className="chips" role="group" aria-label="分类筛选">
@@ -55,8 +57,8 @@ export default function VaultList({ items, query, filter, status, sync, setFilte
     </div>
     {backupAlert && filter !== 'trash' && <div className="banner banner-warn">
       <Ico of={TriangleAlert} />
-      <div className="grow"><strong>{localBackupConfirmed ? '最近改动尚未备份' : '尚未备份'}</strong><p>{changesSinceBackup >= 10
-        ? `已有 ${changesSinceBackup} 处改动未存入本地备份。`
+      <div className="grow"><strong>{localBackupConfirmed || sync?.writableSyncAt ? '最近改动尚未备份' : '尚未备份'}</strong><p>{uncovered >= 10
+        ? `已有 ${uncovered} 处改动既未同步，也未存入本地备份。`
         : sync?.cloudCopyAt ? '当前网盘已确认有密文副本。请再保存一份本地加密备份。'
           : '当前连接还未完成可写同步。请保存一份本地加密备份。'}</p></div>
       <button type="button" className="btn btn-s" onClick={backup}>去备份</button>

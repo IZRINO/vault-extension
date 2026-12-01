@@ -400,9 +400,11 @@ const fixtureId = (n: number) => `${n.toString(16).padStart(14, '0')}_09abcd11_$
 const fixtureNote = (length: number) => createHash('shake256', { outputLength: length }).update('synthetic note').digest('base64');
 const sync = (local: Side, request: typeof fetch, extras: {
   write?: boolean; idle?: boolean; signal?: AbortSignal; force?: boolean; verifyRemote?: boolean;
+  observeData?: () => void;
 } = {}) =>
   runDavSync({ ...config, writeVerified: extras.write ?? true }, {
     ...local, forceHead: !!extras.force, verifyRemote: extras.verifyRemote,
+    observeData: extras.observeData,
     compactWhenIdle: !!extras.idle, context: { signal: extras.signal }, authorize: async () => false,
     commit: async (anchor, files, consume, clock) => {
       local.anchor = structuredClone(anchor); local.files = structuredClone(files);
@@ -722,7 +724,12 @@ describe('WebDAV sync with the real Wasm codec', () => {
       before.appliedHead, before.appliedSnap, editor.files.head, editor.files.snap, fixtureId(Date.now()), crypto.randomUUID());
     expect(delta.length).toBeGreaterThan(4 * 1024 * 1024);
     expect(delta.length).toBeLessThan(8 * 1024 * 1024);
-    for (let retry = 0; retry < 2 && editor.pending; retry++) await sync(editor, dav.fetcher);
+    await expect(sync(editor, dav.fetcher)).resolves.toEqual({ kind: 'deferred', pending: true });
+    expect(editor.anchor.outbox).toBeDefined();
+    const confirmed = vi.fn(), start = dav.requests.length;
+    await expect(sync(editor, dav.fetcher, { observeData: confirmed })).resolves.toEqual({ kind: 'synced', pending: false });
+    expect(confirmed).toHaveBeenCalled();
+    expect(dav.requests.slice(start)).toContainEqual(expect.objectContaining({ method: 'GET', path: expect.stringMatching(/\/snap_/) }));
     expect(editor.pending).toBe(false);
     expect(records(await open())).toEqual(records(editor));
   });

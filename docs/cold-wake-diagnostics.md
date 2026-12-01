@@ -8,6 +8,90 @@
 
 [同机五方向、160 次测量](cold-start-five-directions-2026-11-21.md)中，复测原版首屏中位数为 Edge 384.06 ms、Helium 389.60 ms；领先方案分别只快 1.02 ms 和 0.39 ms，两轮快慢方向均反转。保留当前生产包，不合入实验方案。下文保留当时的目标和实测结果。
 
+## Wave 2
+
+2026-12-01，在 Windows 解锁桌面上，Edge `158.0.4370.45` 和 Helium `158.0.8127.88` 分别用独立测试配置加载[同一候选 ZIP](wave-2/delivery.md)的解压树 `7cfce970d9343b3f16f6f6306515beb9f4db5f937715851e3f6be955a231c944`。单条目和 1,000 条合成库每端各 10 个样本。每次确认 Worker 已停，以 CDP 触发原生工具栏动作。恢复计时从 Worker 的 `performance.timeOrigin` 开始，到认证后的会话装入并记录 `vault:session-restored` 结束。原生 Popup 从工具栏动作计到密码库列表 DOM 就绪。
+
+| 合成库 | 浏览器 | 会话恢复最短 / 中位数 / 最长（ms） | 原生 Popup 列表中位数（ms） |
+| --- | --- | ---: | ---: |
+| 1 条 | Edge | 73.10 / 92.75 / 115.80 | 495.94 |
+| 1 条 | Helium | 65.70 / 67.60 / 90.40 | 445.43 |
+| 1,000 条 | Edge | 82.50 / 103.80 / 116.00 | 506.51 |
+| 1,000 条 | Helium | 79.40 / 85.35 / 121.40 | 502.70 |
+
+40 个样本均超过 `<5 ms`。单条目和千条复跑均保存 JSON 后因性能断言退出 `1`。千条首轮在等待 Worker 停止时超时，未采成该轮报告。千条复跑在实际扩展标签页另通过分页、屏外焦点、全库搜索和 Enter 打开条目。Wave 1 的 56.25 / 50.85 ms 来自另一构建和另一批样本，无法从两次读数分离代码、浏览器和系统负载的影响。
+
+### 分段测量
+
+独立插桩构建的解压树为 `43e4a74ec199451a954ed75a1c5f886c798ad7fb0f775f06ae84b6a2aef5dca7`，核心 WASM 254,334 B。下表为该构建每格 10 个样本的中位数，单位为 ms。存储读与 WASM 加载并行，各行的中位数不能相加还原总耗时。
+
+| 测点 | Edge 1 条 | Helium 1 条 | Edge 1,000 条 | Helium 1,000 条 |
+| --- | ---: | ---: | ---: | ---: |
+| 工具栏动作 → Popup 导航 | 22.63 | 17.51 | 21.65 | 17.43 |
+| Popup 导航 → 发出 `open` | 302.05 | 291.15 | 265.25 | 326.45 |
+| Popup 发出 `open` → 后台收到 `open` | 73.55 | 60.50 | 80.15 | 59.40 |
+| Worker 时间原点 → Vault 后台入口 | 25.85 | 25.20 | 25.55 | 24.55 |
+| `storage.local/session` 设为 `TRUSTED_CONTEXTS` | 36.70 | 26.95 | 47.50 | 29.30 |
+| 读取 `storage.session` | 14.30 | 4.25 | 18.10 | 4.65 |
+| 读取本机设置 `storage.local` | 16.55 | 8.30 | 21.20 | 8.20 |
+| 读取 IndexedDB 加密库 | 17.80 | 8.40 | 19.40 | 8.85 |
+| 查询系统锁屏状态 `idle.queryState` | 1.90 | 1.15 | 5.90 | 1.25 |
+| WASM 请求 → 响应头可用 | 16.25 | 7.15 | 14.55 | 6.60 |
+| WASM 响应头可用 → 流式编译完成 | 3.65 | 3.20 | 3.50 | 3.75 |
+| WASM 编译完成 → `initSync` 返回（实例化及其封装） | 0.50 | 0.40 | 0.50 | 0.35 |
+| WASM 加载与存储读取、锁屏查询重叠 | 17.05 | 7.95 | 17.30 | 8.30 |
+| 并行准备开始 → 以上输入与 WASM 就绪 | 18.70 | 8.95 | 23.95 | 8.90 |
+| 恢复调用 → 完成（含跨 JS/WASM 边界） | 4.80 | 4.15 | 16.85 | 15.90 |
+| └ 会话包装解开并认证 | 1.10 | 0.95 | 1.10 | 0.90 |
+| └ 库头解析、密钥派生与一致性校验 | 2.20 | 1.90 | 2.15 | 1.95 |
+| └ 快照 AEAD 解密及认证 | 0.00 | 0.00 | 3.10 | 3.00 |
+| └ Zstd 解压 | 0.00 | 0.00 | 2.60 | 2.65 |
+| └ 状态 MAC | 0.60 | 0.50 | 4.40 | 4.20 |
+| └ MessagePack 解码 | 0.30 | 0.20 | 2.20 | 2.15 |
+| └ 快照与会话校验 | 0.00 | 0.00 | 0.70 | 0.60 |
+| Worker 时间原点 → 会话恢复完成 | 88.45 | 74.25 | 120.80 | 84.95 |
+| 恢复完成 → `open` 响应准备完毕 | 3.65 | 11.45 | 11.45 | 13.40 |
+| Popup 开始应用响应 → 列表 DOM 提交 | 54.65 | 58.00 | 89.75 | 93.80 |
+
+`open` 跨进程的时段覆盖了部分 Worker 启动及消息调度。响应头到流式编译完成包含剩余的本地资源读取、编译及调度。两端均未取得该资源的 `responseEnd`，报告将响应体结束及独立编译尾段记为 `null`。夹具没有进入旧记录的远端锚点回查。`0.00` 表示该时段的中位数未跨过时钟分辨率。分段构建与候选包分别取样，插桩成本未经交错对照。
+
+### 两个待决方案
+
+1. **沿用现行指标，先测可达到的下限。** 用同机同浏览器、相同受信存储和 Worker 冷开动作做最小对照，再与生产候选交错采样，分离浏览器启动、存储授权及 I/O。只有最小路径确认有足够余量，才值得试验减少必要的 I/O 或认证、解压和解码开销，最后仍以生产候选的逐样本 `<5 ms` 签收。当前插桩中后台入口最短也是 24.00 ms，生产千条恢复调用最短为 15.60 ms，旧的最小 Worker 对照读齐存储最短为 6.50 ms。现有架构和机器上，局部 WASM 优化看不出能达标。
+2. **提议用 ADR 拆分性能指标。** 保留生产包的 Worker 冷恢复与 Popup 可操作时间，分别按浏览器和单条、千条汇报中位数、尾部和最长值。将恢复计算单列为 `vault:restore-compute-start` → `vault:session-restored`，覆盖首次真实调用、跨边界拷贝和完整认证。若维护者仍希望保留 `<5 ms` 的内核目标，先明确它用于固定单条夹具，仍按样本验收，千条另设预算。先用至少两批独立样本建立冷恢复及千条预算，再由维护者确认阈值和通过规则。锁库、超时、完整认证、无预热和列表可操作性仍作独立的硬性校验。单条恢复计算在诊断包中最慢 5.10 / 6.10 ms，目前也不能报为通过。
+
+本轮保留逐样本 `<5 ms` 断言及其起点。两种方案均待维护者决定。
+
+### Wave 2 复现与报告
+
+从仓库根目录构建，保留已生成的其他 WASM 包。诊断构建生成独立的核心和扩展目录。
+
+```powershell
+$env:VAULT_WAKE_PROFILE_DIR = Join-Path (Get-Location).Path 'test-results/wake-profile-local'
+$coreOut = Join-Path $env:VAULT_WAKE_PROFILE_DIR 'core'
+wasm-pack build crates/vault-core --target web --release --out-dir $coreOut -- --features wake-profile
+if ($LASTEXITCODE -ne 0) { throw "Diagnostic WASM build failed: $LASTEXITCODE" }
+$env:WXT_WAKE_PROFILE = '1'
+$config = (Resolve-Path -LiteralPath 'scripts/test-wakeup-profile.wxt.ts').Path
+pnpm --filter ./apps/extension build --config $config
+if ($LASTEXITCODE -ne 0) { throw "Diagnostic extension build failed: $LASTEXITCODE" }
+$env:VAULT_EXTENSION_PATH = Join-Path $env:VAULT_WAKE_PROFILE_DIR 'dist/chrome-mv3'
+$env:VAULT_WAKE_PROFILE = '1'
+$env:VAULT_WAKE_SAMPLES = '10'
+$env:VAULT_WAKE_ITEMS = '1000'
+$env:VAULT_WAKE_REPORT_LABEL = 'local-profile'
+node scripts/test-wakeup.cjs
+```
+
+单条库设 `VAULT_WAKE_ITEMS=1`。测生产包时使 `VAULT_WAKE_PROFILE` 未设置，将 `VAULT_EXTENSION_PATH` 指向冻结的解压树，给报告单独标签。在解锁桌面上串行运行原生测试。
+
+| 本机 `test-results/` 下的报告 | 构建与库大小 |
+| --- | --- |
+| `wakeup.wave2-final-7cfce970.json` | 候选，1 条 |
+| `wakeup-1000.wave2-final-retry-7cfce970.json` | 候选，1,000 条 |
+| `wakeup.wave2-profile-43e4a74e.json` | 独立插桩，1 条 |
+| `wakeup-1000.wave2-profile-43e4a74e.json` | 独立插桩，1,000 条 |
+
 ## Ente 候选包同包复测
 
 同一生产 ZIP `5a759f049e22`，解压树 SHA-256 `be27de5e5c29ca0b7265b4ed14fdef64dc70df75fe1096c69d627cf094f6c021`。Edge `158.0.4370.33`、Helium `157.0.8103.78` 各 10 次，每库 1,000 条合成凭证，使用解锁会话、停 Worker 后触发原生工具栏，同一计时口径。

@@ -27,10 +27,14 @@ export default defineBackground(() => {
   });
   const autofill = new AutofillController(vault);
   const passkeys = new PasskeyController(vault);
+  if (import.meta.env.WXT_WAKE_PROFILE === '1') performance.mark('vault:wake:storage-access-start');
   const ready = Promise.all([
     browser.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }),
     browser.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }),
   ]);
+  if (import.meta.env.WXT_WAKE_PROFILE === '1') {
+    void ready.then(() => { performance.mark('vault:wake:storage-access-ready'); }, () => undefined);
+  }
   void ready.then(restoreDavBadge).catch(() => undefined);
   void ready.then(restoreClipboardAlarm).catch(() => undefined);
   let focusRevision = 0;
@@ -79,7 +83,8 @@ export default defineBackground(() => {
   };
   browser.runtime.onConnect.addListener(port => {
     if (port.name === PASSKEY_PORT) passkeys.connect(port);
-    if (port.name.startsWith(LOCKED_FILL_PORT + ':') && port.sender) {
+    if (port.name.startsWith(LOCKED_FILL_PORT + ':')) {
+      if (!port.sender || !isVaultPage(port.sender, browser.runtime.id)) { port.disconnect(); return; }
       const [, windowId, token] = port.name.split(':');
       if (token) autofill.watchLocked(token, Number(windowId), port.sender, port);
     }
@@ -117,7 +122,10 @@ export default defineBackground(() => {
     }
     // The trusted open request can start compiling the static binary while storage access
     // levels are being applied. Vault/session reads still wait for that protection.
-    if (message.type === 'open') void loadVaultCore().catch(() => undefined);
+    if (message.type === 'open') {
+      if (import.meta.env.WXT_WAKE_PROFILE === '1') performance.mark('vault:wake:open-received');
+      void loadVaultCore().catch(() => undefined);
+    }
     const handle = ready.then(() => vault.handle(message as VaultMessage));
     const isMigrationInput = message.type === 'preview-migration' || message.type === 'import-migration' || message.type === 'csv-headers'
       || message.type === 'preview-auth-backup' || message.type === 'import-auth-backup';
@@ -142,6 +150,7 @@ export default defineBackground(() => {
           autofill.clear();
           notifyAutofill('settings-changed');
         }
+        if (import.meta.env.WXT_WAKE_PROFILE === '1' && message.type === 'open') performance.mark('vault:wake:open-respond');
         respond({ ok: true, value });
       },
       error => respond({ ok: false, error: typeof error === 'string' ? error : error.message || '操作失败。' }),
@@ -183,10 +192,17 @@ export default defineBackground(() => {
   browser.contextMenus.onClicked.addListener((info, tab) => {
     if (info.menuItemId === 'vault-fill' && tab?.id != null) void browser.tabs.sendMessage(tab.id,
       { target: 'vault-fill', type: 'open', reason: 'context-menu' }, { frameId: info.frameId ?? 0 }).catch(() => undefined);
-    if (info.menuItemId === 'vault-mark' && info.editable && (info.frameId ?? 0) === 0 &&
-        info.pageUrl && (info.frameUrl == null || info.frameUrl === info.pageUrl) && tab?.id != null &&
-        tab.active && tab.url === info.pageUrl) {
-      void autofill.marking.startSelection(tab.id, info.pageUrl, tab.windowId, undefined, ready).catch(() => undefined);
+    if (info.menuItemId !== 'vault-mark' || !info.editable || !info.pageUrl || tab?.id == null ||
+        !tab.active || tab.url !== info.pageUrl) return;
+    const tabId = tab.id, frameId = info.frameId ?? 0;
+    if (frameId > 0) {
+      void browser.tabs.get(tabId).then(current => {
+        if (!current.active || current.windowId !== tab.windowId || current.url !== info.pageUrl) return;
+        return browser.tabs.sendMessage(tabId, { target: 'vault-fill', type: 'notice',
+          text: '内嵌页面暂不支持标记登录框。请打开 Vault，在「当前网站」查看「填充诊断」。' }, { frameId });
+      }).catch(() => undefined);
+    } else if (frameId === 0 && (info.frameUrl == null || info.frameUrl === info.pageUrl)) {
+      void autofill.marking.startSelection(tabId, info.pageUrl, tab.windowId, undefined, ready).catch(() => undefined);
     }
   });
   browser.tabs.onActivated.addListener(({ tabId, windowId }) => autofill.marking.selected(tabId, windowId));

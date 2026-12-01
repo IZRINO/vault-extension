@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import init, * as wasm from '../../../crates/vault-core/pkg/vault_core.js';
 import initCsv, { wasm_parse_browser_csv, wasm_csv_headers, wasm_parse_mapped_csv, wasm_export_login_csv,
@@ -10,7 +11,9 @@ import initAudit, { wasm_audit_snapshot } from '../../../crates/vault-audit/pkg/
 import initOtp, { wasm_otp_at, wasm_totp_at, wasm_validate_totp } from '../../../crates/vault-otp/pkg/vault_otp.js';
 import initPreferences, { wasm_open_preferences, wasm_seal_preferences, wasm_open_webdav, wasm_seal_webdav,
   wasm_sign_authorization, wasm_verify_authorization, wasm_sync_pack_material, wasm_sync_pack_record_sign } from '../../../crates/vault-preferences/pkg/vault_preferences.js';
-import { wasm_sync_authenticate_head, wasm_sync_create_genesis, wasm_sync_verify_snapshot } from '../../../crates/vault-sync/pkg/vault_sync.js';
+import { wasm_sync_authenticate_head, wasm_sync_compact, wasm_sync_create_genesis, wasm_sync_pack_inspect, wasm_sync_pack_restore,
+  wasm_sync_replay, wasm_sync_restore_content, wasm_sync_verify_snapshot, wasm_sync_write_guard,
+  type Replayed } from '../../../crates/vault-sync/pkg/vault_sync.js';
 import initSync, { wasm_make_local_wal, wasm_sync_conflicts, wasm_sync_devices, wasm_sync_device_change, wasm_sync_guard_staged, wasm_sync_import_pack,
   wasm_sync_pack_edit, wasm_sync_pack_merge, wasm_sync_verify_recovery, wasm_verify_local_wal } from '../../../crates/vault-sync/pkg/vault_sync.js';
 import { prepareBrowserCsv } from './browser-csv';
@@ -20,13 +23,14 @@ import { saveDavConnection, saveDavProgress, savedDavTarget } from './sync/conne
 import { preparePackVersion } from './sync/pack-transport';
 import { openPackContent } from './sync/pack-content';
 import { savePackSetup } from './vault-storage';
-import { webDavConfig } from './sync/webdav';
+import { webDavConfig, type WebDavInput } from './sync/webdav';
 import { VaultController } from './vault-controller';
 import { AutofillController } from './autofill-controller';
 import { markKey, markSetKey, type LoginMark, type MarkDraft } from './login-marks';
 import { offscreen } from './bridge';
 import { zip } from './test-fixtures/zip';
-import type { AuthBackupPreview, BackupExport, BrowserCsvPreview, EntePreview, HotpCode, ItemDetailData, MigrationPreview, VaultPackPreview, VaultStatus, VaultItem, ItemSummary, VaultMessage } from './vault-messages';
+import type { AuthBackupPreview, BackupExport, BrowserCsvPreview, EntePreview, HotpCode, ItemDetailData, MigrationPreview,
+  SyncRestorePreview, VaultPackPreview, VaultStatus, VaultItem, ItemSummary, VaultMessage } from './vault-messages';
 import type { JournalCommit, LocalSettings, RemoteAnchor, SessionState, VaultFiles } from './vault-storage';
 
 const state = vi.hoisted(() => ({ files: undefined as VaultFiles | undefined, session: undefined as SessionState | undefined,
@@ -37,6 +41,7 @@ const state = vi.hoisted(() => ({ files: undefined as VaultFiles | undefined, se
   pauseSessionClear: undefined as Promise<void> | undefined, idleState: 'active' as 'active' | 'locked',
   failSave: false, pendingWal: [] as JournalCommit[], legacy: false, local: {} as Record<string, unknown>,
   packAnchor: undefined as RemoteAnchor | undefined,
+  afterAnchorSave: undefined as ((anchor: RemoteAnchor) => void) | undefined,
   packClock: undefined as JournalCommit['state'] | undefined,
   observedKeyUpdate: undefined as { observedHead: Uint8Array; observedKeyEpoch: number } | undefined,
   remoteVaultId: undefined as string | undefined, remotePoll: undefined as Pick<RemoteAnchor, 'endpoint' | 'objects' | 'checkedAt'> | undefined }));
@@ -44,6 +49,7 @@ vi.mock('./vault-storage', () => ({
   loadVaultFiles: async () => structuredClone(state.files),
   loadPackSetup: async () => undefined,
   savePackSetup: vi.fn(),
+  clearPackSetup: vi.fn(),
   loadRemoteAnchor: async (vaultId: string) => structuredClone(state.packAnchor ?? state.observedKeyUpdate ??
     (state.remoteVaultId === vaultId ? { vaultId, ...state.remotePoll } : undefined)),
   loadJournal: async () => ({ clock: structuredClone(state.packClock ?? state.pendingWal.at(-1)?.state), legacy: state.legacy }),
@@ -53,6 +59,7 @@ vi.mock('./vault-storage', () => ({
     state.packAnchor = structuredClone(anchor);
     state.files = structuredClone(files);
     if (clock) state.packClock = structuredClone(clock);
+    state.afterAnchorSave?.(anchor);
   },
   saveVaultFiles: async (files: VaultFiles, change?: JournalCommit) => {
     if (state.failSave) throw new Error('Test disk write failed');
@@ -88,9 +95,23 @@ vi.mock('./bridge', () => ({
           history: Array.from({ length: 5 }, (_, index) => head.history_id(index)).filter(Boolean) };
       } finally { head.free(); }
     }
-    if (operation === 'sync:genesis') {
-      const genesis = wasm_sync_create_genesis(...args as Parameters<typeof wasm_sync_create_genesis>);
+    if (operation === 'sync:genesis' || operation === 'sync:compact') {
+      const genesis = operation === 'sync:genesis' ? wasm_sync_create_genesis(...args as Parameters<typeof wasm_sync_create_genesis>) :
+        wasm_sync_compact(...args as Parameters<typeof wasm_sync_compact>);
       try { return { head: Array.from(genesis.head), snap: Array.from(genesis.snap) }; } finally { genesis.free(); }
+    }
+    if (operation === 'sync:replay') return syncReplay(wasm_sync_replay(...args as Parameters<typeof wasm_sync_replay>));
+    if (operation === 'sync:restore-content') return syncReplay(wasm_sync_restore_content(...args as Parameters<typeof wasm_sync_restore_content>));
+    if (operation === 'sync:pack-merge') return syncReplay(wasm_sync_pack_merge(...args as Parameters<typeof wasm_sync_pack_merge>));
+    if (operation === 'sync:pack-restore') return syncReplay(wasm_sync_pack_restore(...args as Parameters<typeof wasm_sync_pack_restore>));
+    if (operation === 'sync:pack-inspect') {
+      const result = wasm_sync_pack_inspect(...args as Parameters<typeof wasm_sync_pack_inspect>);
+      try { return { count: result.count, conflictCount: result.conflict_count, draftCount: result.draft_count }; } finally { result.free(); }
+    }
+    if (operation === 'sync:write-guard') {
+      const guard = wasm_sync_write_guard(...args as Parameters<typeof wasm_sync_write_guard>);
+      try { return { stamp: guard.stamp, before: guard.before, after: guard.after, removed: guard.removed, blocked: guard.blocked }; }
+      finally { guard.free(); }
     }
     if (operation === 'sync:local-wal') return Array.from(wasm_make_local_wal(...args as Parameters<typeof wasm_make_local_wal>));
     if (operation === 'sync:verify-recovery') return wasm_sync_verify_recovery(...args as Parameters<typeof wasm_sync_verify_recovery>);
@@ -159,6 +180,14 @@ vi.mock('./bridge', () => ({
     return result;
   },
 }));
+function syncReplay(result: Replayed) {
+  const ids = (value: string) => value ? value.split('\n') : [];
+  try {
+    return { head: Array.from(result.head), snap: Array.from(result.snap), count: result.count, hlc: result.hlc,
+      included: ids(result.included), conflicts: Array.from(result.conflicts), conflictCount: result.conflict_count,
+      draftCount: result.draft_count, receipts: Array.from(result.receipts), compacted: ids(result.compacted) };
+  } finally { result.free(); }
+}
 const password = 'Correct-Master-Password#2026';
 const proof = { method: 'master' as const, secret: password };
 const record = (title = 'MyUniqueTestSecret_9981', requireReprompt = false): VaultItem => ({
@@ -198,9 +227,12 @@ beforeEach(() => {
   state.remoteVaultId = undefined;
   state.remotePoll = undefined;
   state.packAnchor = undefined;
+  state.afterAnchorSave = undefined;
   state.packClock = undefined;
   state.settings = { autoLockMinutes: 15, pinFailures: 0 };
-  vi.stubGlobal('browser', { alarms: { get: async () => undefined, create: vi.fn(), clear: vi.fn() }, runtime: { sendMessage: async () => undefined },
+  vi.stubGlobal('browser', { alarms: { get: async () => undefined, create: vi.fn(), clear: vi.fn() },
+    runtime: { sendMessage: async () => undefined, getManifest: () => ({ version: '0.2.1' }),
+      getPlatformInfo: async () => ({ os: 'win', arch: 'x86-64' }) },
     idle: { queryState: async () => state.idleState },
     storage: { session: { get: async () => ({}), set: vi.fn() }, local: {
       get: async () => structuredClone(state.local),
@@ -215,6 +247,10 @@ afterEach(() => {
 async function unlocked() { const controller = new VaultController(); await controller.handle({ type: 'unlock', password }); return controller; }
 
 const packInput = { provider: 'custom', base: 'https://dav.example.test/', folder: 'pack', username: 'fixture', password: 'fixture' } as const;
+const { webdavFixture } = createRequire(import.meta.url)('../../../scripts/webdav-fixture.cjs') as {
+  webdavFixture(): Promise<{ config: WebDavInput; objects: Map<string, { bytes: Uint8Array; tag: string }>;
+    folders: Set<string>; close(): Promise<void> }>;
+};
 const davListing = (path: string, date?: number) => new Response(`<multistatus xmlns="DAV:"><response><href>${path}</href><propstat>` +
   '<prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>',
   { status: 207, headers: date === undefined ? {} : { Date: new Date(date).toUTCString() } });
@@ -654,6 +690,7 @@ describe('real WASM + background session integration', () => {
   });
 
   it('records writable cloud evidence only after a verified sync for the current vault and account', async () => {
+    state.files = { ...fixture, changesSinceBackup: 10, backedUpChangeCount: 3 };
     const controller = await linkedPack();
     const root = state.packAnchor!.pack!.known[0]!;
     const rootWire = JSON.stringify([[1, root.id, root.vaultId, [], root.sha256, root.bytes, root.createdAt, root.keyEpoch,
@@ -677,16 +714,153 @@ describe('real WASM + background session integration', () => {
       });
       await expect(controller.handle({ type: 'webdav-sync' })).resolves.toMatchObject({ kind: 'unchanged', pending: false });
       expect(request.mock.calls.map(([url]) => new URL(String(url)).pathname)).toContain(packageName);
-      const synced = { kind: 'synced', cloudCopyAt: expect.any(Number), writableSyncAt: expect.any(Number) };
+      const synced = { kind: 'synced', cloudCopyAt: expect.any(Number), writableSyncAt: expect.any(Number), writableSyncChangeCount: 13 };
       await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject(synced);
+      await expect(controller.handle({ type: 'status' })).resolves.toMatchObject({ localChangeCount: 13, changesSinceBackup: 10 });
       const restarted = new VaultController();
       await restarted.handle({ type: 'status' });
       await expect(restarted.handle({ type: 'webdav-indicator' })).resolves.toMatchObject(synced);
+
+      // Simulate stopping after the confirmed anchor was saved and before the new receipt was stored.
+      const target = (await savedDavTarget(fixture.vaultId))!;
+      await saveDavProgress(target, { writableSyncChangeCount: 12 }, () => {});
+      request.mockClear();
+      await expect(restarted.handle({ type: 'webdav-sync' })).resolves.toEqual({ kind: 'unchanged', pending: false });
+      expect(request.mock.calls.map(([url]) => new URL(String(url)).pathname)).toContain(packageName);
+      await expect(restarted.handle({ type: 'webdav-indicator' })).resolves.toMatchObject(synced);
+      request.mockClear();
+      await expect(restarted.handle({ type: 'webdav-sync' })).resolves.toEqual({ kind: 'unchanged', pending: false });
+      expect(request.mock.calls.map(([url]) => new URL(String(url)).pathname)).not.toContain(packageName);
+
       await controller.handle({ type: 'webdav-test', input: { ...packInput, username: 'second-account', password: 'new-fixture' }, remember: true });
       await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({
         kind: 'waiting', cloudCopyAt: undefined, writableSyncAt: undefined,
       });
     } finally { await controller.lock(); request.mockRestore(); }
+  });
+
+  it('keeps legacy cloud coverage through a metadata-only round and verifies data to fill a missing receipt', async () => {
+    state.files = { ...fixture, backedUpChangeCount: 3, changesSinceBackup: 10 };
+    const controller = await unlocked();
+    const { key, wrap } = state.session!, files = state.files!, config = webDavConfig(packInput);
+    const id = '00000000000001_01020304_00000000000001';
+    const original = wasm_sync_create_genesis(key, wrap, files.head, files.snap, id);
+    const refreshed = wasm_sync_create_genesis(key, wrap, files.head, files.snap, id);
+    const cachedHead = original.head;
+    const snapshot = new Uint8Array(original.snap), head = new Uint8Array(refreshed.head);
+    original.free();
+    refreshed.free();
+    // Resealing the same pointer gives an authenticated new head for the same snapshot and history.
+    expect(head).not.toEqual(cachedHead);
+    state.packAnchor = { vaultId: files.vaultId, endpoint: await endpointFingerprint(config.url), head: cachedHead,
+      snap: snapshot, etag: '"original"', objects: [], appliedHead: files.head, appliedSnap: files.snap, hasRecords: false };
+    await saveDavConnection({ ...config, writeVerified: true }, state.session!, files.vaultId, undefined, () => {});
+    const target = (await savedDavTarget(files.vaultId))!;
+    const receipt = { lastSuccessAt: 1, cloudCopyAt: 1, writableSyncAt: 1, writableSyncChangeCount: 11 };
+    await saveDavProgress(target, { ...receipt, linked: true, writable: true, outcome: 'settled' }, () => {});
+    const snapshotPath = `/pack/snap_${id}.bin`;
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      const pathname = new URL(String(url)).pathname;
+      if (init?.method === 'PROPFIND' && pathname === '/pack/wal/') return davListing(pathname);
+      if (init?.method === 'GET' && pathname === '/pack/head.bin') return new Response(head, { headers: { ETag: '"refreshed"' } });
+      if (init?.method === 'GET' && pathname === snapshotPath) return new Response(snapshot);
+      return new Response(null, { status: 404 });
+    });
+    try {
+      await expect(controller.handle({ type: 'webdav-sync' })).resolves.toEqual({ kind: 'synced', pending: false });
+      expect(request.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/pack/wal/', '/pack/head.bin']);
+      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject(receipt);
+
+      await saveDavProgress(target, { writableSyncChangeCount: undefined }, () => {});
+      request.mockClear();
+      await expect(controller.handle({ type: 'webdav-sync' })).resolves.toEqual({ kind: 'unchanged', pending: false });
+      expect(request.mock.calls.map(([url]) => new URL(String(url)).pathname)).toContain(snapshotPath);
+      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({
+        lastSuccessAt: expect.any(Number), cloudCopyAt: expect.any(Number), writableSyncAt: 1, writableSyncChangeCount: 13,
+      });
+    } finally { await controller.lock(); request.mockRestore(); }
+  });
+
+  it.each(['whole pack', 'legacy WAL'] as const)('records actual cloud coverage for a writable %s history restore', async protocol => {
+    const dav = await webdavFixture();
+    const controller = await unlocked();
+    try {
+      await controller.handle({ type: 'upsert', itemJson: JSON.stringify(record('Historical title')) });
+      const [item] = await controller.handle({ type: 'list' }) as ItemSummary[];
+      const rename = async () => {
+        const current = await controller.handle({ type: 'get-edit', id: item!.id }) as VaultItem & { editStamp: string };
+        await controller.handle({ type: 'upsert', itemJson: JSON.stringify({ ...current, title: 'Current title' }) });
+      };
+      let historyId: string;
+      if (protocol === 'whole pack') {
+        await controller.handle({ type: 'webdav-create', input: dav.config, masterPassword: password });
+        historyId = state.packAnchor!.pack!.base;
+        await rename();
+        await expect(controller.handle({ type: 'webdav-sync' })).resolves.toEqual({ kind: 'synced', pending: false });
+      } else {
+        const { key, wrap } = state.session!;
+        const first = '00000000000001_01020304_00000000000001';
+        const historical = wasm_sync_create_genesis(key, wrap, state.files!.head, state.files!.snap, first);
+        historyId = `snap_${first}`;
+        const historicalHead = historical.head;
+        dav.objects.set(`/dav/vault/${historyId}.bin`, { bytes: historical.snap, tag: '"old"' });
+        historical.free();
+        await rename();
+        const files = state.files!, config = webDavConfig(dav.config);
+        const currentId = `${(Date.now() + 1).toString(16).padStart(14, '0')}_01020304_00000000000002`;
+        const current = wasm_sync_compact(key, wrap, historicalHead, files.head, files.snap, currentId);
+        const head = current.head, snap = current.snap;
+        current.free();
+        const authenticated = wasm_sync_authenticate_head(head, key, wrap);
+        const appliedHead = authenticated.local_head;
+        authenticated.free();
+        dav.folders.add('/dav/vault/');
+        dav.folders.add('/dav/vault/wal/');
+        dav.objects.set('/dav/vault/head.bin', { bytes: head, tag: '"current"' });
+        dav.objects.set(`/dav/vault/snap_${currentId}.bin`, { bytes: snap, tag: '"snap"' });
+        state.packAnchor = { vaultId: files.vaultId, endpoint: await endpointFingerprint(config.url), head, snap, etag: '"current"',
+          objects: [], appliedHead, appliedSnap: snap, hasRecords: true };
+        state.files = { ...files, head: appliedHead, snap };
+        state.pendingWal = [];
+        const target = await saveDavConnection({ ...config, writeVerified: true }, state.session!, files.vaultId, undefined, () => {});
+        await saveDavProgress(target, { linked: true, writable: true, outcome: 'settled', lastSuccessAt: 1, cloudCopyAt: 1,
+          writableSyncAt: 1, writableSyncChangeCount: 2 }, () => {});
+      }
+      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({ writableSyncChangeCount: 2 });
+      const preview = await controller.handle({ type: 'webdav-history-preview', id: historyId }) as SyncRestorePreview;
+      expect(preview).toMatchObject({ readOnly: false, blocked: false });
+      const beforeObjects = dav.objects.size;
+      await expect(controller.handle({ type: 'webdav-history-restore', id: historyId, stamp: preview.stamp, proof,
+        destination: 'remote' })).resolves.toBe(1);
+      expect(dav.objects.size).toBeGreaterThan(beforeObjects);
+      await expect(controller.handle({ type: 'list' })).resolves.toMatchObject([{ title: 'Historical title' }]);
+      await expect(controller.handle({ type: 'status' })).resolves.toMatchObject({ localChangeCount: 3 });
+      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({ writableSyncChangeCount: 3, pending: false });
+    } finally { await controller.lock(); await dav.close(); }
+  });
+
+  it('records a read-back whole pack before a queued local edit without covering that edit', async () => {
+    const dav = await webdavFixture();
+    const controller = await unlocked();
+    try {
+      await controller.handle({ type: 'upsert', itemJson: JSON.stringify(record('At creation')) });
+      await controller.handle({ type: 'webdav-create', input: dav.config, masterPassword: password });
+      const base = state.packAnchor!.pack!.base;
+      await controller.handle({ type: 'upsert', itemJson: JSON.stringify(record('Sent in this round')) });
+      let edit: Promise<unknown> | undefined;
+      state.afterAnchorSave = ({ pack }) => {
+        if (pack?.base === base || pack?.outbox || pack?.dirty) return;
+        state.afterAnchorSave = undefined;
+        edit = controller.handle({ type: 'upsert', itemJson: JSON.stringify(record('Still local')) });
+      };
+      await controller.handle({ type: 'webdav-sync' });
+      expect(edit).toBeDefined();
+      await edit;
+      await expect(controller.handle({ type: 'status' })).resolves.toMatchObject({ localChangeCount: 3 });
+      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({
+        kind: 'waiting', pending: true, writableSyncChangeCount: 2,
+      });
+    } finally { await controller.lock(); await dav.close(); }
   });
 
   it.each([401, 403, 429])('requires a corrected saved application password and a successful probe after HTTP %s', async status => {
@@ -2161,6 +2335,87 @@ describe('phase two migration transactions and autofill reads', () => {
     expect(JSON.stringify(custom)).not.toContain('sourceId');
     expect(await controller.handle({ type: 'autofill-read', id: login.id, url: 'https://example.com', kind: 'username', fields, groups: [], proof }))
       .toEqual({ values: { username: 'fixture' } });
+  });
+  it.each(['diagnostic match', 'OTP candidates', 'username-only fill'] as const)(
+    'does not use the full-item WASM export for %s', async operation => {
+      const controller = await unlocked();
+      const url = 'https://example-bank.com/signin';
+      const row = record('Projected account', true);
+      row.data.uris = [{ uri: url, matchRule: 'exact' }];
+      row.data.totpUri = 'otpauth://hotp/Projection?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&counter=0';
+      await controller.handle({ type: 'upsert', itemJson: JSON.stringify(row) });
+      const [saved] = await controller.handle({ type: 'list' }) as ItemSummary[];
+      const { id } = saved!;
+      const unrestricted = vi.spyOn(wasm.WasmVaultEngine.prototype, 'get_item_json').mockImplementation(() => {
+        throw new Error('Full credential export is not needed for this operation.');
+      });
+      try {
+        if (operation === 'diagnostic match') {
+          await expect(controller.handle({ type: 'autofill-has-login', url })).resolves.toBe(true);
+          await expect(controller.handle({ type: 'autofill-has-login', url: url + '/other' })).resolves.toBe(false);
+        } else if (operation === 'OTP candidates') {
+          await expect(controller.handle({ type: 'autofill-candidates', kind: 'otp', groups: [], url })).resolves.toEqual([
+            { id, title: 'Projected account', account: 'tester', requireReprompt: true, otpKind: 'hotp' },
+          ]);
+        } else {
+          const fill = { type: 'autofill-read', kind: 'username', id, groups: [], url } satisfies VaultMessage;
+          await expect(controller.handle(fill)).rejects.toThrow('再次验证');
+          await expect(controller.handle({ ...fill, proof })).resolves.toEqual({ values: { username: 'tester' } });
+          await expect(controller.handle({ ...fill, url: url + '/other', proof })).rejects.toThrow('不匹配');
+        }
+      } finally { unrestricted.mockRestore(); }
+    },
+  );
+  it('validates the chosen account and delivers the staged password without exporting a full item', async () => {
+    const controller = await unlocked();
+    const row = record('Two-step account');
+    await controller.handle({ type: 'upsert', itemJson: JSON.stringify(row) });
+    const [saved] = await controller.handle({ type: 'list' }) as ItemSummary[];
+    const { vaultId, keyEpoch } = state.files!;
+    const request = { id: saved!.id, url: 'https://example-bank.com', account: 'tester', manual: false,
+      vaultId, keyEpoch, frameId: 0, markSet: markSetKey([]) };
+    const confirmSource = vi.fn(async () => {});
+    const deliver = vi.fn(async (_password: string) => {});
+    const unrestricted = vi.spyOn(wasm.WasmVaultEngine.prototype, 'get_item_json').mockImplementation(() => {
+      throw new Error('Full credential export is not needed for staged login.');
+    });
+    const readPassword = vi.spyOn(wasm.WasmVaultEngine.prototype, 'staged_login_password');
+    try {
+      await expect(controller.deliverStagedPassword({ ...request, account: 'outdated' }, confirmSource, deliver))
+        .rejects.toThrow('匹配凭证已变化');
+      await expect(controller.deliverStagedPassword({ ...request, url: 'https://example-bank.com.other.test' }, confirmSource, deliver))
+        .rejects.toThrow('匹配凭证已变化');
+      confirmSource.mockRejectedValueOnce(new Error('密码框已变化'));
+      await expect(controller.deliverStagedPassword(request, confirmSource, deliver)).rejects.toThrow('密码框已变化');
+      expect(readPassword).not.toHaveBeenCalled();
+      expect(deliver).not.toHaveBeenCalled();
+      await expect(controller.deliverStagedPassword(request, confirmSource, deliver)).resolves.toBeUndefined();
+      expect(readPassword).toHaveBeenCalledExactlyOnceWith(request.id);
+      expect(deliver).toHaveBeenCalledExactlyOnceWith(row.data.password);
+    } finally { readPassword.mockRestore(); unrestricted.mockRestore(); }
+  });
+  it('limits WASM autofill projections to the requested fields and gates staged passwords at the core boundary', async () => {
+    const controller = await unlocked();
+    const row = record('Protected account', true);
+    row.data.uris = [{ uri: 'https://example-bank.com/signin', matchRule: 'exact' }];
+    row.data.totpUri = 'otpauth://totp/Projection?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+    await controller.handle({ type: 'upsert', itemJson: JSON.stringify(row) });
+    const [protectedItem] = await controller.handle({ type: 'list' }) as ItemSummary[];
+    const { files, session } = state;
+    const engine = new wasm.WasmVaultEngine();
+    try {
+      engine.restore_from_session(session!.key, session!.wrap, files!.head, files!.snap);
+      const id = protectedItem!.id;
+      const account = { username: 'tester', uris: row.data.uris, requireReprompt: true };
+      expect(JSON.parse(engine.login_match_uris_json())).toEqual([row.data.uris]);
+      expect(JSON.parse(engine.login_fill_data_json(id, false))).toEqual(account);
+      expect(JSON.parse(engine.login_fill_data_json(id, true))).toEqual({ ...account, otpKind: 'totp' });
+      expect(engine.staged_login_password(id)).toBe('');
+      engine.set_trashed(id, true, Date.now()).free();
+      expect(JSON.parse(engine.login_match_uris_json())).toEqual([]);
+      expect(JSON.parse(engine.login_fill_data_json(id, true))).toBeNull();
+      expect(engine.staged_login_password(id)).toBe('');
+    } finally { engine.free(); }
   });
   it('does not partially import a complete Google QR batch with a damaged record', async () => {
     const controller = await unlocked();

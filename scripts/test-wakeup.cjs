@@ -16,6 +16,7 @@ const sampleCount = Number(process.env.VAULT_WAKE_SAMPLES ?? 10);
 const fixtureCount = Number(process.env.VAULT_WAKE_ITEMS ?? 1);
 const reportLabel = process.env.VAULT_WAKE_REPORT_LABEL ?? '';
 const traceFirstRender = process.env.VAULT_WAKE_TRACE === '1';
+const profileStages = process.env.VAULT_WAKE_PROFILE === '1';
 const title = 'Vault Wake Fixture';
 const tabUrl = 'about:blank#vault-wakeup';
 const fixture = {
@@ -33,6 +34,77 @@ function stats(values) {
     min: ms(sorted[0]),
     median: ms(sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2),
     max: ms(sorted.at(-1)),
+  };
+}
+
+function elapsed(start, end) {
+  return Number.isFinite(start) && Number.isFinite(end) && end >= start ? end - start : null;
+}
+
+function overlap(firstStart, firstEnd, secondStart, secondEnd) {
+  if (elapsed(firstStart, firstEnd) === null || elapsed(secondStart, secondEnd) === null) return null;
+  return Math.max(0, Math.min(firstEnd, secondEnd) - Math.max(firstStart, secondStart));
+}
+
+function diagnoseStages(restored, popup, startedAt) {
+  const { workerAt, backgroundEntryMs, prepareMs, wasmLoadedMs, restoreComputeStartMs, restoreMs, openResponseMs, marks, measures, rust } = restored;
+  const { navigationAt, requestMs, replyMs, popupModuleMs, popupListenMs, popupApplyMs, readyAt, presentedAt } = popup;
+  const [rustStart, sessionWrap, headKeys, snapshotAead, decompress, stateMac, decode, validated, installed] = rust;
+  const inputEnds = ['session-storage', 'local-storage', 'indexeddb', 'idle'].map(name => measures[name][1]);
+  const inputsReady = inputEnds.every(Number.isFinite) ? Math.max(...inputEnds) : null;
+  const duration = name => elapsed(...measures[name]);
+  const absolute = (origin, offset) => Number.isFinite(offset) ? origin + offset : null;
+  return {
+    toolbarToPopupNavigationMs: elapsed(startedAt, navigationAt),
+    popupNavigationToRequestMs: elapsed(0, requestMs),
+    popupNavigationToModuleMs: elapsed(0, popupModuleMs),
+    popupModuleToFirstReactCommitMs: elapsed(popupModuleMs, popupListenMs),
+    popupRequestToWorkerOpenMs: elapsed(absolute(navigationAt, requestMs), absolute(workerAt, marks.openReceived)),
+    workerStartToBackgroundEntryMs: elapsed(0, backgroundEntryMs),
+    storageAccessMs: elapsed(marks.storageAccessStart, marks.storageAccessReady),
+    sessionStorageMs: duration('session-storage'),
+    localStorageMs: duration('local-storage'),
+    indexedDbMs: duration('indexeddb'),
+    idleQueryMs: duration('idle'),
+    prepareToStorageAndIdleReadyMs: elapsed(prepareMs, inputsReady),
+    prepareToAllReadyMs: elapsed(prepareMs, marks.prepareJoined),
+    remoteAnchorMs: duration('remote-anchor'),
+    allReadyToRestoreMs: elapsed(marks.prepareJoined, restoreComputeStartMs),
+    wasmRequestToHeadersMs: elapsed(marks.wasmFetchStart, marks.wasmHeaders),
+    wasmRequestToBodyEndMs: elapsed(marks.wasmFetchStart, marks.wasmResponseEnd),
+    wasmHeadersToCompileDoneMs: elapsed(marks.wasmHeaders, marks.wasmCompiled),
+    wasmBodyEndToCompileDoneMs: elapsed(marks.wasmResponseEnd, marks.wasmCompiled),
+    wasmInstantiateMs: elapsed(marks.wasmCompiled, wasmLoadedMs),
+    wasmLoadOverlapWithStorageAccessMs: overlap(marks.wasmFetchStart, wasmLoadedMs, marks.storageAccessStart, marks.storageAccessReady),
+    wasmLoadOverlapWithStorageAndIdleMs: overlap(marks.wasmFetchStart, wasmLoadedMs, prepareMs, inputsReady),
+    restoreCallToRustStartMs: elapsed(restoreComputeStartMs, rustStart),
+    rustSessionWrapMs: elapsed(rustStart, sessionWrap),
+    rustHeadAndKeysMs: elapsed(sessionWrap, headKeys),
+    rustSnapshotAeadMs: elapsed(headKeys, snapshotAead),
+    rustZstdMs: elapsed(snapshotAead, decompress),
+    rustStateMacMs: elapsed(decompress, stateMac),
+    rustMessagePackMs: elapsed(stateMac, decode),
+    rustValidateMs: elapsed(decode, validated),
+    rustInstallMs: elapsed(validated, installed),
+    rustInstallToRestoreMarkMs: elapsed(installed, restoreMs),
+    restoreToResponseReadyMs: elapsed(restoreMs, openResponseMs),
+    openTouchMs: duration('open-touch'),
+    openSummariesMs: duration('open-summaries'),
+    workerRespondToPopupReplyMs: elapsed(absolute(workerAt, marks.openRespond), absolute(navigationAt, replyMs)),
+    popupReplyToApplyMs: elapsed(replyMs, popupApplyMs),
+    popupApplyToListReactCommitMs: elapsed(absolute(navigationAt, popupApplyMs), readyAt),
+    listReactCommitToPresentationMs: elapsed(readyAt, presentedAt),
+  };
+}
+
+function summarizeStages(samples) {
+  return {
+    samples: samples.map(sample => Object.fromEntries(Object.entries(sample)
+      .map(([name, value]) => [name, Number.isFinite(value) ? ms(value) : null]))),
+    stages: Object.fromEntries(Object.keys(samples[0]).map(name => {
+      const values = samples.map(sample => sample[name]).filter(Number.isFinite);
+      return [name, values.length ? { samples: values.length, ...stats(values) } : null];
+    })),
   };
 }
 
@@ -159,6 +231,7 @@ async function run(name, artifact) {
     await expect.poll(() => version?.runningStatus).toBe('running');
 
     const samples = [];
+    const stages = [];
     let trace;
     for (let index = 0; index < sampleCount; index++) {
       const sample = `${name} cold sample ${index + 1}`;
@@ -192,23 +265,40 @@ async function run(name, artifact) {
         popup = await findNativePopup();
         return Boolean(popup);
       }, { timeout: 2500, message: `${sample}: expected a fresh native toolbar Popup` }).toBe(true);
+      const popupTiming = await readPopup(browserCdp, popup.targetId);
       const { readyAt, presentedAt, navigationAt, requestMs, replyMs, popupModuleMs, documentResponseFromNavigationMs,
-        popupListenMs, popupApplyMs, domInteractiveMs, domContentLoadedMs } =
-        await readPopup(browserCdp, popup.targetId);
+        popupListenMs, popupApplyMs, domInteractiveMs, domContentLoadedMs } = popupTiming;
       if (traceFirstRender && index === 0) {
         trace = await renderTrace(browserCdp);
         console.log(JSON.stringify({ browser: name, diagnosticOnly: true, trace }));
       }
       const started = context.serviceWorkers().find(entry => entry.url() === worker.url());
       assert(started, 'Popup should wake the Vault service worker');
-      const restored = await started.evaluate(() => {
+      const restored = await started.evaluate(profile => {
         const mark = name => performance.getEntriesByName(name, 'mark')[0]?.startTime;
-        return {
+        const timing = {
           workerAt: performance.timeOrigin, restoreMs: mark('vault:session-restored'),
           restoreComputeStartMs: mark('vault:restore-compute-start'), openResponseMs: mark('vault:open-response-ready'),
           backgroundEntryMs: mark('vault:background-entry'), prepareMs: mark('vault:prepare'), wasmLoadedMs: mark('vault:wasm-loaded'),
         };
-      });
+        if (!profile) return timing;
+        const wake = name => mark(`vault:wake:${name}`);
+        const measureNames = ['session-storage', 'local-storage', 'indexeddb', 'idle', 'remote-anchor', 'open-touch', 'open-summaries'];
+        const measures = Object.fromEntries(measureNames.map(name => {
+          const entry = performance.getEntriesByName(`vault:wake:${name}`, 'measure')[0];
+          return [name, entry ? [entry.startTime, entry.startTime + entry.duration] : [null, null]];
+        }));
+        const rustPhases = ['start', 'session-wrap-done', 'head-keys-done', 'snapshot-aead-done', 'snapshot-decompress-done',
+          'snapshot-mac-done', 'snapshot-decode-done', 'session-validated', 'installed'];
+        const rust = rustPhases.map(phase => performance.getEntriesByName(`vault:rust-restore-${phase}`, 'mark')
+          .find(entry => entry.startTime >= timing.restoreComputeStartMs && entry.startTime <= timing.restoreMs)?.startTime);
+        return { ...timing, measures, rust, marks: {
+          storageAccessStart: wake('storage-access-start'), storageAccessReady: wake('storage-access-ready'),
+          openReceived: wake('open-received'), openRespond: wake('open-respond'), prepareJoined: wake('prepare-joined'),
+          wasmFetchStart: wake('wasm-fetch-start'), wasmHeaders: wake('wasm-headers'),
+          wasmResponseEnd: wake('wasm-response-end'), wasmCompiled: wake('wasm-compiled'),
+        } };
+      }, profileStages);
       assert(Number.isFinite(restored.restoreMs), 'Missing WASM session restore mark');
       assert(restored.workerAt >= startedAt && readyAt >= restored.workerAt + restored.restoreMs,
         'Expected cold worker start and authenticated restore after the toolbar action and before the list');
@@ -218,6 +308,7 @@ async function run(name, artifact) {
         documentResponseFromNavigationMs, domInteractiveMs, domContentLoadedMs, popupReplyMs: replyMs, popupModuleMs, popupListenMs, popupApplyMs,
         restoreComputeMs: restored.restoreMs - restored.restoreComputeStartMs, workerOpenResponseMs: restored.openResponseMs,
         backgroundEntryMs: restored.backgroundEntryMs, prepareMs: restored.prepareMs, wasmLoadedMs: restored.wasmLoadedMs });
+      if (profileStages) stages.push(diagnoseStages(restored, popupTiming, startedAt));
       await browserCdp.send('Target.closeTarget', { targetId: popup.targetId }).catch(error => {
         // Chromium already dismisses the toolbar Popup when it loses focus.
         if (!error.message.includes('No target with given id found')) throw error;
@@ -251,6 +342,7 @@ async function run(name, artifact) {
     const result = {
       browser: name, version: context.browser().version(), extension: path.relative(root, extension), artifact, fixtureCount,
       diagnosticTrace: trace,
+      stageProfile: profileStages ? summarizeStages(stages) : undefined,
       listInteractions: fixtureCount > 32 ? { pages: true, offscreenFocus: true, fullSearch: true, enterOpens: true } : undefined,
       samples: samples.map(sample => Object.fromEntries(Object.entries(sample)
         .filter(([, value]) => Number.isFinite(value)).map(([key, value]) => [key, ms(value)]))),
@@ -272,6 +364,7 @@ async function run(name, artifact) {
   assert(Number.isInteger(fixtureCount) && fixtureCount >= 1 && fixtureCount <= 5000, 'Fixture count must be 1–5000');
   assert(!reportLabel || /^[a-z0-9-]{1,36}$/.test(reportLabel), 'Report label must be 1–36 lowercase ASCII letters, digits or hyphens');
   assert(!traceFirstRender || reportLabel, 'A diagnostic trace requires a separate report label');
+  assert(!profileStages || reportLabel, 'Stage profiling requires a separate report label');
   const names = process.argv.slice(2).length ? process.argv.slice(2) : ['edge', 'helium'];
   const artifact = await extensionBuildHash(extension);
   const results = [];

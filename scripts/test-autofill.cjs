@@ -61,7 +61,8 @@ async function disableSubdomainFromPopup(context, id, origin, wildcard, read) {
     const evaluate = (fn, ...args) => evaluateNativePopup(cdp, popup.targetId, `(${fn})(...${JSON.stringify(args)})`);
     await expect.poll(() => evaluate((targetOrigin, rule) => {
       const site = document.querySelector('.current-site');
-      const summary = site?.textContent.includes(new URL(targetOrigin).host) && site.querySelector('summary');
+      const summary = site?.textContent.includes(new URL(targetOrigin).host) &&
+        [...site.querySelectorAll('summary')].find(node => node.textContent.trim() === '网站设置');
       if (!summary) return false;
       if (!summary.parentElement.open) summary.click();
       const select = summary.parentElement.querySelector('select');
@@ -201,7 +202,10 @@ async function run(name, primary, secondary) {
     await page.goto(origin + '/multi');
     frame = await open(page, page.getByLabel('Account', { exact: true }));
     await confirm(frame); await frame.getByRole('button', { name: /Fixture login/ }).click();
+    await frame.getByRole('button', { name: '仅填账号', exact: true }).click();
+    await expect(page.getByLabel('Account', { exact: true })).toHaveValue('fixture-user');
     await page.getByRole('button', { name: 'Next', exact: true }).click();
+    await expect(page.getByLabel('Password', { exact: true })).toHaveValue('');
     frame = await open(page, page.getByLabel('Password', { exact: true }));
     await confirm(frame); await frame.getByRole('button', { name: /Fixture login/ }).click();
     await expect(page.getByLabel('Password', { exact: true })).toHaveValue(secret);

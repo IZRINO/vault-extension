@@ -89,6 +89,17 @@ pub struct UriEntry {
     pub match_rule: UriMatchRule,
 }
 
+impl UriEntry {
+    pub(crate) fn list_json(entries: &[Self]) -> JVal {
+        JVal::Arr(entries.iter().map(|entry| {
+            JVal::Obj(vec![
+                ("uri", JVal::Str(entry.uri.clone())),
+                ("matchRule", JVal::Str(entry.match_rule.as_str().into())),
+            ])
+        }).collect())
+    }
+}
+
 fn extract_authority_slice(uri: &str) -> &str {
     let trimmed = uri.trim_ascii();
     let bytes = trimmed.as_bytes();
@@ -742,20 +753,7 @@ impl VaultItem {
                 ("kind", JVal::Str("login".into())),
                 ("username", JVal::Str(l.username.clone())),
                 ("password", JVal::Str(l.password.clone())),
-                (
-                    "uris",
-                    JVal::Arr(
-                        l.uris
-                            .iter()
-                            .map(|u| {
-                                JVal::Obj(vec![
-                                    ("uri", JVal::Str(u.uri.clone())),
-                                    ("matchRule", JVal::Str(u.match_rule.as_str().into())),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
+                ("uris", UriEntry::list_json(&l.uris)),
                 (
                     "passwordHistory",
                     JVal::Arr(

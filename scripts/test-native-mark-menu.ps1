@@ -103,7 +103,19 @@ $desktop = [System.Windows.Automation.AutomationElement]::RootElement
 $extension = Find-Control $desktop ([System.Windows.Automation.ControlType]::MenuItem) $ExtensionName $true
 Move-ToControl $extension
 $item = Find-Control $desktop ([System.Windows.Automation.ControlType]::MenuItem) $ItemName $true
-Move-ToControl $item
-[VaultMarkMenuFixture]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-[VaultMarkMenuFixture]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-[pscustomobject]@{ item = $ItemName } | ConvertTo-Json -Compress
+Assert-Foreground
+if (-not $item.Current.IsEnabled) { throw "The native menu item is disabled: $ItemName" }
+$invoke = $null
+if ($item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+  $invoke.Invoke()
+  $activation = 'uia-invoke'
+} else {
+  Move-ToControl $item
+  Start-Sleep -Milliseconds 150
+  $item = Find-Control $desktop ([System.Windows.Automation.ControlType]::MenuItem) $ItemName $true
+  Move-ToControl $item
+  [VaultMarkMenuFixture]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+  [VaultMarkMenuFixture]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+  $activation = 'mouse'
+}
+[pscustomobject]@{ item = $ItemName; activation = $activation } | ConvertTo-Json -Compress

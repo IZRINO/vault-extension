@@ -233,15 +233,21 @@ impl VaultSession {
         head_bytes: &[u8],
         snap_bytes: &[u8],
     ) -> Result<(), VaultError> {
+        #[cfg(all(target_arch = "wasm32", feature = "wake-profile"))]
+        crate::wake_profile::mark("vault:rust-restore-start");
         let session_key = SecretKey::from_slice(session_key_bytes)?;
         let (vault_id, wrapped_epoch, dek) =
             SessionWrappedDekBlob::unwrap(session_wrap_bytes, &session_key)?;
+        #[cfg(all(target_arch = "wasm32", feature = "wake-profile"))]
+        crate::wake_profile::mark("vault:rust-restore-session-wrap-done");
         let head = VaultHead::from_bytes(head_bytes)?;
         if head.vault_id != vault_id || head.key_epoch != wrapped_epoch {
             return Err(VaultError::CryptoAuthFailed);
         }
         let keys = VaultKeyHierarchy::from_master_dek(dek)?;
         let pointer = head.decrypt_pointer(&keys)?;
+        #[cfg(all(target_arch = "wasm32", feature = "wake-profile"))]
+        crate::wake_profile::mark("vault:rust-restore-head-keys-done");
         let mut snapshot = open_snapshot(&keys, Some(&pointer.latest_snapshot_id), snap_bytes)?;
         if snapshot.vault_id != head.vault_id
             || snapshot.snapshot_id != pointer.latest_snapshot_id
@@ -251,12 +257,16 @@ impl VaultSession {
             snapshot.zeroize_all();
             return Err(VaultError::CryptoAuthFailed);
         }
+        #[cfg(all(target_arch = "wasm32", feature = "wake-profile"))]
+        crate::wake_profile::mark("vault:rust-restore-session-validated");
         self.lock_and_zeroize();
         self.state = Some(UnlockedState {
             head,
             keys,
             snapshot,
         });
+        #[cfg(all(target_arch = "wasm32", feature = "wake-profile"))]
+        crate::wake_profile::mark("vault:rust-restore-installed");
         Ok(())
     }
 

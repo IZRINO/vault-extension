@@ -41,6 +41,7 @@ interface RunOptions {
   compactWhenIdle?: boolean;
   context: DavContext;
   observeVersion?(strong: boolean): void;
+  observeData?(): void;
   commit(anchor: RemoteAnchor, files: VaultFiles, consume: boolean, clock?: JournalClock): Promise<void>;
   authorize(stamp: string): Promise<boolean>;
 }
@@ -130,13 +131,14 @@ export async function runDavSync(config: WebDavConfig, options: RunOptions, requ
   const missing = cache.filter(({ id }) => !listed.has(id));
   let remoteSnap = anchor.snap;
   const history: RemoteWal[] = [];
-  if (snapChanged || verifyRemote) {
+  let downloadedData = snapChanged || verifyRemote === true;
+  if (downloadedData) {
     const latest = await client.get(`${info.snapshotId}.bin`, SNAPSHOT_LIMIT);
     if (!latest || latest === 'unchanged') throw rejectHistory();
     remoteSnap = latest.bytes;
     if (snapChanged && !verifyRemote) history.push({ id: oldHead.snapshotId.slice(5), bytes: anchor.snap });
   }
-  const remoteWals = await fetchRemoteWal(client, listing, cache, verifyRemote);
+  const remoteWals = await fetchRemoteWal(client, listing, cache, verifyRemote, () => { downloadedData = true; });
   let outbox = anchor.outbox;
   const localHead = new Uint8Array(info.localHead);
   const withAncestors = replayWithAncestors(client, info, history);
@@ -148,17 +150,29 @@ export async function runDavSync(config: WebDavConfig, options: RunOptions, requ
   check();
   const absorbed = new Set(remote.included);
   if (missing.some(({ id }) => !absorbed.has(id))) throw rejectHistory();
-  if (verifyRemote) {
+  const realized = outbox && absorbed.has(outbox.id);
+  const verifyOutbox = !!realized && !downloadedData;
+  if (outbox && realized) {
+    const outboxId = outbox.id;
+    const copy = remoteWals.find(({ id }) => id === outboxId);
+    if (copy && !sameBytes(copy.bytes, outbox.bytes)) throw rejectHistory();
+    if (verifyOutbox) {
+      // A previous capacity publish can leave an authenticated snapshot and
+      // its outbox side by side. Confirm the actual bytes before acknowledging it.
+      const compacted = remote.compacted.includes(outboxId);
+      const expected = compacted ? remoteSnap : outbox.bytes;
+      const object = await client.get(compacted ? `${info.snapshotId}.bin` : `wal/${outboxId}.bin`, expected.length);
+      if (!object || object === 'unchanged' || !sameBytes(object.bytes, expected)) throw rejectHistory();
+      downloadedData = true;
+    }
+  }
+  if (verifyRemote || verifyOutbox) {
     const latest = await client.get('head.bin', HEAD_LIMIT);
     if (!latest || latest === 'unchanged' || !sameBytes(latest.bytes, head.bytes)) throw rejectHistory();
     head = latest;
   }
   options.observeVersion?.(!!head.etag);
-  const realized = outbox && absorbed.has(outbox.id);
-  if (realized) {
-    const copy = remoteWals.find(({ id }) => id === outbox!.id);
-    if (copy && !sameBytes(copy.bytes, outbox!.bytes)) throw rejectHistory();
-  }
+  if (downloadedData) options.observeData?.();
   const remoteView = fromOutput(remote);
   const cleanup = anchor.pendingCompaction;
   if (cleanup && writeVerified && head.etag) {
@@ -220,6 +234,7 @@ export async function runDavSync(config: WebDavConfig, options: RunOptions, requ
     await cleanOldHistory(client, info.history.filter(name => !latest.history.includes(name)));
     check();
     await options.commit({ ...current, pendingCompaction: undefined }, currentFiles, false);
+    options.observeData?.();
     return true;
   }
   if (!pending && !outbox && !anchor.conflicts?.length) {
@@ -344,6 +359,7 @@ export async function runDavSync(config: WebDavConfig, options: RunOptions, requ
   await options.commit({ ...ready(view, review, appended), ...(recheck ? { checkedAt: undefined } : {}),
     hasRecords: anchor.hasRecords || final.count > 0 },
     nextFiles(final.conflictCount ? fromOutput(review) : view, final.conflictCount ? review.count : final.count), true);
+  options.observeData?.();
   if (review.conflictCount) return { kind: 'conflicts', pending: !!review.draftCount, count: review.conflictCount };
   return review.draftCount ? { kind: 'deferred', pending: true } : { kind: 'synced', pending: false };
 }

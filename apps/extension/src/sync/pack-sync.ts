@@ -210,12 +210,16 @@ interface WholeSyncOptions {
   verifyCurrentPackage?: boolean;
   device?: string;
   check(): void;
-  commit(anchor: RemoteAnchor, files: VaultFiles): Promise<void>;
+  commit(anchor: RemoteAnchor, files: VaultFiles, verified?: SyncResult): Promise<void>;
   authorize(stamp: string): Promise<boolean>;
 }
 
 export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResult> {
   const { files, session, transport, material, check, writable } = options;
+  const commitVerified = async (anchor: RemoteAnchor, updated: VaultFiles, result: SyncResult) => {
+    await options.commit(anchor, updated, result);
+    return result;
+  };
   let anchor = options.anchor;
   let state = anchor.pack!;
   let listing = await transport.list(material, files.vaultId, state.known);
@@ -246,7 +250,7 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
     const found = packGraph(listing).byId.get(version.id);
     if (!found) {
       if (!writable) return { kind: 'read-only', pending: true };
-      await transport.publish(material, version, ciphertext);
+      await transport.publish(material, version, ciphertext, { verifyExistingPackage: true });
       listing = await transport.list(material, files.vaultId, [...state.known, version]);
       check();
     } else {
@@ -261,9 +265,7 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
     const clean = !state.dirty && listing.tips.length === 1 && listing.tips[0]!.id === version.id;
     const activeWrap = version.head && version.keyEpoch >= wrap.info.keyEpoch ? version.head : wrap.head;
     const confirmed = confirmedPack(anchor, listing, version, await inspectPack(session, staged), activeWrap, state.dirty);
-    await options.commit(confirmed, files);
-    if (!clean) return { kind: 'deferred', pending: true };
-    return settled(confirmed, 'synced');
+    return commitVerified(confirmed, files, clean ? settled(confirmed, 'synced') : { kind: 'deferred', pending: true });
   }
 
   const graph = packGraph(listing);
@@ -274,11 +276,13 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
   if (one && one.id === base.id && !state.dirty) {
     // A new connection's first proof needs a readable copy of the currently
     // applied version. Later unchanged rounds keep the zero-transfer path.
+    const result = settled(anchor, 'unchanged');
     if (options.verifyCurrentPackage) {
       await transport.download(base);
       check();
+      return commitVerified(anchor, files, result);
     }
-    return settled(anchor, 'unchanged');
+    return result;
   }
   if (anchor.localRestoreHeld) return { kind: 'read-only', pending: true };
   const tipIds = listing.tips.map(version => version.id).sort();
@@ -300,8 +304,7 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
     const view = await load(one);
     if (!view.count && anchor.hasRecords) return { kind: 'empty', pending: true };
     const next = applyPackView(confirmedPack(anchor, listing, one, view, wrap.head), view);
-    await options.commit(next, applyPackFiles(files, view));
-    return settled(next, 'synced');
+    return commitVerified(next, applyPackFiles(files, view), settled(next, 'synced'));
   }
   const prior: PackContent = { head: anchor.appliedHead, snap: anchor.appliedSnap, rules: state.baseRules, conflicts: state.baseConflicts };
   if (base.keyEpoch !== files.keyEpoch) prior.head = new Uint8Array(await derive<number[]>('sync:rebase-wrap',
@@ -337,12 +340,13 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
   const nextFiles = applyPackFiles(files, view);
   await options.commit(ready, nextFiles);
   check();
-  await transport.publish(material, version, ciphertext);
+  await transport.publish(material, version, ciphertext, { verifyExistingPackage: true });
   const verified = await transport.list(material, files.vaultId, [...graph.versions, version]);
   check();
   const done = confirmedPack(ready, verified, version, view, version.head ?? wrap.head);
-  await options.commit(done, nextFiles);
-  return verified.tips.length === 1 && verified.tips[0]!.id === version.id ? settled(done, 'synced') : { kind: 'deferred', pending: true };
+  const result = verified.tips.length === 1 && verified.tips[0]!.id === version.id
+    ? settled(done, 'synced') : { kind: 'deferred', pending: true } as const;
+  return commitVerified(done, nextFiles, result);
 }
 
 function settled(anchor: RemoteAnchor, kind: 'synced' | 'unchanged' | 'read-only', pending = false): SyncResult {

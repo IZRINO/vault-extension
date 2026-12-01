@@ -7,6 +7,8 @@ pub mod json_lite;
 pub mod model;
 pub mod session;
 pub mod sync_codec;
+#[cfg(all(target_arch = "wasm32", feature = "wake-profile"))]
+mod wake_profile;
 
 use wasm_bindgen::prelude::*;
 use zeroize::{Zeroize, Zeroizing};
@@ -22,7 +24,9 @@ use crate::generator::{
     PasswordGeneratorOptions,
 };
 use crate::json_lite::{encode_hex_lower, JVal};
-use crate::model::{infer_default_uri_match_rule, CardBrand, VaultItem};
+use crate::model::{
+    infer_default_uri_match_rule, CardBrand, CredentialData, LoginCredential, UriEntry, VaultItem,
+};
 use crate::session::{
     initialize_new_vault, PinWrappedDekBlob, PrfWrappedDekBlob, SessionWrappedDekBlob, VaultSession,
 };
@@ -489,6 +493,19 @@ impl Default for WasmVaultEngine {
     }
 }
 
+impl WasmVaultEngine {
+    fn active_login(&self, item_id: &str) -> Result<Option<(&LoginCredential, bool)>, VaultError> {
+        let snapshot = self.inner.snapshot_ref()?;
+        let item = snapshot.items.iter().find(|item| item.id == item_id && !item.trashed);
+        Ok(match item {
+            Some(VaultItem { data: CredentialData::Login(login), require_reprompt, .. }) => {
+                Some((login, *require_reprompt))
+            }
+            _ => None,
+        })
+    }
+}
+
 #[wasm_bindgen]
 impl WasmVaultEngine {
     #[wasm_bindgen(constructor)]
@@ -525,6 +542,41 @@ impl WasmVaultEngine {
         let summaries = self.inner.list_summaries()?;
         let arr: Vec<JVal> = summaries.iter().map(|s| s.to_json_value()).collect();
         Ok(JVal::Arr(arr).stringify())
+    }
+
+    pub fn login_match_uris_json(&self) -> Result<String, JsValue> {
+        let snapshot = self.inner.snapshot_ref()?;
+        let uris = snapshot.items.iter().filter(|item| !item.trashed).filter_map(|item| {
+            let CredentialData::Login(login) = &item.data else { return None };
+            Some(UriEntry::list_json(&login.uris))
+        });
+        Ok(JVal::Arr(uris.collect()).stringify())
+    }
+
+    pub fn login_fill_data_json(&self, item_id: &str, include_otp_kind: bool) -> Result<String, JsValue> {
+        let Some((login, require_reprompt)) = self.active_login(item_id)? else {
+            return Ok("null".into());
+        };
+        let mut entries = vec![
+            ("username", JVal::Str(login.username.clone())),
+            ("uris", UriEntry::list_json(&login.uris)),
+            ("requireReprompt", JVal::Bool(require_reprompt)),
+        ];
+        if include_otp_kind {
+            if let Some(uri) = login.totp_uri.as_deref().filter(|uri| !uri.is_empty()) {
+                let kind = if uri.starts_with("otpauth://hotp/") { "hotp" } else { "totp" };
+                entries.push(("otpKind", JVal::Str(kind.into())));
+            }
+        }
+        Ok(JVal::Obj(entries).stringify())
+    }
+
+    /// A staged login is available only for active credentials without a reprompt requirement.
+    pub fn staged_login_password(&self, item_id: &str) -> Result<String, JsValue> {
+        Ok(match self.active_login(item_id)? {
+            Some((login, false)) => login.password.clone(),
+            _ => String::new(),
+        })
     }
 
     pub fn get_item_json(&self, item_id: &str, reprompt_verified: bool) -> Result<String, JsValue> {

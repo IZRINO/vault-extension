@@ -10,6 +10,7 @@ export type CaptureTarget = { kind: 'new' } | { kind: 'ambiguous' } | { kind: 'u
 export interface MenuState {
   site: string; topSite: string; crossOrigin: boolean; insecure: boolean; pinEnabled: boolean;
   kind: FillKind; candidates: FillCandidate[];
+  staged?: true;
   capture?: { account: string; updating: boolean; ambiguous: boolean; requireReprompt: boolean };
 }
 export interface LockedFillPrompt { token: string; expires: number }
@@ -19,7 +20,20 @@ export interface ContinuedLogin {
   id: string; url: string; kind: 'login' | 'username'; manual: boolean;
   vaultId: string; keyEpoch: number; frameId: number; markSet?: string;
 }
+export interface StagedLogin {
+  id: string; url: string; account: string; manual: boolean;
+  vaultId: string; keyEpoch: number; frameId: number; markSet?: string;
+}
+export const STAGED_LOGIN_MS = 5_000;
 export interface MarkPage { tabId: number; windowId: number; url: string }
+export interface FillDiagnosisPage { tabId: number; windowId: number; origin: string }
+export interface FillDiagnosisProbe {
+  fields: 'none' | 'username' | 'password';
+  embedded: boolean;
+}
+export type FillDiagnosis =
+  | { state: 'disabled'; inherited: boolean }
+  | { state: 'locked' | 'stale' | 'unavailable' | 'embedded' | 'no-match' | 'username-only' | 'no-form' | 'undetermined' };
 export type MarkingMessage =
   | { type: 'mark-get' }
   | { type: 'mark-manage'; page: MarkPage }
@@ -32,7 +46,8 @@ export type MarkingMessage =
   | { type: 'mark-save'; token: string; draft: MarkDraft };
 export type AutofillMessage =
   | MarkingMessage
-  | { type: 'begin'; kind: FillKind; manual?: true; markId?: string; markSet?: string }
+  | { type: 'diagnose'; page: FillDiagnosisPage }
+  | { type: 'begin'; kind: FillKind; manual?: true; markId?: string; markSet?: string; staged?: true }
   | { type: 'locked-open' | 'locked-ready' | 'locked-ping'; token: string }
   | { type: 'locked-cancel'; token: string; windowId?: number }
   | { type: 'locked-current'; windowId?: number }
@@ -40,7 +55,7 @@ export type AutofillMessage =
   | { type: 'pending' }
   | { type: 'capture'; username: string; password: string }
   | { type: 'menu'; token: string }
-  | { type: 'fill'; token: string; id: string; confirmCrossOrigin: boolean; copyOtp?: boolean; proof?: Proof }
+  | { type: 'fill'; token: string; id: string; confirmCrossOrigin: boolean; copyOtp?: boolean; proof?: Proof; continueLogin?: true }
   | { type: 'save'; token: string; confirmCrossOrigin: boolean; proof?: Proof }
   | { type: 'close'; token: string }
   | { type: 'site'; origin: string; flags?: Partial<SiteFlags> }

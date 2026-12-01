@@ -32,8 +32,18 @@ import { markKey, markScope, markSetKey, sameMarkDraft, validLoginMark, validMar
 export const LOCK_ALARM = 'vault-lock';
 export const DAV_LEGACY_ALARM = 'vault-webdav-legacy';
 export const IDLE_DETECTION_SECONDS = 60;
+
+function profileWake<T>(phase: string, start: () => Promise<T>): Promise<T> {
+  const before = performance.now();
+  const pending = start();
+  void pending.then(() => { performance.measure(`vault:wake:${phase}`, { start: before }); }, () => undefined);
+  return pending;
+}
+
 type Core = Awaited<ReturnType<typeof loadVaultCore>>;
 type Engine = InstanceType<Core['WasmVaultEngine']>;
+type LoginMatchUris = Parameters<typeof loginUrisMatch>[0];
+type LoginFillData = { username: string; uris: LoginMatchUris; requireReprompt: boolean; otpKind?: 'totp' | 'hotp' };
 type Created = { head: number[]; snap: number[]; wrap: number[]; vaultId: string; keyEpoch: number; recoveryCode: string };
 type Rotation = { head: number[]; wrap: number[]; keyEpoch: number };
 type Mutation = { head_bytes: Uint8Array; snap_bytes: Uint8Array; count: number; free(): void };
@@ -54,11 +64,16 @@ function davResultProgress(result: SyncResult,
     if (!verified) return {};
     const now = Date.now();
     const writable = verified.writable && result.kind !== 'read-only';
-    return { outcome: writable ? 'settled' : 'waiting', lastSuccessAt: now, writable,
-      ...(verified.observedData && { cloudCopyAt: now }),
-      ...(writable && verified.observedData && { writableSyncAt: verified.writableSyncAt ?? now }) };
+    const confirmedData = verified.observedData;
+    return { outcome: writable ? 'settled' : 'waiting', writable,
+      ...(confirmedData && { lastSuccessAt: now, cloudCopyAt: now }),
+      ...(writable && confirmedData && !result.pending && { writableSyncAt: verified.writableSyncAt ?? now }) };
   }
   return { outcome: 'waiting' };
+}
+
+function localChangeCount(files: store.VaultFiles): number {
+  return (files.backedUpChangeCount ?? 0) + files.changesSinceBackup;
 }
 
 async function digestHex(bytes: Uint8Array<ArrayBuffer>) {
@@ -177,6 +192,32 @@ export class VaultController {
       await confirmSource();
       check();
       await deliver(payload);
+    });
+  }
+
+  deliverStagedPassword(request: import('./autofill-messages').StagedLogin, confirmSource: () => Promise<void>,
+    deliver: (password: string) => Promise<void>) {
+    return this.enqueue(async check => {
+      const engine = this.engine, files = this.files;
+      if (!this.session || !engine?.is_unlocked() || files?.vaultId !== request.vaultId ||
+          files.keyEpoch !== request.keyEpoch || files.remoteKeyUpdate) throw new Error('密码库会话已变化。');
+      const url = webUrl(request.url);
+      const settings = await this.readAutofillSettings(check);
+      if (!request.manual && resolveSiteFlags(settings.sites, url).inlineDisabled) throw new Error('此网站已停用填充。');
+      if (request.frameId === 0) {
+        const marks = await this.dispatch({ type: 'login-mark', url: request.url }, check) as LoginMark[];
+        if (markSetKey(marks.filter(mark => mark.enabled)) !== request.markSet) throw new Error('登录框标记已变化。');
+      }
+      const account = this.loginFillData(request.id, false);
+      if (!account || account.requireReprompt || account.username !== request.account ||
+          !loginUrisMatch(account.uris, url, settings.equivalentDomains)) throw new Error('匹配凭证已变化。');
+      await confirmSource();
+      check();
+      const password = engine.staged_login_password(request.id);
+      if (!password) throw new Error('匹配凭证已变化。');
+      await confirmSource();
+      check();
+      await deliver(password);
     });
   }
 
@@ -349,17 +390,23 @@ export class VaultController {
 
   private async prepare() {
     const generation = this.generation;
-    if (!this.core) performance.mark('vault:prepare');
+    const cold = !this.core;
+    const profile = import.meta.env.WXT_WAKE_PROFILE === '1' && cold;
+    if (cold) performance.mark('vault:prepare');
     const memorySession = this.session;
-    const readSession = memorySession ? undefined : store.loadSessionState();
+    const readSession = memorySession ? undefined :
+      profile ? profileWake('session-storage', store.loadSessionState) : store.loadSessionState();
     try {
       const [core, settings, files, saved, idle] = await Promise.all([
         this.core ?? loadVaultCore(),
-        store.loadSettings(),
-        store.loadVaultFiles(),
+        profile ? profileWake('local-storage', store.loadSettings) : store.loadSettings(),
+        profile ? profileWake('indexeddb', store.loadVaultFiles) : store.loadVaultFiles(),
         memorySession ?? readSession,
-        readSession ? browser.idle.queryState(IDLE_DETECTION_SECONDS) : undefined,
+        readSession
+          ? (profile ? profileWake('idle', () => browser.idle.queryState(IDLE_DETECTION_SECONDS)) : browser.idle.queryState(IDLE_DETECTION_SECONDS))
+          : undefined,
       ]);
+      if (profile) performance.mark('vault:wake:prepare-joined');
       if (generation !== this.generation) return;
       this.core = core;
       this.engine ??= new core.WasmVaultEngine();
@@ -373,7 +420,9 @@ export class VaultController {
       // An interrupted sync can persist a new remote wrap before clearing storage.session.
       let needsRemoteKey = files.remoteKeyUpdate;
       if (!memorySession && needsRemoteKey === undefined) {
+        const started = profile ? performance.now() : 0;
         needsRemoteKey = await this.needsRemoteKey(files);
+        if (profile) performance.measure('vault:wake:remote-anchor', { start: started });
         if (generation !== this.generation) return;
         this.files = { ...files, remoteKeyUpdate: needsRemoteKey };
       }
@@ -407,6 +456,7 @@ export class VaultController {
       prf: this.settings?.prf ? { credentialId: this.settings.prf.credentialId, salt: this.settings.prf.salt } : undefined,
       vaultId: this.files?.vaultId, keyEpoch: this.files?.keyEpoch,
       autoLockMinutes: this.settings!.autoLockMinutes, changesSinceBackup: this.files?.changesSinceBackup ?? 0,
+      localChangeCount: this.files ? localChangeCount(this.files) : 0,
       ...(this.files?.backedUpChangeCount !== undefined && { localBackupConfirmed: true as const }),
       ...(this.files?.localBackupConfirmedAt !== undefined && { localBackupConfirmedAt: this.files.localBackupConfirmedAt }) };
   }
@@ -883,10 +933,13 @@ export class VaultController {
     const pending = !!anchor && (anchor.pack ? hasPendingPackWork({ ...anchor, pack: { ...anchor.pack, checkFailed: false } }) :
       !!(anchor.draftCount || anchor.outbox || anchor.rotationFrom != null || anchor.localRestoreHeld || await store.hasPendingWal(files.vaultId)));
     check();
+    // Only the verified, settled snapshot covers this local revision, not an earlier receipt or directory check.
+    const covered = anchor && !pending && !itemConflicts && !siteConflicts && update.writable && update.writableSyncAt !== undefined;
     const changed = await saveDavProgress(target, {
       conflicts: update.linked === false ? 0 : itemConflicts + siteConflicts,
       itemConflicts: update.linked === false ? 0 : itemConflicts,
       pending: update.linked === false ? false : pending, ...update,
+      ...(covered && { writableSyncChangeCount: localChangeCount(files) }),
     }, check);
     if (changed) this.notifyDavIndicator();
   }
@@ -1037,14 +1090,20 @@ export class VaultController {
               this.davClock = undefined;
             },
           });
+          const progress = (result: SyncResult, observedData: boolean) => ({ target, linked: true,
+            ...davResultProgress(result, { writable, observedData, writableSyncAt: priorProgress?.writableSyncAt }) });
+          let reported = false;
           const result = await runWholeSync({
             files, session, anchor, material, device: (await store.loadJournal(files.vaultId)).clock?.deviceId,
             transport,
-            writable, verifyCurrentPackage: !priorProgress?.cloudCopyAt || writable && !priorProgress.writableSyncAt,
+            writable, verifyCurrentPackage: !priorProgress?.cloudCopyAt ||
+              writable && priorProgress.writableSyncChangeCount !== localChangeCount(files),
             check: current,
-            commit: (next, updated) => this.enqueue(async () => {
+            commit: (next, updated, verified) => this.enqueue(async () => {
               current();
-              await this.commitWholePack(next, updated, current);
+              // Record coverage for the committed revision before a queued edit can change it.
+              await this.commitWholePack(next, updated, current, verified && progress(verified, true));
+              reported ||= !!verified;
               if (next.observedHead) await this.reflectDavProgress(current, { target, outcome: 'key-update' });
               revision = ++this.packRevision;
             }),
@@ -1062,9 +1121,7 @@ export class VaultController {
           }
           await recordCheck(false);
           current();
-          await this.enqueue(async () => this.reflectDavProgress(current, { target, linked: true,
-            ...davResultProgress(result, { writable, observedData: transport.stats.packageDownloadBytes > 0,
-              writableSyncAt: priorProgress?.writableSyncAt }) }));
+          if (!reported) await this.enqueue(() => this.reflectDavProgress(current, progress(result, false)));
           return result;
         } catch (error) {
           if (error === packChanged) return { kind: 'deferred', pending: true };
@@ -1088,9 +1145,6 @@ export class VaultController {
       check();
       let observedData = false;
       const context: DavContext = { ...connection,
-        observeRead: (path, bytes) => {
-          if (bytes && path.endsWith('.bin') && (path.startsWith('snap_') || path.startsWith('wal/'))) observedData = true;
-        },
         observeClock: async (offset: number | null, receivedAt: number) => {
           await observeDavClock(files.vaultId, offset, receivedAt, connection.check);
           this.davClock = undefined;
@@ -1106,9 +1160,10 @@ export class VaultController {
         pending: await store.hasPendingWal(files.vaultId),
         compactWhenIdle: message.type === 'webdav-scheduled',
         forceHead: message.type === 'webdav-sync' || writable && priorProgress?.outcome === 'failed',
-        verifyRemote: !priorProgress?.cloudCopyAt || writable && !priorProgress.writableSyncAt,
+        verifyRemote: !priorProgress?.cloudCopyAt || writable && priorProgress.writableSyncChangeCount === undefined,
         context,
         observeVersion: strong => { strongVersion = strong; },
+        observeData: () => { observedData = true; },
         commit: async (next, current, consume, clock) => {
           check();
           await store.saveRemoteAnchor(next, current, clock, false, consume);
@@ -1132,7 +1187,8 @@ export class VaultController {
     } finally { config.password = ''; config.username = ''; }
   }
 
-  private async commitWholePack(next: store.RemoteAnchor, files: store.VaultFiles, check: () => void) {
+  private async commitWholePack(next: store.RemoteAnchor, files: store.VaultFiles, check: () => void,
+    progress?: DavProgressUpdate & { target?: DavTarget }) {
     check();
     const previous = this.files;
     await store.saveRemoteAnchor(next, files, undefined, false, false);
@@ -1146,7 +1202,7 @@ export class VaultController {
       }
       void browser.runtime.sendMessage({ target: 'vault-event', type: 'sync-changed' }).catch(() => undefined);
     }
-    await this.reflectDavProgress(check).catch(() => undefined);
+    await this.reflectDavProgress(check, progress).catch(() => undefined);
     this.notifyDavIndicator();
     notifyDavPending();
   }
@@ -1223,9 +1279,12 @@ export class VaultController {
           await this.markDavPending(files.vaultId, check);
           await this.commitWholePack(next, restored, check);
           if (!readOnly) {
+            const target = await savedDavTarget(files.vaultId);
+            const prior = target && await readDavProgress(target);
             const result = await runWholeSync({ files: restored, session, anchor: next, material, transport, writable: true,
               check, authorize: async stamp => stamp === guard.stamp,
-              commit: (updated, current) => this.commitWholePack(updated, current, check) });
+              commit: (updated, current, verified) => this.commitWholePack(updated, current, check, verified && { target, linked: true,
+                ...davResultProgress(verified, { writable: true, observedData: true, writableSyncAt: prior?.writableSyncAt }) }) });
             if (result.kind === 'confirm-deletion' || result.kind === 'deferred' || result.kind === 'key-update' || result.kind === 'empty')
               throw new Error('历史已恢复到本机，待网盘同步。请在设置中查看同步状态。');
           }
@@ -1259,13 +1318,18 @@ export class VaultController {
         });
       }
       const { clock } = await store.loadJournal(files.vaultId);
-      return await restoreHistory(client, anchor, session, files, prepared, clock, message.stamp, check,
+      const target = await savedDavTarget(files.vaultId);
+      const prior = target && await readDavProgress(target);
+      const count = await restoreHistory(client, anchor, session, files, prepared, clock, message.stamp, check,
         (version, pendingCompaction) => store.saveRemoteAnchor({ ...anchor, pendingCompaction }, files, version, false, false), async (next, committed) => {
           check();
           await store.saveRemoteAnchor(next, committed, undefined, false, false);
           check();
           reload(committed);
         });
+      await this.reflectDavProgress(check, { target, linked: true, ...davResultProgress({ kind: 'synced', pending: false },
+        { writable: true, observedData: true, writableSyncAt: prior?.writableSyncAt }) });
+      return count;
     } finally { config.password = ''; config.username = ''; }
   }
 
@@ -1480,9 +1544,11 @@ export class VaultController {
       if (!opening.status.unlocked && this.files && await this.needsRemoteKey(this.files))
         opening.status.remoteKeyUpdate = true;
       if (opening.status.unlocked) {
-        const touch = this.touch();
+        const touch = import.meta.env.WXT_WAKE_PROFILE === '1' ? profileWake('open-touch', () => this.touch()) : this.touch();
         try {
+          const started = import.meta.env.WXT_WAKE_PROFILE === '1' ? performance.now() : 0;
           opening.items = JSON.parse(engine.list_summaries_json()) as ItemSummary[];
+          if (import.meta.env.WXT_WAKE_PROFILE === '1') performance.measure('vault:wake:open-summaries', { start: started });
         } finally { await touch; }
         check();
         if (!this.files?.packRules) this.scheduleDav();
@@ -1794,19 +1860,22 @@ export class VaultController {
       case 'autofill-has-login': {
         const url = webUrl(message.url);
         const { equivalentDomains } = await this.readAutofillSettings(check);
-        return (JSON.parse(engine.list_summaries_json()) as ItemSummary[]).some(summary => {
-          if (summary.trashed || summary.kind !== 'login') return false;
-          const item = JSON.parse(engine.get_item_json(summary.id, true)) as VaultItem;
-          return this.autofillMatches(item, 'login', url, equivalentDomains);
-        });
+        const records = JSON.parse(engine.login_match_uris_json()) as LoginMatchUris[];
+        return records.some(uris => loginUrisMatch(uris, url, equivalentDomains));
       }
       case 'autofill-candidates': {
         return this.fillCandidates(webUrl(message.url), message.kind, message.groups, 30);
       }
       case 'autofill-read': {
         await this.requireItemProof(message.id, message.proof, check);
+        const url = webUrl(message.url);
+        if (message.kind === 'username') {
+          const account = this.loginFillData(message.id, false);
+          if (!account || !loginUrisMatch(account.uris, url, message.groups)) throw new Error('凭证不匹配当前网页。');
+          return { values: { username: account.username } } satisfies FillPayload;
+        }
         const item = JSON.parse(engine.get_item_json(message.id, true)) as VaultItem;
-        if (!this.autofillMatches(item, message.kind, webUrl(message.url), message.groups)) throw new Error('凭证不匹配当前网页。');
+        if (!this.autofillMatches(item, message.kind, url, message.groups)) throw new Error('凭证不匹配当前网页。');
         const text = (key: string) => typeof item.data[key] === 'string' ? item.data[key] as string : '';
         let values: Record<string, string>;
         if (message.kind === 'otp') {
@@ -1825,10 +1894,10 @@ export class VaultController {
             tel: text('phone'), email: text('email'), 'address-line1': text('addressLine'), 'street-address': text('addressLine'),
             'address-level1': text('province'), 'address-level2': text('city'), 'postal-code': text('postalCode'), country: text('country'), organization: text('company') };
         } else {
-          values = message.kind === 'username' ? { username: text('username') } : { username: text('username'), password: text('password') };
+          values = { username: text('username'), password: text('password') };
         }
         const requested = new Set(Array.isArray(message.fields) ? message.fields.filter(field => typeof field === 'string' && field.length <= 256).slice(0, 64) : []);
-        const custom = Object.fromEntries(item.customFields.filter(field => !['username', 'otp'].includes(message.kind) && requested.has(field.name) && !internalFields.has(field.name))
+        const custom = Object.fromEntries(item.customFields.filter(field => message.kind !== 'otp' && requested.has(field.name) && !internalFields.has(field.name))
           .map(field => [field.name, field.value]));
         return { values, ...(Object.keys(custom).length ? { custom } : {}) } satisfies FillPayload;
       }
@@ -1942,7 +2011,7 @@ export class VaultController {
         const bytes = await derive<number[]>('wasm_export_vaultpack', [session.key, session.wrap, this.files.head, this.files.snap, message.password, Date.now()]);
         check();
         const { vaultId, keyEpoch } = this.files;
-        const changeCount = (this.files.backedUpChangeCount ?? 0) + this.files.changesSinceBackup;
+        const changeCount = localChangeCount(this.files);
         const authorization = await authorize(session.key, 'vaultpack:receipt:v1', receiptPayload(vaultId, keyEpoch, changeCount));
         check();
         const receipt: BackupReceipt = { vaultId, changeCount, authorization };
@@ -1951,7 +2020,7 @@ export class VaultController {
       case 'backup-saved': {
         const { vaultId, changeCount, authorization } = message.receipt ?? {};
         const backedUp = this.files.backedUpChangeCount ?? 0;
-        const total = backedUp + this.files.changesSinceBackup;
+        const total = localChangeCount(this.files);
         if (vaultId !== this.files.vaultId || !Number.isSafeInteger(changeCount) || changeCount < 0 || changeCount > total ||
             !validAuthorization(authorization) || !await verifyAuthorization(session.key, 'vaultpack:receipt:v1',
               authorization, receiptPayload(vaultId, this.files.keyEpoch, changeCount))) {
@@ -2185,17 +2254,19 @@ export class VaultController {
   private autofillKind(kind: string, fill: FillKind) {
     return kind === (fill === 'card' ? 'payment_card' : fill === 'identity' ? 'identity' : 'login');
   }
+  private loginFillData(id: string, includeOtpKind: boolean): LoginFillData | null {
+    return JSON.parse(this.engine!.login_fill_data_json(id, includeOtpKind)) as LoginFillData | null;
+  }
   private fillCandidates(url: URL, kind: FillKind, groups: string[][], limit: number): FillCandidate[] {
     const engine = this.engine!;
     const results: FillCandidate[] = [];
     for (const summary of JSON.parse(engine.list_summaries_json()) as ItemSummary[]) {
       if (summary.trashed || !this.autofillKind(summary.kind, kind)) continue;
-      const item = JSON.parse(engine.get_item_json(summary.id, true)) as VaultItem;
-      if (!this.autofillMatches(item, kind, url, groups)) continue;
+      const data = summary.kind === 'login' ? this.loginFillData(summary.id, kind !== 'username') : undefined;
+      if (summary.kind === 'login' && (!data || !loginUrisMatch(data.uris, url, groups) || kind === 'otp' && !data.otpKind)) continue;
       results.push({
-        id: item.id, title: item.title, account: item.data.kind === 'login' ? String(item.data.username ?? '') : summary.subtitle,
-        requireReprompt: item.requireReprompt, otpKind: typeof item.data.totpUri === 'string'
-          ? item.data.totpUri.startsWith('otpauth://hotp/') ? 'hotp' : 'totp' : undefined,
+        id: summary.id, title: summary.title, account: data?.username ?? summary.subtitle,
+        requireReprompt: summary.requireReprompt, otpKind: data?.otpKind,
       });
       if (results.length >= limit) break;
     }

@@ -40,8 +40,10 @@ pnpm run build
 
 构建后可用 `pnpm run dev` 启动开发模式。`pnpm run test:rust` 运行 Rust 工作区测试，`pnpm run test:extension` 运行扩展的 Vitest 测试。
 
-Playwright 浏览器回归入口和夹具放在 `scripts/*.cjs`，`tests/e2e/` 目前只有 `.gitkeep`。构建后从仓库根目录按需运行 `pnpm run test:smoke`、`pnpm run test:autofill`、`pnpm run test:sidepanel`、`pnpm run test:data-safety`、`pnpm run test:pack-sync`、`pnpm run test:passkeys` 等命令。[完整命令列表](package.json)
+Playwright 浏览器回归入口放在 `scripts/*.cjs`，相关夹具也与脚本同目录，`tests/e2e/` 目前只有 `.gitkeep`。构建后从仓库根目录按需运行 `pnpm run test:smoke`、`pnpm run test:autofill`、`pnpm run test:wave-2`、`pnpm run test:sidepanel`、`pnpm run test:data-safety`、`pnpm run test:pack-sync`、`pnpm run test:passkeys` 等命令。[完整命令列表](package.json)
 
 [Wave 1 执行规格](docs/wave-1/spec.md) · [候选包与验收记录](docs/wave-1/delivery.md)。网盘状态与备份提醒、锁库续填和当前网站标记入口已在本地候选实现；Edge、Helium 的功能回归已通过，WASM 冷恢复门槛和人工项仍未签收。该候选不是上面的 v0.2.1 正式版。
+
+源码中的「当前网站 → 填充诊断」可检查填充状态。选择「填入并继续」后，Vault 最多等待 5 秒补填同一表单的密码框。Wave 2 本地候选已通过双浏览器合成功能回归，真实站点 H3 和冷恢复性能仍待签收。[Wave 2 执行规格](docs/wave-2/spec.md) · [实施切片](docs/wave-2/tickets.md) · [候选包与验收](docs/wave-2/delivery.md)
 
 [技术架构](密码管理器浏览器插件-技术架构与选型文档.md) · [开发计划](分期开发与验证计划.md) · [反馈问题](https://github.com/IZRINO/vault-extension/issues) · [MIT 许可证](LICENSE)

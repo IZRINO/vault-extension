@@ -291,7 +291,7 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
           {onList && sync?.kind === 'conflicts' && !!sync.itemConflicts && <div className="banner banner-warn">
             <button type="button" className="btn" onClick={() => void openConflictReview().catch(fail)}>处理 {sync.itemConflicts} 项同步冲突</button>
           </div>}
-          {onList && <SiteSettings items={items} />}
+          {onList && <SiteSettings items={items} onOpenDomains={() => void go('settings', 'domains')} />}
           {tab === 'vault' && screen.name === 'list' && <VaultList items={items} query={query} filter={filter} status={status} sync={sync}
             setFilter={setFilter} clearQuery={() => setQuery('')} open={summary => void open(summary)} quickCopy={quickCopy}
             create={() => create('login')} restore={item => void setTrashed(item, false)} remove={item => void remove(item)}

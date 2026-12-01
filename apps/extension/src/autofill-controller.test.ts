@@ -16,6 +16,7 @@ let settings: AutofillSettings;
 let tabWait: Promise<void> | undefined;
 let handle: ReturnType<typeof vi.fn<(message: { type: string }) => Promise<unknown>>>;
 let sendMessage: ReturnType<typeof vi.fn>;
+let deliverStagedPassword: ReturnType<typeof vi.fn>;
 const keyEpoch = 2;
 const unlockedStatus = { unlocked: true, configured: true, vaultId: 'fixture-vault', keyEpoch, pinEnabled: false,
   autoLockMinutes: 15, changesSinceBackup: 0 };
@@ -45,7 +46,11 @@ beforeEach(() => {
     tabs: { get: async () => { await tabWait; return { id: 1, url: tabUrl }; }, sendMessage },
     storage: { local: { get: async () => ({}) } },
   });
-  controller = new AutofillController({ handle, get lockedForContinuation() { return initializedLocked; },
+  deliverStagedPassword = vi.fn(async (_request, confirm, deliver) => {
+    await confirm();
+    await deliver('fixture-secret');
+  });
+  controller = new AutofillController({ handle, deliverStagedPassword, get lockedForContinuation() { return initializedLocked; },
     async deliverContinuedLogin(request: ContinuedLogin, confirm: () => Promise<void>,
     deliver: (payload: FillPayload) => Promise<void>) {
     await confirm();
@@ -53,6 +58,61 @@ beforeEach(() => {
     await confirm();
     await deliver(payload);
   } } as unknown as VaultController);
+});
+
+async function openStagedForm(options: { crossOrigin?: boolean; reprompt?: boolean; ready?: boolean; selected?: boolean } = {}) {
+  const tab = { id: 1, url: options.crossOrigin ? top : url, active: true, windowId: 5 };
+  const original = { ...source, frameId: options.crossOrigin ? 3 : 0, tab };
+  Object.assign(browser.tabs, { get: async () => ({ ...tab }) });
+  handle.mockImplementation(async message => {
+    if (message.type === 'status') return unlockedStatus;
+    if (message.type === 'autofill-settings') return settings;
+    if (message.type === 'login-mark') return [];
+    if (message.type === 'autofill-candidates') return [{ ...firstCandidate, requireReprompt: options.reprompt === true }];
+    if (message.type === 'autofill-read') return { values: { username: 'test' } };
+  });
+  sendMessage.mockImplementation(async (_tab, message, target) => {
+    expect(target.documentId).toBe(original.documentId);
+    if (message.type === 'probe') return { ready: true, url, fields: [], staged: true };
+    if (message.type === 'stage-account') {
+      expect(deliverStagedPassword).not.toHaveBeenCalled();
+      if (options.selected === false) controller.selected(2, 5);
+      return { ready: options.ready !== false, url };
+    }
+    if (message.type === 'stage-probe') return { ready: true, url };
+    return { filled: true };
+  });
+  const { token } = await controller.handle({ type: 'begin', kind: 'username', staged: true }, original) as { token: string };
+  return { token, inline: { ...menu, tab }, select: { type: 'fill' as const, token, id: firstCandidate.id, confirmCrossOrigin: true } };
+}
+
+describe('same-form staged login authorization', () => {
+  it('only reads the username until the explicitly authorized document proves the password field is ready', async () => {
+    const { inline, select } = await openStagedForm();
+    await expect(controller.handle({ type: 'menu', token: select.token }, inline)).resolves.toMatchObject({ staged: true });
+    await controller.handle({ ...select, continueLogin: true }, inline);
+    expect(handle.mock.calls.filter(([message]) => message.type === 'autofill-read').map(([message]) => message))
+      .toEqual([expect.objectContaining({ kind: 'username' })]);
+    expect(deliverStagedPassword).toHaveBeenCalledTimes(1);
+    expect(sendMessage.mock.calls.filter(([, message]) => message.type === 'stage-fill')).toHaveLength(1);
+    await expect(controller.handle({ ...select, continueLogin: true }, inline)).rejects.toThrow('已失效');
+  });
+
+  it('leaves the ordinary username-only action unchanged', async () => {
+    const { inline, select } = await openStagedForm();
+    await controller.handle(select, inline);
+    expect(handle).toHaveBeenCalledWith(expect.objectContaining({ type: 'autofill-read', kind: 'username' }));
+    expect(deliverStagedPassword).not.toHaveBeenCalled();
+    expect(sendMessage.mock.calls.filter(([, message]) => message.type.startsWith('stage-'))).toHaveLength(0);
+  });
+
+  it.each([{ ready: false }, { selected: false }, { crossOrigin: true }, { reprompt: true }])(
+    'does not release passwords without a valid same-form authorization (%j)', async options => {
+      const { inline, select } = await openStagedForm(options);
+      await controller.handle({ ...select, continueLogin: true }, inline).catch(() => undefined);
+      expect(deliverStagedPassword).not.toHaveBeenCalled();
+      expect(sendMessage.mock.calls.filter(([, message]) => message.type === 'stage-fill')).toHaveLength(0);
+    });
 });
 
 async function requestLocked(options: { crossOrigin?: boolean; candidates?: typeof firstCandidate[]; initialized?: boolean } = {}) {
