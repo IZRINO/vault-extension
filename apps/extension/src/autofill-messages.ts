@@ -12,18 +12,30 @@ export interface MenuState {
   kind: FillKind; candidates: FillCandidate[];
   capture?: { account: string; updating: boolean; ambiguous: boolean; requireReprompt: boolean };
 }
+export interface LockedFillPrompt { token: string; expires: number }
+export const LOCKED_FILL_PORT = 'vault-locked-fill';
+export type FillOpening = { token: string } | { unlockToken: string; expires: number; panelOpened?: boolean };
+export interface ContinuedLogin {
+  id: string; url: string; kind: 'login' | 'username'; manual: boolean;
+  vaultId: string; keyEpoch: number; frameId: number; markSet?: string;
+}
+export interface MarkPage { tabId: number; windowId: number; url: string }
 export type MarkingMessage =
   | { type: 'mark-get' }
-  | { type: 'mark-manage' }
-  | { type: 'mark-start'; key?: string }
-  | { type: 'mark-enable'; key: string; enabled: boolean }
-  | { type: 'mark-delete'; key: string }
+  | { type: 'mark-manage'; page: MarkPage }
+  | { type: 'mark-match'; page: MarkPage }
+  | { type: 'mark-start'; key?: string; page: MarkPage }
+  | { type: 'mark-enable'; page: MarkPage; key: string; enabled: boolean }
+  | { type: 'mark-delete'; page: MarkPage; key: string }
   | { type: 'mark-ready'; token: string }
   | { type: 'mark-cancel'; token: string }
   | { type: 'mark-save'; token: string; draft: MarkDraft };
 export type AutofillMessage =
   | MarkingMessage
   | { type: 'begin'; kind: FillKind; manual?: true; markId?: string; markSet?: string }
+  | { type: 'locked-open' | 'locked-ready' | 'locked-ping'; token: string }
+  | { type: 'locked-cancel'; token: string; windowId?: number }
+  | { type: 'locked-current'; windowId?: number }
   | { type: 'flags' }
   | { type: 'pending' }
   | { type: 'capture'; username: string; password: string }

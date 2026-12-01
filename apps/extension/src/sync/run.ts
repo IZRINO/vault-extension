@@ -15,6 +15,13 @@ const requireUpdate = () => new Error('远端主密码已更新。请用新主�
 const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((byte, index) => byte === b[index]);
 const walBytes = (objects: readonly RemoteWal[]) => objects.reduce((sum, { bytes }) => sum + bytes.length, 0);
 
+export function requireRemoteHistory(current: RemoteHeadInfo, known: RemoteHeadInfo) {
+  if (current.vaultId !== known.vaultId || current.keyEpoch < known.keyEpoch || current.snapshotEpoch < known.snapshotEpoch ||
+      (current.snapshotEpoch === known.snapshotEpoch &&
+       (current.snapshotId !== known.snapshotId || current.root.some((value, index) => known.root[index] !== value))) ||
+      (current.snapshotEpoch > known.snapshotEpoch && !current.history.includes(known.snapshotId))) throw rejectHistory();
+}
+
 type CipherState = Pick<VaultFiles, 'head' | 'snap'>;
 type Verification = { before: number; after: number; removed: number; stamp: string; blocked: boolean };
 export type SyncResult =
@@ -30,8 +37,10 @@ interface RunOptions {
   clock?: JournalClock;
   pending: boolean;
   forceHead: boolean;
+  verifyRemote?: boolean;
   compactWhenIdle?: boolean;
   context: DavContext;
+  observeVersion?(strong: boolean): void;
   commit(anchor: RemoteAnchor, files: VaultFiles, consume: boolean, clock?: JournalClock): Promise<void>;
   authorize(stamp: string): Promise<boolean>;
 }
@@ -55,7 +64,8 @@ function matchedReceipts(saved: Uint8Array | undefined, current: number[]): Uint
 }
 
 export async function runDavSync(config: WebDavConfig, options: RunOptions, request = fetch): Promise<SyncResult> {
-  const { files, session, clock, pending, context, forceHead } = options;
+  const { files, session, clock, pending, context, verifyRemote } = options;
+  const forceHead = options.forceHead || verifyRemote;
   let anchor = options.anchor;
   const writeVerified = config.writeVerified && !anchor.localRestoreHeld;
   if (anchor.endpoint !== await endpointFingerprint(config.url)) {
@@ -87,10 +97,7 @@ export async function runDavSync(config: WebDavConfig, options: RunOptions, requ
   const unchangedHead = sameBytes(head.bytes, anchor.head);
   let info = unchangedHead ? oldHead : await derive<RemoteHeadInfo>('sync:authenticate-head', [head.bytes, key, wrap]);
   check();
-  if (info.keyEpoch < oldHead.keyEpoch || info.snapshotEpoch < oldHead.snapshotEpoch ||
-      (info.snapshotEpoch === oldHead.snapshotEpoch &&
-       (info.snapshotId !== oldHead.snapshotId || info.root.some((value, index) => oldHead.root[index] !== value))) ||
-      (info.snapshotEpoch > oldHead.snapshotEpoch && !info.history.includes(oldHead.snapshotId))) throw rejectHistory();
+  requireRemoteHistory(info, oldHead);
   if (anchor.rotationFrom === info.keyEpoch && files.keyEpoch === info.keyEpoch + 1) {
     if (!writeVerified || !head.etag) return { kind: 'read-only', pending: true };
     const proposed = new Uint8Array(await derive<number[]>('sync:publish-wrap', [key, wrap, head.bytes, files.head]));
@@ -123,13 +130,13 @@ export async function runDavSync(config: WebDavConfig, options: RunOptions, requ
   const missing = cache.filter(({ id }) => !listed.has(id));
   let remoteSnap = anchor.snap;
   const history: RemoteWal[] = [];
-  if (snapChanged) {
+  if (snapChanged || verifyRemote) {
     const latest = await client.get(`${info.snapshotId}.bin`, SNAPSHOT_LIMIT);
     if (!latest || latest === 'unchanged') throw rejectHistory();
     remoteSnap = latest.bytes;
-    history.push({ id: oldHead.snapshotId.slice(5), bytes: anchor.snap });
+    if (snapChanged && !verifyRemote) history.push({ id: oldHead.snapshotId.slice(5), bytes: anchor.snap });
   }
-  const remoteWals = await fetchRemoteWal(client, listing, cache);
+  const remoteWals = await fetchRemoteWal(client, listing, cache, verifyRemote);
   let outbox = anchor.outbox;
   const localHead = new Uint8Array(info.localHead);
   const withAncestors = replayWithAncestors(client, info, history);
@@ -141,6 +148,12 @@ export async function runDavSync(config: WebDavConfig, options: RunOptions, requ
   check();
   const absorbed = new Set(remote.included);
   if (missing.some(({ id }) => !absorbed.has(id))) throw rejectHistory();
+  if (verifyRemote) {
+    const latest = await client.get('head.bin', HEAD_LIMIT);
+    if (!latest || latest === 'unchanged' || !sameBytes(latest.bytes, head.bytes)) throw rejectHistory();
+    head = latest;
+  }
+  options.observeVersion?.(!!head.etag);
   const realized = outbox && absorbed.has(outbox.id);
   if (realized) {
     const copy = remoteWals.find(({ id }) => id === outbox!.id);

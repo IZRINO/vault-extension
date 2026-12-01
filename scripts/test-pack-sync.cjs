@@ -26,8 +26,8 @@ const recordPath = /^\/dav\/vault\/versions\/v_[0-9a-f]{32}\.txt$/;
 const proofPath = /^\/dav\/vault\/(?:versions\/|packages\/)?pack_verify_[0-9a-f]{32}\.(bin|txt)$/;
 const records = dav => [...dav.objects.keys()].filter(key => recordPath.test(key));
 
-async function openBrowser(name, resources, priorProfile, { install = extension, args = [] } = {}) {
-  const profile = priorProfile || await fs.mkdtemp(path.join(os.tmpdir(), 'vault-pack-sync-'));
+async function openBrowser(name, resources, priorProfile, { install = extension, args = [], profilePrefix = 'vault-pack-sync-' } = {}) {
+  const profile = priorProfile || await fs.mkdtemp(path.join(os.tmpdir(), profilePrefix));
   if (!priorProfile) resources.profiles.add(profile);
   const context = await chromium.launchPersistentContext(profile, {
     executablePath: browsers[name],
@@ -60,12 +60,31 @@ const write = (device, title) => device.send({ type: 'upsert', itemJson: JSON.st
 const items = device => device.send({ type: 'list' });
 const titles = async device => (await items(device)).map(row => row.title).sort();
 const status = device => device.send({ type: 'webdav-status' });
+const indicator = device => device.send({ type: 'webdav-indicator' });
 const activeRules = device => device.send({ type: 'autofill-settings' });
 const sync = device => device.send({ type: 'webdav-sync' });
 const enable = device => device.send({ type: 'webdav-enable-write', masterPassword: master });
 const assertRulesFit = view => expect.poll(() => view.locator('.site-rule-list').evaluateAll(lists =>
   lists.length > 0 && lists.every(list => list.scrollWidth <= list.clientWidth))).toBe(true);
 const assertNoManualTestDirectory = view => expect(view.getByRole('textbox', { name: /测试目录/ })).toHaveCount(0);
+const actionState = device => device.view.evaluate(async () => ({
+  title: await chrome.action.getTitle({}),
+  badge: await chrome.action.getBadgeText({}),
+}));
+
+async function verifySyncSurface(device, { kind, label, badge = '', popup = false }) {
+  await expect.poll(async () => (await indicator(device)).kind).toBe(kind);
+  await expect.poll(() => actionState(device)).toMatchObject({ title: expect.stringContaining(label), badge });
+  if (popup) {
+    const view = await device.view.context().newPage();
+    try {
+      await view.goto(new URL('/popup.html', device.view.url()).href);
+      await expect(view.locator('.sync-capsule summary')).toContainText(label);
+      assert.equal(await view.locator('.sync-capsule').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+    } finally { await view.close(); }
+  }
+  return actionState(device);
+}
 
 async function testConnection(view, config) {
   const fields = {
@@ -100,13 +119,14 @@ async function enableFromUi(device, masterPassword = master) {
   const { view } = device;
   await view.getByRole('button', { name: '设置', exact: true }).click();
   await view.getByRole('button', { name: /^网盘连接/ }).click();
-  await expect(view.getByText('网盘当前只读。上传本机变更前需验证写入。', { exact: true })).toBeVisible();
+  const readOnly = view.getByRole('main').getByText('网盘当前只读。上传本机变更前需验证写入。', { exact: true });
+  await expect(readOnly).toBeVisible();
   await view.getByRole('button', { name: '验证写入能力', exact: true }).click();
   await expect(view.getByLabel('当前主密码', { exact: true })).toBeVisible();
   await assertNoManualTestDirectory(view);
   await view.getByLabel('当前主密码', { exact: true }).fill(masterPassword);
   await view.getByRole('button', { name: '验证并启用网盘写入', exact: true }).click();
-  await expect(view.getByText('网盘当前只读。上传本机变更前需验证写入。', { exact: true })).toHaveCount(0);
+  await expect(readOnly).toHaveCount(0);
   assert.equal((await status(device)).writeVerified, true);
 }
 
@@ -196,10 +216,11 @@ function assertPublished(dav, name, since) {
   const recordWrite = rows.findIndex(row => row.path === name && row.method === 'PUT');
   assert(fileWrite >= 0 && readback > fileWrite && recordWrite > readback, 'Upload and full ciphertext readback precede commit');
   if (name === `${root}pack-root.txt`) {
-    const proofWrites = rows.slice(readback + 1, recordWrite).filter(row => proofPath.test(row.path) && row.method === 'PUT');
+    // v0.2.1 determines the safe exclusive write method before staging a production package.
+    const proofWrites = rows.slice(0, fileWrite).filter(row => proofPath.test(row.path) && row.method === 'PUT');
     const proofDirectories = new Set(proofWrites.map(({ path }) => path.slice(0, path.lastIndexOf('/') + 1)));
     assert.deepEqual([...proofDirectories].sort(), [root, `${root}packages/`, `${root}versions/`],
-      'Genesis proves the root, package, and version write paths after readback and before publishing the root');
+      'Genesis proves exclusive writes in all three directories before staging the production package');
   }
   return parents;
 }
@@ -311,6 +332,8 @@ async function verifyRuleConflicts(dav, edge, helium) {
   await sync(helium);
   assert.equal((await status(edge)).siteRuleConflicts, 1);
   assert.equal((await status(helium)).siteRuleConflicts, 1);
+  const edgeConflicts = await verifySyncSurface(edge, { kind: 'conflicts', label: '需要合并', badge: '1', popup: true });
+  const heliumConflicts = await verifySyncSurface(helium, { kind: 'conflicts', label: '需要合并', badge: '1', popup: true });
 
   const { view } = edge;
   await view.setViewportSize({ width: 330, height: 600 });
@@ -331,10 +354,13 @@ async function verifyRuleConflicts(dav, edge, helium) {
   await sync(helium);
   assert.equal((await status(helium)).siteRuleConflicts ?? 0, 0);
   assert.deepEqual((await activeRules(helium)).equivalentDomains, second);
+  const edgeResolved = await verifySyncSurface(edge, { kind: 'synced', label: '已同步' });
+  const heliumResolved = await verifySyncSurface(helium, { kind: 'synced', label: '已同步' });
 
   await setGroups(edge, domainGroups);
   await sync(edge);
   await sync(helium);
+  return { edgeConflicts, heliumConflicts, edgeResolved, heliumResolved };
 }
 
 async function verifyEditDuringSync(dav, edge, helium) {
@@ -343,10 +369,12 @@ async function verifyEditDuringSync(dav, edge, helium) {
   dav.state.beforePackList = async () => { entered.resolve(); await response.promise; };
   const editing = 'Saved during an in-flight check';
   const check = sync(edge).catch(error => error);
+  let running;
   let timer;
   try {
     await Promise.race([(async () => {
       await entered.promise;
+      running = await verifySyncSurface(edge, { kind: 'running', label: '同步中' });
       await write(edge, editing);
       assert((await titles(edge)).includes(editing));
       assert.equal((await status(edge)).pending, true);
@@ -360,11 +388,13 @@ async function verifyEditDuringSync(dav, edge, helium) {
     await check;
   }
   assert.equal((await status(edge)).pending, true, 'The earlier check must not acknowledge the subsequent edit');
+  const waiting = await verifySyncSurface(edge, { kind: 'waiting', label: '等待同步' });
   await sync(helium);
   assert(!(await titles(helium)).includes(editing));
   assert.equal((await sync(edge)).pending, false);
   await sync(helium);
   assert((await titles(helium)).includes(editing));
+  return { running, waiting };
 }
 
 async function verifyLockAndHistory(dav, edge, helium) {
@@ -406,6 +436,8 @@ async function verifySafety(dav, edge) {
   const name = records(dav).at(-1);
   const newest = dav.objects.get(name);
   const since = dav.transfers.length;
+  const warning = edge.view.getByRole('main').getByRole('status').filter({ hasText: '上次同步检查失败' });
+  let failed;
   try {
     dav.objects.delete(name);
     await edge.send({ type: 'lock' });
@@ -413,22 +445,25 @@ async function verifySafety(dav, edge) {
     await expect.poll(async () => (await status(edge)).checkFailed, {
       timeout: 15_000, message: 'The unlock check must leave a warning when authenticated history is missing',
     }).toBe(true);
+    failed = await verifySyncSurface(edge, { kind: 'failed', label: '同步失败' });
     await edge.view.reload();
     await edge.view.getByRole('button', { name: '设置', exact: true }).click();
     await edge.view.getByRole('button', { name: /^网盘连接/ }).click();
-    await expect(edge.view.getByText(/上次同步检查失败/)).toBeVisible();
+    await expect(warning).toBeVisible();
     await assert.rejects(sync(edge), /缺少|回滚/);
     assert.deepEqual(await titles(edge), expected);
     assert.equal(traffic(dav, since).packUploadBytes, 0);
   } finally { dav.objects.set(name, newest); }
   await sync(edge);
   assert.equal((await status(edge)).checkFailed, false);
-  await expect(edge.view.getByText(/上次同步检查失败/)).toHaveCount(0);
+  await expect(warning).toHaveCount(0);
 
+  const blocked = {};
   for (const code of [401, 429]) {
     dav.state.stopNextProbe = code;
     await sync(edge).catch(() => undefined);
     assert.equal((await status(edge)).paused, code);
+    blocked[code] = await verifySyncSurface(edge, { kind: 'blocked', label: '同步失败' });
     const stopped = dav.transfers.length;
     assert.equal((await sync(edge)).kind, 'paused');
     assert.deepEqual(dav.transfers.slice(stopped), []);
@@ -454,6 +489,7 @@ async function verifySafety(dav, edge) {
   assert.equal((await sync(edge)).kind, 'empty');
   assert.deepEqual(records(dav), remote);
   await edge.send({ type: 'lock' });
+  return { failed, blocked };
 }
 
 async function run() {
@@ -468,6 +504,7 @@ async function run() {
     }
     const edge = await openBrowser('edge', resources);
     const kit = await edge.send({ type: 'create', masterPassword: master, calibrate: false });
+    const off = await verifySyncSurface(edge, { kind: 'off', label: '网盘同步未开启' });
     await write(edge, baseline);
     await edge.send({ type: 'upsert', itemJson: JSON.stringify({
       id: '', title: hotpTitle, data: { kind: 'login', username: 'synthetic', password: fixturePassword, uris: [],
@@ -487,12 +524,16 @@ async function run() {
     assert.deepEqual(assertPublished(dav, `${root}pack-root.txt`, beginCreate), []);
     const create = traffic(dav, beginCreate);
 
+    const originalCopyTime = (await indicator(edge)).cloudCopyAt;
+    assert(Number.isSafeInteger(originalCopyTime));
     let since = dav.transfers.length;
     assert.deepEqual(await sync(edge), { kind: 'unchanged', pending: false });
     const idle = traffic(dav, since);
     assert(idle.metadataDownloadBytes > 0);
     assert.equal(idle.packUploadBytes, 0);
     assert.equal(idle.packDownloadBytes, 0);
+    assert.equal((await indicator(edge)).cloudCopyAt, originalCopyTime);
+    const edgeSynced = await verifySyncSurface(edge, { kind: 'synced', label: '已同步', popup: true });
     await edge.send({ type: 'lock' });
     since = dav.transfers.length;
     assert.equal((await sync(edge)).kind, 'locked');
@@ -507,18 +548,44 @@ async function run() {
     assert(entry);
     assert.equal((await helium.send({ type: 'get', id: entry.id })).data.password, fixturePassword);
     assert.equal((await helium.send({ type: 'status' })).vaultId, kit.vaultId);
+    const heliumReadOnly = await verifySyncSurface(helium, { kind: 'waiting', label: '等待同步', popup: true });
+    await expect(helium.view.getByText('尚未备份', { exact: true })).toBeVisible();
+    await expect(helium.view.getByText('已确认云端密文副本', { exact: true })).toBeVisible();
+    const first = await indicator(helium);
+    assert(Number.isSafeInteger(first.cloudCopyAt));
+    assert.equal(first.writableSyncAt, undefined);
+    const beforeProbe = dav.transfers.length;
+    await helium.send({ type: 'webdav-test' });
+    assert.equal((await indicator(helium)).writableSyncAt, undefined);
+    assert(dav.transfers.slice(beforeProbe).some(row => row.method === 'PROPFIND' && row.path === root));
+    assert(dav.transfers.slice(beforeProbe).every(row => ['GET', 'PROPFIND'].includes(row.method)));
     await enableFromUi(helium);
+    await sync(helium);
+    const heliumSynced = await verifySyncSurface(helium, { kind: 'synced', label: '已同步', popup: true });
+    assert(Number.isSafeInteger((await indicator(helium)).writableSyncAt));
+    await helium.view.getByRole('button', { name: '密码库', exact: true }).click();
+    await expect(helium.view.getByText('尚未备份', { exact: true })).toHaveCount(0);
+    dav.state.secondUsername = 'fixture-second-account';
+    await helium.send({ type: 'webdav-test', input: { ...dav.config, username: dav.state.secondUsername }, remember: true });
+    assert.equal((await indicator(helium)).cloudCopyAt, undefined);
+    assert.equal((await indicator(helium)).writableSyncAt, undefined);
+    await expect(helium.view.getByText('尚未备份', { exact: true })).toBeVisible();
+    await expect(helium.view.getByText('已确认云端密文副本', { exact: true })).toHaveCount(0);
+    await enableFromUi(helium);
+    await sync(helium);
+    await helium.view.getByRole('button', { name: '密码库', exact: true }).click();
+    await expect(helium.view.getByText('尚未备份', { exact: true })).toHaveCount(0);
     assert.equal((await edge.send({ type: 'unlock', password: master })).unlocked, true);
     await verifyInterruptedPublish(dav, edge, helium);
     await verifyConcurrent(dav, edge, helium);
-    await verifyRuleConflicts(dav, edge, helium);
-    await verifyEditDuringSync(dav, edge, helium);
+    const ruleConflictSurface = await verifyRuleConflicts(dav, edge, helium);
+    const editDuringSyncSurface = await verifyEditDuringSync(dav, edge, helium);
     const historyVersions = await verifyLockAndHistory(dav, edge, helium);
     const mergeRecovery = await verifyPackMergeRecovery({ edge, helium, openSource: () => openBrowser('edge', resources),
       config: dav.config, master });
 
     await helium.send({ type: 'lock' });
-    await verifySafety(dav, edge);
+    const safetySurface = await verifySafety(dav, edge);
     const declined = await openBrowser('edge', resources);
     await joinFromUi(declined, dav.config, 'recovery', kit.recoveryCode, false);
     assert.equal((await declined.send({ type: 'status' })).vaultId, kit.vaultId);
@@ -533,9 +600,13 @@ async function run() {
       rulesAdoptedAndSkipped: true, concurrentRulesResolved: true, historyVersions, lockRetainsPending: true, historyPreservesHotp: true,
       rollbackBlocked: true, authenticationAndThrottlingPaused: true, emptyAndBulkDeletionProtected: true, noPlaintext: true,
       genesisRestartRetainsIdentity: true, canJoinAfterLosingGenesis: true, automaticWriteProofInTarget: true,
-      concurrentStatusPreserved: true, failedCheckVisible: true, mergeRecovery };
-    await fs.mkdir('test-results', { recursive: true });
-    await fs.writeFile(path.join('test-results', 'pack-sync-loopback.json'), JSON.stringify(report, null, 2) + '\n', 'utf8');
+      concurrentStatusPreserved: true, failedCheckVisible: true, mergeRecovery,
+      wave1: { off, edgeSynced, heliumReadOnly, heliumSynced, ruleConflictSurface, editDuringSyncSurface, safetySurface,
+        readOnlyRecoveryReminder: true, writableSyncDismissesReminder: true, switchAccountRestoresReminder: true,
+        idleKeptCloudCopyTime: true } };
+    const output = path.resolve(process.env.VAULT_TEST_OUTPUT || 'test-results');
+    await fs.mkdir(output, { recursive: true });
+    await fs.writeFile(path.join(output, 'pack-sync-loopback.json'), JSON.stringify(report, null, 2) + '\n', 'utf8');
     console.log(JSON.stringify(report));
   } finally {
     const cleanup = outcomes => {
@@ -554,5 +625,5 @@ async function run() {
   }
 }
 
-module.exports = { openBrowser, enableFromUi };
+module.exports = { openBrowser, enableFromUi, publishTogether };
 if (require.main === module) run().catch(error => { console.error(error); process.exitCode = 1; });

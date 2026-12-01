@@ -11,6 +11,7 @@
     "test:smoke": "node scripts/smoke-extension.cjs",
     "test:wakeup": "node scripts/test-wakeup.cjs",
     "test:sidepanel": "node scripts/test-sidepanel.cjs",
+    "test:locked-fill": "node scripts/test-locked-fill.cjs",
     "test:data-safety": "node scripts/test-data-safety.cjs",
     "test:phase-2": "node scripts/test-phase-2.cjs",
     "test:autofill": "node scripts/test-autofill.cjs",

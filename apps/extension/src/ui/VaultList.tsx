@@ -1,6 +1,7 @@
-import { ArchiveRestore, Copy, CreditCard, KeyRound, LockKeyhole, PackageOpen, Pin, Plus, SearchX, Trash2, TriangleAlert, User, type LucideIcon } from 'lucide-react';
+import { ArchiveRestore, ChevronRight, Cloud, Copy, CreditCard, KeyRound, LockKeyhole, PackageOpen, Pin, Plus, SearchX, Trash2, TriangleAlert, User, type LucideIcon } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { ItemSummary } from '../vault-messages';
+import type { ItemSummary, VaultStatus } from '../vault-messages';
+import type { DavIndicator } from '../sync/connection';
 import { CopyButton, Ico } from './components';
 import { expiryLabel, filterItems, plateText, rowSubtitle } from './lib';
 import { useOps } from './Main';
@@ -27,8 +28,8 @@ function quickActions(item: ItemSummary): QuickAction[] {
   return [];
 }
 
-export default function VaultList({ items, query, filter, changesSinceBackup, setFilter, clearQuery, open, quickCopy, create, restore, remove, emptyTrash, backup, importCsv }: {
-  items: ItemSummary[] | undefined; query: string; filter: string; changesSinceBackup: number;
+export default function VaultList({ items, query, filter, status, sync, setFilter, clearQuery, open, quickCopy, create, restore, remove, emptyTrash, backup, importCsv }: {
+  items: ItemSummary[] | undefined; query: string; filter: string; status: VaultStatus; sync?: DavIndicator;
   setFilter(filter: string): void; clearQuery(): void; open(item: ItemSummary): void;
   quickCopy(item: ItemSummary, key: string, label: string): Promise<boolean>;
   create(): void; restore(item: ItemSummary): void; remove(item: ItemSummary): void; emptyTrash(expectedIds: string[]): void; backup(): void;
@@ -42,6 +43,9 @@ export default function VaultList({ items, query, filter, changesSinceBackup, se
   const filterName = filters.find(entry => entry.id === filter)?.label;
   const trash = filter === 'trash' ? (items ?? []).filter(item => item.trashed) : [];
   const now = Date.now();
+  const { changesSinceBackup, localBackupConfirmed, localBackupConfirmedAt } = status;
+  const backupAlert = !sync?.writableSyncAt &&
+    (changesSinceBackup >= 10 || (!!sync && sync.kind !== 'off' && !localBackupConfirmed));
   return <div className="view">
     <div className="toolbar">
       <div className="chips" role="group" aria-label="分类筛选">
@@ -49,11 +53,27 @@ export default function VaultList({ items, query, filter, changesSinceBackup, se
       </div>
       <button type="button" className="icon-btn toolbar-toggle" aria-label="回收站" title="回收站" aria-pressed={filter === 'trash'} onClick={() => setFilter(filter === 'trash' ? 'all' : 'trash')}><Ico of={Trash2} /></button>
     </div>
-    {changesSinceBackup >= 10 && filter !== 'trash' && <div className="banner banner-warn">
+    {backupAlert && filter !== 'trash' && <div className="banner banner-warn">
       <Ico of={TriangleAlert} />
-      <span className="grow">已经有 {changesSinceBackup} 处改动还没备份。存一份加密备份，电脑出问题时也能找回来。</span>
+      <div className="grow"><strong>{localBackupConfirmed ? '最近改动尚未备份' : '尚未备份'}</strong><p>{changesSinceBackup >= 10
+        ? `已有 ${changesSinceBackup} 处改动未存入本地备份。`
+        : sync?.cloudCopyAt ? '当前网盘已确认有密文副本。请再保存一份本地加密备份。'
+          : '当前连接还未完成可写同步。请保存一份本地加密备份。'}</p></div>
       <button type="button" className="btn btn-s" onClick={backup}>去备份</button>
     </div>}
+    {filter !== 'trash' && (sync?.cloudCopyAt || localBackupConfirmed) && <details className="fold backup-coverage">
+      <summary><Ico of={Cloud} /><span className="grow">{sync?.cloudCopyAt ? '已确认云端密文副本' : '已确认本地加密备份'}</span>
+        {sync?.pending && <small>有变更待同步</small>}<Ico of={ChevronRight} /></summary>
+      <ul className="fold-body backup-coverage-list">
+        <li><strong>云端密文副本</strong><p>{sync?.cloudCopyAt
+          ? <>已确认于 <time dateTime={new Date(sync.cloudCopyAt).toISOString()}>{new Date(sync.cloudCopyAt).toLocaleString('zh-CN')}</time>。</>
+          : '此网盘尚无已确认的副本。'}</p></li>
+        <li><strong>本地加密备份</strong><p>{localBackupConfirmedAt
+          ? <>已确认保存于 <time dateTime={new Date(localBackupConfirmedAt).toISOString()}>{new Date(localBackupConfirmedAt).toLocaleString('zh-CN')}</time>。</>
+          : localBackupConfirmed ? '已有确认保存的记录。' : '尚未确认保存本地备份文件。'}</p></li>
+        <li><strong>应急恢复码</strong><p>用于找回已有库的访问权，请离线保管。恢复凭证还需可用的密码库或加密备份。</p></li>
+      </ul>
+    </details>}
     {trash.length > 0 && <div className="trash-bar">
       <p className="hint">回收站共 {trash.length} 条凭证。{searching ? `当前搜索显示 ${visible.length} 条。` : '可以恢复，也可以永久删除。'}</p>
       <button type="button" className="btn btn-s btn-danger" disabled={busy} onClick={() => emptyTrash(trash.map(item => item.id))}>清空回收站</button>

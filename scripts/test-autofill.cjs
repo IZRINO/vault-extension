@@ -60,7 +60,8 @@ async function disableSubdomainFromPopup(context, id, origin, wildcard, read) {
     }).toBe(true);
     const evaluate = (fn, ...args) => evaluateNativePopup(cdp, popup.targetId, `(${fn})(...${JSON.stringify(args)})`);
     await expect.poll(() => evaluate((targetOrigin, rule) => {
-      const summary = [...document.querySelectorAll('summary')].find(node => node.textContent.includes(new URL(targetOrigin).host));
+      const site = document.querySelector('.current-site');
+      const summary = site?.textContent.includes(new URL(targetOrigin).host) && site.querySelector('summary');
       if (!summary) return false;
       if (!summary.parentElement.open) summary.click();
       const select = summary.parentElement.querySelector('select');

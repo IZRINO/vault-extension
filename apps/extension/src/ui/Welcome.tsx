@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ChevronRight, CircleCheck, Download, Fingerprint, Hash, KeyRound, LifeBuoy, Undo2 } from 'lucide-react';
+import { autofillRequest, LOCKED_FILL_PORT, type LockedFillPrompt } from '../autofill-messages';
 import { request, type VaultStatus } from '../vault-messages';
 import { readPrf } from '../webauthn';
 import { AreaField, ErrorBanner, Ico, SecretField } from './components';
@@ -31,8 +32,44 @@ export default function Welcome({ status, refresh, onCreated }: {
   const [calibrate, setCalibrate] = useState(true);
   const [strength, setStrength] = useState<Strength>();
   const [local, setLocal] = useState<'create' | 'restore'>();
+  const [pendingFill, setPendingFill] = useState<(LockedFillPrompt & { windowId: number }) | null>(null);
   const creating = !status.configured;
   const choosing = !status.remoteKeyUpdate && ((creating && local) || mode === 'recovery');
+  const continuation = pendingFill && pendingFill.expires > Date.now() ? pendingFill.token : undefined;
+  const continuationWindow = pendingFill?.windowId;
+
+  useEffect(() => {
+    if (creating || status.unlocked || status.remoteKeyUpdate) return;
+    let generation = 0;
+    const refreshPrompt = () => {
+      const current = ++generation;
+      void browser.windows.getCurrent().then(async ({ id }) => {
+        if (id == null) return null;
+        const prompt = await autofillRequest<LockedFillPrompt | null>({ type: 'locked-current', windowId: id });
+        return prompt ? { ...prompt, windowId: id } : null;
+      }).then(value => { if (current === generation) setPendingFill(value); })
+        .catch(() => { if (current === generation) setPendingFill(null); });
+    };
+    const onMessage = (message: { target?: string; type?: string }) => {
+      if (message?.target === 'vault-event' && message.type === 'locked-fill-changed') refreshPrompt();
+    };
+    browser.runtime.onMessage.addListener(onMessage);
+    refreshPrompt();
+    return () => { generation++; browser.runtime.onMessage.removeListener(onMessage); };
+  }, [creating, status.unlocked, status.remoteKeyUpdate]);
+  useEffect(() => {
+    if (!continuation) return;
+    const port = browser.runtime.connect({ name: `${LOCKED_FILL_PORT}:${continuationWindow}:${continuation}` });
+    return () => port.disconnect();
+  }, [continuation, continuationWindow]);
+
+  const resume = continuation && continuationWindow != null ? { token: continuation, windowId: continuationWindow } : undefined;
+
+  function cancelContinuation() {
+    if (!continuation) return;
+    setPendingFill(null);
+    void autofillRequest({ type: 'locked-cancel', token: continuation, windowId: continuationWindow }).catch(() => undefined);
+  }
 
   useEffect(() => {
     if (status.remoteKeyUpdate && mode !== 'master') { setMode('master'); setPassword(''); setRecovery(''); }
@@ -60,7 +97,7 @@ export default function Welcome({ status, refresh, onCreated }: {
         } else if (mode === 'recovery') {
           if (password !== confirmPassword) throw new Error('两次新主密码输入不一致。');
           await request({ type: 'recover', recoveryCode: recovery, newPassword: password });
-        } else await request(mode === 'pin' ? { type: 'unlock-pin', pin: password } : { type: 'unlock', password });
+        } else await request(mode === 'pin' ? { type: 'unlock-pin', pin: password, continuation: resume } : { type: 'unlock', password, continuation: resume });
         setPassword(''); setConfirmPassword(''); setRecovery('');
         await refresh();
       }
@@ -74,10 +111,11 @@ export default function Welcome({ status, refresh, onCreated }: {
     if (!prf) return;
     setBusy(true); setError('');
     void readPrf(prf.credentialId, prf.salt).then(async output => {
-      try { await request({ type: 'unlock-prf', output }); await refresh(); } finally { output.fill(0); }
+      try { await request({ type: 'unlock-prf', output, continuation: resume }); await refresh(); } finally { output.fill(0); }
     }).catch(e => setError(errorText(e))).finally(() => setBusy(false));
   }
   function switchMode(next: typeof mode) {
+    if (next === 'recovery') cancelContinuation();
     setMode(next); setPassword(''); setConfirmPassword(''); setError('');
   }
 
@@ -110,6 +148,10 @@ export default function Welcome({ status, refresh, onCreated }: {
       <p>{lede}</p>
     </div>
     <div className="door-panel">
+      {continuation && <div className="banner">
+        <span className="grow" role="status">解锁后继续在原网页填充。</span>
+        <button type="button" className="btn btn-s" onClick={cancelContinuation}>取消续填</button>
+      </div>}
       <form onSubmit={event => { event.preventDefault(); void submit(); }}>
         {mode === 'recovery' && <AreaField label="应急恢复码" rows={3} mono required autoFocus autoComplete="off" spellCheck={false} value={recovery} onChange={setRecovery}
           hint="在 Vault-Emergency-Kit.txt 文件里，13 组字母和数字。" />}

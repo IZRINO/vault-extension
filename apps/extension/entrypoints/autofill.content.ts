@@ -1,9 +1,19 @@
-import { autofillRequest, type FillKind, type FillPayload } from '../src/autofill-messages';
+import { autofillRequest, type FillKind, type FillOpening, type FillPayload } from '../src/autofill-messages';
 import { controls, fieldKey, fillControls, fillKind, safeAction, visible, type Control } from '../src/autofill-dom';
 import { defaultFlags, type SiteFlags } from '../src/autofill-settings';
-import { fillMarked, markedForm, markForTarget } from '../src/login-mark-dom';
+import { canSaveMark, fillMarked, markedForm, markForTarget } from '../src/login-mark-dom';
 import { openMarkPicker } from '../src/login-mark-picker';
 import { markKey, markSetKey, type LoginMark, type MarkDraft } from '../src/login-marks';
+
+type OriginalForm = {
+  url: string; target: Control; kind: FillKind; manual?: true; form: HTMLFormElement | null;
+  root: Document | ShadowRoot; action?: string; method?: string; fields: Control[]; signatures: string[];
+};
+type PendingFill = OriginalForm & { token: string; expires: number; notice?: HTMLDivElement; timer?: ReturnType<typeof setTimeout> };
+const relatedFields = (target: Control) => controls(target.form ?? target.getRootNode() as Document | ShadowRoot)
+  .filter(field => field.form === target.form && visible(field) && safeAction(field));
+const signature = (field: Control) => JSON.stringify([field.type, field.id, field.name, field.autocomplete, fieldKey(field),
+  field instanceof HTMLInputElement ? field.maxLength : undefined]);
 
 export default defineContentScript({
   matches: ['http://*/*', 'https://*/*'],
@@ -17,6 +27,8 @@ export default defineContentScript({
     let menuTarget: Control | undefined;
     let menuKind: FillKind | undefined;
     let menuMark: LoginMark | undefined;
+    let menuOrigin: OriginalForm | undefined;
+    let locked: PendingFill | undefined;
     let manualMenu = false;
     let lastUrl = location.href;
     let restoring = false;
@@ -27,6 +39,7 @@ export default defineContentScript({
     let marks: LoginMark[] = [];
     let markFetch = 0;
     let picker: ReturnType<typeof openMarkPicker> | undefined;
+    let openingMark: string | undefined;
     const extensionOrigin = 'chrome-extension://' + browser.runtime.id;
     const note = (message: string, error = false) => {
       const box = document.createElement('div');
@@ -43,9 +56,17 @@ export default defineContentScript({
     const remove = () => {
       stopHandshake?.(); stopHandshake = undefined;
       host?.remove(); host = undefined; token = undefined; menuTarget = undefined; menuKind = undefined; manualMenu = false;
-      menuMark = undefined;
+      menuMark = undefined; menuOrigin = undefined;
     };
-    const closePicker = () => { picker?.close(); picker = undefined; };
+    const clearLocked = (cancel: boolean) => {
+      const current = locked;
+      if (!current) return;
+      locked = undefined;
+      clearTimeout(current.timer);
+      current.notice?.remove();
+      if (cancel) void autofillRequest({ type: 'locked-cancel', token: current.token }).catch(() => undefined);
+    };
+    const closePicker = () => { openingMark = undefined; picker?.close(); picker = undefined; };
     const getMarks = async () => {
       if (window !== window.top) return;
       const epoch = ++markFetch;
@@ -59,6 +80,78 @@ export default defineContentScript({
       const detected = fillKind(target);
       if (detected && (!marks.length || (detected === 'card' || detected === 'identity') && !markedForm(marks, target))) return { kind: detected };
     };
+    const originalForm = (target: Control, kind: FillKind, manual?: true): OriginalForm => {
+      const fields = relatedFields(target);
+      return { url: location.href, target, kind, manual, form: target.form, root: target.getRootNode() as Document | ShadowRoot,
+        action: target.form?.action, method: target.form?.method, fields, signatures: fields.map(signature) };
+    };
+    const validForm = (original: OriginalForm, choice = choiceFor(original.target)): boolean => {
+      const { form, target, root, kind } = original;
+      if (ctx.isInvalid || original.url !== location.href || target.form !== form || target.getRootNode() !== root ||
+          form?.action !== original.action || form?.method !== original.method || !visible(target) || !safeAction(target) ||
+          !choice || choice.kind !== kind || !original.manual && flags.inlineDisabled) return false;
+      const fields = relatedFields(target);
+      if (fields.length !== original.fields.length ||
+          fields.some((field, index) => field !== original.fields[index] || signature(field) !== original.signatures[index])) return false;
+      if (choice.mark) return canSaveMark(choice.mark);
+      if (kind === 'login') {
+        const passwords = fields.filter(field => fieldKey(field) === 'password');
+        const accounts = fields.filter(field => ['username', 'email'].includes(fieldKey(field) ?? ''));
+        return passwords.length === 1 && passwords[0] === target && target.type === 'password' && accounts.length <= 1;
+      }
+      if (kind === 'username') return fields.filter(field => ['username', 'email'].includes(fieldKey(field) ?? '')).length === 1;
+      const targetKey = fieldKey(target);
+      if (kind === 'otp') {
+        const slots = fields.filter(field => fieldKey(field) === 'otp');
+        return target instanceof HTMLInputElement && target.maxLength === 1
+          ? slots.length >= 5 && slots.length <= 8 && slots.every(field => field instanceof HTMLInputElement && field.maxLength === 1)
+          : slots.length === 1;
+      }
+      const keys = fields.map(fieldKey).filter((key): key is string => !!key && (kind !== 'card' || key.startsWith('cc-')));
+      return !!targetKey && new Set(keys).size === keys.length;
+    };
+    const showLocked = (pending: PendingFill, panelOpened?: boolean) => {
+      remove();
+      const box = document.createElement('div');
+      box.setAttribute('data-vault-unlock', '');
+      const root = box.attachShadow({ mode: 'closed' });
+      const body = document.createElement('div');
+      body.style.cssText = 'display:grid;gap:8px;background:#1f2428;color:#fff;border-radius:8px;padding:12px 14px;font:14px/1.5 system-ui;box-shadow:0 8px 24px #0003';
+      const text = document.createElement('p');
+      text.setAttribute('role', 'status');
+      text.style.margin = '0';
+      const actions = document.createElement('div');
+      actions.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
+      const button = (label: string, click: () => void) => {
+        const element = document.createElement('button');
+        element.type = 'button';
+        element.textContent = label;
+        element.style.cssText = 'font:inherit;min-height:34px;border:1px solid #879089;border-radius:8px;color:#1f2428;background:#fff;padding:4px 10px;cursor:pointer';
+        element.addEventListener('click', event => { if (event.isTrusted && locked === pending) click(); });
+        return element;
+      };
+      const fallback = () => { text.textContent = '请点击工具栏的 Vault 图标解锁，继续在原网页填充。'; open.remove(); };
+      const openSidePanel = (explicit: boolean) => {
+        void autofillRequest<boolean>({ type: 'locked-open', token: pending.token }).then(ok => {
+          if (locked !== pending) return;
+          if (ok) { text.textContent = '在 Vault 侧栏解锁后继续填充。'; open.remove(); }
+          else if (explicit) fallback();
+        }).catch(() => { if (explicit && locked === pending) fallback(); });
+      };
+      const open = button('在侧栏解锁', () => openSidePanel(true));
+      text.textContent = panelOpened ? '在 Vault 侧栏解锁后继续填充。' : '密码库已锁定。可在 Vault 侧栏解锁，或点击工具栏的 Vault 图标。';
+      if (!panelOpened) actions.append(open);
+      actions.append(button('取消续填', () => clearLocked(true)));
+      body.append(text, actions); root.append(body);
+      box.style.cssText = 'all:initial;position:fixed;right:16px;bottom:16px;width:min(340px, calc(100vw - 32px));z-index:2147483647';
+      locked = pending;
+      pending.notice = box;
+      pending.timer = setTimeout(() => { if (locked === pending) clearLocked(true); }, Math.max(0, pending.expires - Date.now()));
+      document.documentElement.append(box);
+      // A cold worker can only confirm the locked vault after reading its state.
+      // Reuse the initiating click if Chromium still reports transient activation.
+      if (panelOpened === undefined && navigator.userActivation.isActive) openSidePanel(false);
+    };
     const position = (box: HTMLElement, target?: Control, menu = false) => {
       const rect = target?.getBoundingClientRect();
       const width = menu ? Math.min(340, innerWidth - 16) : 30;
@@ -71,9 +164,10 @@ export default defineContentScript({
       const top = rect ? menu ? upwards ? rect.top - height - 4 : rect.bottom + 4 : narrow ? rect.top - 30 : rect.top + (rect.height - 28) / 2 : 12;
       box.style.cssText = `all:initial;position:fixed;left:${Math.max(8, Math.min(left, innerWidth - width - 8))}px;top:${Math.max(8, top)}px;width:${width}px;height:${height}px;z-index:2147483647;display:block`;
     };
-    const showMenu = (value: string, target?: Control, kind?: FillKind, manual = false, marked?: LoginMark) => {
+    const showMenu = (value: string, target?: Control, kind?: FillKind, manual = false, marked?: LoginMark, original?: OriginalForm) => {
       remove();
       token = value; menuTarget = target; menuKind = kind; manualMenu = manual; menuMark = marked;
+      menuOrigin = original;
       host = document.createElement('div');
       host.setAttribute('data-vault-ui', '');
       position(host, target, true);
@@ -98,20 +192,33 @@ export default defineContentScript({
       if (!field || !visible(field) || !safeAction(field)) { note('请先选择可见的输入框。跨域提交的表单需要在原网站手动填写。'); return; }
       opening = true;
       try {
-        await getMarks();
-        if (active !== field || location.href !== url || picker) return;
         const choice = choiceFor(field);
         if (!choice) { if (marks.length) note('已标记的输入框找不到或不唯一，请重新标记。', true); return; }
         const { kind, mark } = choice;
-        const { token } = await autofillRequest<{ token: string }>({ type: 'begin', kind, manual,
+        const original = originalForm(field, kind, manual);
+        clearLocked(true);
+        const result = await autofillRequest<FillOpening>({ type: 'begin', kind, manual,
           markId: mark && markKey(mark), markSet: mark && markSetKey(marks) });
+        if ('unlockToken' in result) {
+          if (!ctx.isInvalid && active === field && !picker && validForm(original)) {
+            const pending = { ...original, token: result.unlockToken, expires: result.expires };
+            showLocked(pending, result.panelOpened);
+            void autofillRequest<boolean>({ type: 'locked-ready', token: pending.token })
+              .then(accepted => { if (!accepted && locked === pending) clearLocked(false); })
+              .catch(() => { if (locked === pending) clearLocked(false); });
+          } else void autofillRequest({ type: 'locked-cancel', token: result.unlockToken }).catch(() => undefined);
+          return;
+        }
         if (!ctx.isInvalid && (manual || !flags.inlineDisabled) && active === field && location.href === url &&
-            !picker && visible(field)) showMenu(token, field, kind, manual, mark);
-      } catch (error) { note(error instanceof Error ? error.message : '无法打开填充菜单。'); }
+            !picker && visible(field)) showMenu(result.token, field, kind, manual, mark);
+      } catch (error) {
+        note(error instanceof Error ? error.message : '无法打开填充菜单。');
+        void getMarks();
+      }
       finally { opening = false; }
     };
     const icon = (target: Control) => {
-      if (token || picker) return;
+      if (token || picker || locked) return;
       remove();
       if (flags.inlineDisabled || !choiceFor(target) || !visible(target)) return;
       host = document.createElement('div');
@@ -182,6 +289,7 @@ export default defineContentScript({
       }
       if (key.key === 'Escape') {
         if (token) void autofillRequest({ type: 'close', token }).catch(() => undefined);
+        clearLocked(true);
         remove();
       }
       if (key.key === 'Enter') {
@@ -194,6 +302,7 @@ export default defineContentScript({
       if (!event.isTrusted || picker) return;
       const element = event.composedPath()[0];
       if (!(element instanceof Element)) return;
+      if (locked && element !== locked.notice && element !== locked.target) clearLocked(true);
       const button = element.closest('button,input[type=submit]');
       const form = button instanceof HTMLButtonElement || button instanceof HTMLInputElement ? button.form : null;
       if (form) recentUsername = controls(form).find(field => ['username', 'email'].includes(fieldKey(field) ?? '') && visible(field))?.value ?? recentUsername;
@@ -209,16 +318,18 @@ export default defineContentScript({
       if (event.isTrusted && event.target instanceof HTMLFormElement) capture(event.target);
     }, true);
     ctx.addEventListener(window, 'beforeunload', () => { if (pendingSubmit) capture(active?.form ?? null); });
+    ctx.addEventListener(window, 'pagehide', () => clearLocked(true));
     const observer = new MutationObserver(() => {
       if (active && !active.isConnected && !token) { active = undefined; remove(); }
     });
     observer.observe(document.documentElement, { childList: true, subtree: true });
-    ctx.onInvalidated(() => { observer.disconnect(); remove(); closePicker(); });
+    ctx.onInvalidated(() => { observer.disconnect(); remove(); closePicker(); clearLocked(false); });
     ctx.setInterval(() => {
       if (location.href !== lastUrl) {
-        lastUrl = location.href; remove(); closePicker(); marks = [];
+        lastUrl = location.href; remove(); closePicker(); clearLocked(true); marks = [];
         void refreshPageSettings().then(pending);
       }
+      if (locked && !locked.notice?.isConnected) clearLocked(true);
       if (active && host && !token) position(host, active);
     }, 350);
     // A tool-popup closes when the user returns to the page. Keep only its bounded,
@@ -228,20 +339,65 @@ export default defineContentScript({
       if (current) void autofillRequest({ type: 'mark-ready', token: current.token }).catch(() => {
         if (picker === current) { closePicker(); note('标记会话已结束，请从 Vault 重新打开。'); }
       });
+      const continuation = locked;
+      if (continuation) void autofillRequest<boolean>({ type: 'locked-ping', token: continuation.token })
+        .then(live => { if (!live && locked === continuation) clearLocked(false); })
+        .catch(() => { if (locked === continuation) clearLocked(false); });
     }, 15_000);
     const onMessage = (message: Record<string, unknown>, sender: { id?: string }, respond: (value: unknown) => void) => {
       if (sender.id !== browser.runtime.id || message?.target !== 'vault-fill') return;
       if (message.type === 'settings-changed') { remove(); closePicker(); void refreshPageSettings(); return; }
       if (message.type === 'mark-changed') {
-        remove(); void getMarks().then(() => { if (active?.matches(':focus')) icon(active); }); return;
+        remove(); clearLocked(true); void getMarks().then(() => { if (active?.matches(':focus')) icon(active); }); return;
       }
-      if (message.type === 'mark-ended') { if (picker?.token === message.token) closePicker(); return; }
+      if (message.type === 'locked-end') { if (locked?.token === message.token) clearLocked(false); return; }
+      if (message.type === 'locked-probe' || message.type === 'locked-menu' || message.type === 'locked-fill') {
+        const current = locked;
+        if (!current || current.token !== message.token || current.kind !== message.kind || Date.now() >= current.expires) {
+          respond({ ready: false, filled: false }); return;
+        }
+        if (message.type === 'locked-probe') {
+          void Promise.all([getMarks(), refreshFlags()]).then(() => {
+            const choice = choiceFor(current.target);
+            const ready = locked === current && !!current.notice?.isConnected && Date.now() < current.expires && validForm(current, choice);
+            respond({ ready, url: location.href, markId: choice?.mark && markKey(choice.mark),
+              markSet: window === window.top && ['login', 'username', 'otp'].includes(current.kind) ? markSetKey(marks) : undefined,
+              fields: [] });
+          }, () => respond({ ready: false }));
+          return true;
+        }
+        const choice = choiceFor(current.target);
+        if (!current.notice?.isConnected || !validForm(current, choice)) {
+          clearLocked(false); respond({ ready: false, filled: false }); return;
+        }
+        clearLocked(false);
+        if (message.type === 'locked-menu' && typeof message.menuToken === 'string') {
+          showMenu(message.menuToken, current.target, current.kind, current.manual, choice?.mark, current);
+          respond({ ready: true }); return;
+        }
+        if (message.type === 'locked-fill' && message.url === current.url) {
+          const payload = message.payload as FillPayload;
+          const valid = () => Date.now() < current.expires && validForm(current);
+          const result = choice?.mark ? fillMarked(marks, choice.mark, current.target, current.kind, payload, valid)
+            : { filled: fillControls(current.target, current.kind, payload, valid) };
+          if (result.filled) note('已在原网页填充。');
+          respond(result); return;
+        }
+        respond({ ready: false, filled: false }); return;
+      }
+      if (message.type === 'mark-ended') {
+        if (openingMark === message.token || picker?.token === message.token) closePicker();
+        return;
+      }
       if (message.type === 'mark-open' && typeof message.token === 'string' && window === window.top && message.url === location.href) {
         const secret = message.token, url = location.href;
+        closePicker();
+        openingMark = secret;
         void autofillRequest({ type: 'mark-ready', token: secret }).then(() => {
-          if (ctx.isInvalid || location.href !== url) { respond({ ready: false }); return; }
+          if (openingMark !== secret || ctx.isInvalid || location.href !== url) { respond({ ready: false }); return; }
+          openingMark = undefined;
           if (token) void autofillRequest({ type: 'close', token }).catch(() => undefined);
-          remove(); closePicker(); pendingSubmit = 0;
+          remove(); pendingSubmit = 0;
           picker = openMarkPicker(secret, async (draft: MarkDraft) => {
             const saved = await autofillRequest<LoginMark[]>({ type: 'mark-save', token: secret, draft });
             if (location.href === url && !ctx.isInvalid) {
@@ -254,7 +410,10 @@ export default defineContentScript({
             void autofillRequest({ type: 'mark-cancel', token: secret }).catch(() => undefined);
           });
           respond({ ready: true });
-        }).catch(() => respond({ ready: false }));
+        }).catch(() => {
+          if (openingMark === secret) closePicker();
+          respond({ ready: false });
+        });
         return true;
       }
       if (message.type === 'site-settings-changed') {
@@ -279,7 +438,7 @@ export default defineContentScript({
         host?.style.setProperty('visibility', 'hidden', 'important');
         try {
           const ready = !!menuTarget && visible(menuTarget) && safeAction(menuTarget) &&
-            (!menuMark || markForTarget(marks, menuTarget)?.mark === menuMark);
+            (!menuMark || markForTarget(marks, menuTarget)?.mark === menuMark) && (!menuOrigin || validForm(menuOrigin));
           const fields = ready && !menuMark ? controls(menuTarget!.form ?? menuTarget!.getRootNode() as Document | ShadowRoot)
             .filter(field => field.form === menuTarget!.form && !fieldKey(field) && visible(field) && safeAction(field))
             .flatMap(field => [field.name, field.id]).filter(name => !!name && name.length <= 256).slice(0, 64) : [];
@@ -288,9 +447,11 @@ export default defineContentScript({
       }
       if (message.type === 'fill') {
         host?.style.setProperty('visibility', 'hidden', 'important');
-        const result = message.url === location.href && message.kind === menuKind && menuTarget
-          ? (menuMark ? fillMarked(marks, menuMark, menuTarget, menuKind!, message.payload as FillPayload) :
-            { filled: fillControls(menuTarget, menuKind!, message.payload as FillPayload) })
+        const original = menuOrigin;
+        const valid = original ? () => validForm(original) : undefined;
+        const result = message.url === location.href && message.kind === menuKind && menuTarget && (!valid || valid())
+          ? (menuMark ? fillMarked(marks, menuMark, menuTarget, menuKind!, message.payload as FillPayload, valid) :
+            { filled: fillControls(menuTarget, menuKind!, message.payload as FillPayload, valid) })
           : { filled: false };
         remove();
         if ('needsRemark' in result && result.needsRemark) note('有标记的输入框已变化或不唯一，已跳过这些框。请重新标记。', true);

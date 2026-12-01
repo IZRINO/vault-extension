@@ -46,6 +46,7 @@ export interface VaultFiles {
   remoteKeyUpdate?: boolean;
   /** Absolute change count covered by the latest confirmed backup; absent on older vaults. */
   backedUpChangeCount?: number;
+  localBackupConfirmedAt?: number;
   everHadRecords?: boolean;
   /** Authenticated, vault-scoped preferences copied into whole-vault sync packages. */
   packRules?: Uint8Array;
@@ -56,7 +57,7 @@ export interface SessionState {
   key: Uint8Array; wrap: Uint8Array; unlockedAtMs: number; lastActivityMs: number;
 }
 export interface LocalSettings {
-  pinWrap?: Uint8Array; pinFailures: number; autoLockMinutes: number;
+  pinWrap?: Uint8Array; pinFailures: number; autoLockMinutes: number | null;
   prf?: { credentialId: number[]; salt: number[]; wrap: number[] };
 }
 let dbPromise: Promise<IDBPDatabase<VaultDbSchema>> | undefined;
@@ -156,11 +157,11 @@ export async function loadSessionState(): Promise<SessionState | undefined> {
     || !Number.isFinite(active.lastActivityMs) || !Number.isFinite(active.unlockedAtMs)) return undefined;
   return { ...active, key: new Uint8Array(active.key), wrap: new Uint8Array(active.wrap) };
 }
-export async function saveSessionState(state: SessionState): Promise<void> {
-  await browser.storage.session.set({ active: { ...state, key: Array.from(state.key), wrap: Array.from(state.wrap) } });
+export async function saveSessionState(state: SessionState, davSession: { vaultId: string; expiresAt: number | null }): Promise<void> {
+  await browser.storage.session.set({ active: { ...state, key: Array.from(state.key), wrap: Array.from(state.wrap) }, davSession });
 }
 export async function clearSessionState(): Promise<void> {
-  await browser.storage.session.remove('active');
+  await browser.storage.session.remove(['active', 'davSession']);
 }
 export async function loadSettings(): Promise<LocalSettings> {
   const { settings } = await browser.storage.local.get<{ settings: Partial<Omit<LocalSettings, 'pinWrap'> & { pinWrap: number[] }> }>('settings');
@@ -168,7 +169,8 @@ export async function loadSettings(): Promise<LocalSettings> {
   return {
     pinWrap: settings?.pinWrap ? new Uint8Array(settings.pinWrap) : undefined,
     pinFailures: Math.max(0, Number(settings?.pinFailures) || 0),
-    autoLockMinutes: typeof minutes === 'number' && Number.isInteger(minutes) && minutes >= 1 && minutes <= 240 ? minutes : 15,
+    autoLockMinutes: minutes === null ||
+      typeof minutes === 'number' && Number.isInteger(minutes) && minutes >= 1 && minutes <= 240 ? minutes : 15,
     prf: settings?.prf,
   };
 }

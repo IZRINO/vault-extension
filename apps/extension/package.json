@@ -1,8 +1,8 @@
 {
-  "name": "wxt-react-starter",
+  "name": "vault-extension",
   "version": "0.2.1",
   "private": true,
-  "description": "manifest.json description",
+  "description": "本地加密保存登录、支付卡、身份与开发者凭证。",
   "type": "module",
   "scripts": {
     "dev": "wxt",

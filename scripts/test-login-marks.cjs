@@ -4,7 +4,9 @@ const fs = require('node:fs/promises');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { evaluateNativePopup, extensionBuildHash, waitForBuiltInFilters } = require('./browser-fixtures.cjs');
+const { promisify } = require('node:util');
+const { execFile } = require('node:child_process');
+const { evaluateNativePopup, extensionBuildHash, waitForBuiltInFilters, waitForSetupTab } = require('./browser-fixtures.cjs');
 
 const root = path.resolve(__dirname, '..');
 const extension = path.resolve(root, process.env.VAULT_EXTENSION_PATH || 'apps/extension/.output/chrome-mv3');
@@ -18,6 +20,8 @@ const username = 'fixture-operator';
 const password = 'Synthetic-Website-Password#880';
 const markHost = '[data-vault-mark-picker]';
 const fillHost = '[data-vault-ui]';
+const nativeMenu = process.env.VAULT_NATIVE_MENU === '1';
+const label = '标记登录框';
 
 async function fixture() {
   const server = http.createServer((request, response) => {
@@ -40,7 +44,7 @@ async function fixture() {
       <style>body{margin:32px;max-width:540px;color:#222;background:#fff;font:16px system-ui}
       label{display:grid;gap:3px;margin-block:10px}input{box-sizing:border-box;width:285px;padding:5px 8px;font:inherit}
       input[hidden]{display:none}</style><h1>合成登录表单</h1><form id="gate">
-      <label>通行编号<input id="badge" name="badge" autocomplete="off"${scenario === 'hidden-user' ? ' hidden' : ''}></label>
+      <label>通行编号<input id="badge" aria-label="Vault 标记测试输入框" name="badge" autocomplete="off"${scenario === 'hidden-user' ? ' hidden' : ''}></label>
       <label>暂存口令${pass}</label>
       ${scenario === 'duplicate' ? `<label>另一个口令${pass}</label>` : ''}
       <label>当班记录<input id="stamp" name="stamp" maxlength="8" autocomplete="off"></label>
@@ -52,28 +56,36 @@ async function fixture() {
   return { server, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
-async function withCurrentSite(context, page, id, action) {
+async function withCurrentSite(context, page, id, action, expand = false) {
   await page.bringToFront();
   const cdp = await context.browser().newBrowserCDPSession();
-  let popup;
+  let popup, fixtureTab;
   const list = async type => (await cdp.send('Target.getTargets', { filter: [{ type, exclude: false }] })).targetInfos;
   try {
-    const tab = (await list('tab')).find(target => target.url === page.url());
-    assert(tab, 'The fixture must be the active toolbar tab');
-    const prior = new Set((await list('page')).map(target => target.targetId));
-    await cdp.send('Extensions.triggerAction', { id, targetId: tab.targetId });
-    await expect.poll(async () => {
-      popup = (await list('page')).find(target => target.url === `chrome-extension://${id}/popup.html` && !prior.has(target.targetId));
-      return !!popup;
-    }, { timeout: 8000 }).toBe(true);
-    const evaluate = (fn, ...args) => evaluateNativePopup(cdp, popup.targetId, `(${fn})(...${JSON.stringify(args)})`);
+    fixtureTab = (await list('tab')).find(target => target.url === page.url());
+    assert(fixtureTab, 'The fixture must be the active toolbar tab');
+    const evaluate = (fn, ...args) => popup && evaluateNativePopup(cdp, popup.targetId, `(${fn})(...${JSON.stringify(args)})`);
     const host = new URL(page.url()).host;
-    await expect.poll(() => evaluate(host => {
-      const summary = [...document.querySelectorAll('summary')].find(node => node.textContent === `当前网站 · ${host}`);
-      if (!summary) return false;
-      if (!summary.parentElement.open) summary.click();
+    await expect.poll(async () => {
+      popup = (await list('page')).find(target => target.url === `chrome-extension://${id}/popup.html`);
+      if (!popup) {
+        await cdp.send('Extensions.triggerAction', { id, targetId: fixtureTab.targetId });
+        return false;
+      }
+      try {
+        return await evaluate(host => [...document.querySelectorAll('main h2')].some(node =>
+          node.textContent === '当前网站' && node.parentElement.textContent.includes(host)), host);
+      } catch (error) {
+        if (/No target with given id found|Session with given id not found|Target closed/.test(String(error))) return false;
+        throw error;
+      }
+    }, { timeout: 8000, message: 'The real toolbar Popup shows the current-site header' }).toBe(true);
+    if (expand) await expect.poll(() => evaluate(() => {
+      const settings = [...document.querySelectorAll('summary')].find(node => node.textContent === '网站设置');
+      if (!settings) return false;
+      if (!settings.parentElement.open) settings.click();
       return true;
-    }, host), { timeout: 8000 }).toBe(true);
+    })).toBe(true);
     await action(evaluate);
   } finally {
     if (popup) await cdp.send('Target.closeTarget', { targetId: popup.targetId }).catch(() => undefined);
@@ -81,9 +93,64 @@ async function withCurrentSite(context, page, id, action) {
   }
 }
 
+async function openNativeMenu(context, page, profile) {
+  await page.bringToFront();
+  await page.locator('#badge').click();
+  await page.evaluate(() => {
+    document.addEventListener('contextmenu', event => {
+      document.documentElement.dataset.fixtureContextMenu = `${event.isTrusted}:${event.target.id}`;
+    }, { once: true });
+  });
+  const cdp = await context.browser().newBrowserCDPSession();
+  try {
+    const { processInfo } = await cdp.send('SystemInfo.getProcessInfo');
+    const pid = processInfo.find(process => process.type === 'browser')?.id;
+    assert(Number.isInteger(pid), 'The native menu must be restricted to the fixture browser');
+    const options = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'test-native-mark-menu.ps1'),
+      '-BrowserPid', String(pid), '-FieldName', 'Vault 标记测试输入框',
+      '-ExtensionName', 'Vault · 本地密码库', '-ItemName', '标记此登录框', '-Profile', profile];
+    let stdout;
+    try {
+      ({ stdout } = await promisify(execFile)('powershell.exe', options, { windowsHide: true, encoding: 'utf8', timeout: 12000 }));
+    } catch (error) {
+      const observed = await page.evaluate(() => document.documentElement.dataset.fixtureContextMenu).catch(() => undefined);
+      throw new Error(`Native menu failed (page right-click: ${observed ?? 'not observed'}):\n${error.stderr || error.message}`);
+    }
+    assert.equal(JSON.parse(stdout).item, '标记此登录框');
+  } finally { await cdp.detach(); }
+}
+
+async function checkSidePanel(context, page, vault, worker, id) {
+  const panelUrl = `chrome-extension://${id}/sidepanel.html`;
+  // The tracked extension tab supplies the trusted user gesture that opens the native panel.
+  await vault.bringToFront();
+  await vault.reload();
+  await vault.getByRole('button', { name: '打开浏览器侧栏', exact: true }).click();
+  await expect.poll(() => worker.evaluate(url => chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'], documentUrls: [url] }), panelUrl))
+    .toHaveLength(1);
+  await page.bringToFront();
+  const cdp = await context.browser().newBrowserCDPSession();
+  try {
+    let target;
+    await expect.poll(async () => {
+      const { targetInfos } = await cdp.send('Target.getTargets', { filter: [{ type: 'page' }] });
+      target = targetInfos.find(target => target.url === panelUrl);
+      return !!target;
+    }).toBe(true);
+    const evaluate = (fn, ...args) => evaluateNativePopup(cdp, target.targetId, `(${fn})(...${JSON.stringify(args)})`);
+    await expect.poll(() => evaluate(label => {
+      const button = [...document.querySelectorAll('main button')].find(button => button.textContent === label);
+      return !!button && button.getBoundingClientRect().width > 0 && !button.closest('details');
+    }, label), { timeout: 8000 }).toBe(true);
+    await popupButton(evaluate, label, true);
+    await expect(page.locator(markHost)).toBeVisible();
+  } finally { await cdp.detach(); }
+}
+
 function popupButton(evaluate, text, activate = false) {
   return expect.poll(() => evaluate((text, activate) => {
-    const button = [...document.querySelectorAll('details[open] button')].find(node => node.textContent === text);
+    const button = [...document.querySelectorAll('main button')].find(node =>
+      node.textContent === text && node.getClientRects().length > 0);
     if (!button || button.disabled) return false;
     if (activate) button.click();
     return true;
@@ -142,10 +209,12 @@ async function run(name, primary, secondary, buildHash) {
   try {
     const executablePath = process.env.VAULT_BROWSER_PATH || browsers[name];
     await fs.access(executablePath);
+    const headless = !nativeMenu && (process.env.VAULT_HEADED == null ? name !== 'helium' : process.env.VAULT_HEADED !== '1');
     context = await chromium.launchPersistentContext(profile, {
-      executablePath, headless: process.env.VAULT_HEADED == null ? name !== 'helium' : process.env.VAULT_HEADED !== '1',
-      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`, '--enable-unsafe-extension-debugging', '--no-proxy-server'],
-      viewport: { width: 850, height: 720 },
+      executablePath, headless,
+      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`, '--enable-unsafe-extension-debugging',
+        '--no-proxy-server', ...(nativeMenu ? ['--force-renderer-accessibility'] : [])],
+      viewport: nativeMenu ? null : { width: 850, height: 720 },
     });
     context.on('weberror', error => errors.push(error.error().message));
     context.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
@@ -155,9 +224,10 @@ async function run(name, primary, secondary, buildHash) {
     });
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker', { timeout: 15000 });
     await waitForBuiltInFilters(context, name);
+    await (await waitForSetupTab(context, worker.url())).close();
     const id = new URL(worker.url()).host;
     const vault = await context.newPage();
-    await vault.goto(`chrome-extension://${id}/popup.html`);
+    await vault.goto(`chrome-extension://${id}/popup.html?view=fixture`);
     const send = message => vault.evaluate(async message => {
       const reply = await chrome.runtime.sendMessage({ target: 'vault', ...message });
       if (!reply.ok) throw new Error(reply.error);
@@ -173,15 +243,24 @@ async function run(name, primary, secondary, buildHash) {
     await page.goto(`${primary.origin}/gate`);
     const cdp = await context.newCDPSession(page);
     const clickPicker = (label, click) => pickerButton(page, cdp, label, click);
-    const popup = fn => withCurrentSite(context, page, id, fn);
+    const popup = (fn, expand) => withCurrentSite(context, page, id, fn, expand);
     const openPicker = async (label = '标记登录框') => {
       await popup(async evaluate => {
         await popupButton(evaluate, label, true);
         await expect(page.locator(markHost)).toBeVisible();
-      });
+      }, label !== '标记登录框');
       assert(await page.locator(markHost).evaluate(node => node.shadowRoot === null));
       await page.bringToFront();
     };
+    if (nativeMenu) {
+      stage('native context menu');
+      await openNativeMenu(context, page, profile);
+      await expect(page.locator(markHost)).toBeVisible();
+      await expect(page.locator('#badge')).toHaveValue('');
+      await expect(page.locator('#new-pin')).toHaveValue('');
+      await clickPicker('取消');
+      await expect(page.locator(markHost)).toHaveCount(0);
+    }
     stage('cancel');
     await noMenu(page, '#new-pin');
     await openPicker();
@@ -208,7 +287,7 @@ async function run(name, primary, secondary, buildHash) {
     await send({ type: 'lock' });
     await send({ type: 'unlock', password: master });
     await page.reload();
-    await popup(evaluate => popupButton(evaluate, '重新标记登录框'));
+    await popup(evaluate => popupButton(evaluate, '重新标记登录框'), true);
     await page.bringToFront();
     for (const field of ['#badge', '#new-pin', '#stamp']) await expect(page.locator(field)).toHaveValue('');
     const menu = await openMenu(page, '#new-pin');
@@ -243,24 +322,29 @@ async function run(name, primary, secondary, buildHash) {
       node => !node.ignored && node.name?.value?.includes('已跳过这些框。请重新标记。'))).toBe(true);
     for (const url of [`${primary.origin}/other-gate`, `${secondary.origin}/gate`]) {
       await page.goto(url);
-      await popup(evaluate => popupButton(evaluate, '标记登录框'));
+      await popup(async evaluate => {
+        await popupButton(evaluate, '标记登录框');
+        if (url.startsWith(secondary.origin)) await expect.poll(() => evaluate(() =>
+          [...document.querySelectorAll('main button.btn-primary')].some(button => button.textContent === '标记登录框') &&
+          document.querySelector('main').textContent.includes('识别不到登录框？在网页上点选输入框。'))).toBe(true);
+      });
       await page.bringToFront();
       await noMenu(page, '#new-pin');
     }
     stage('two forms and two login steps at the same URL');
     await page.goto(`${primary.origin}/steps`);
-    const saveField = async (field, role, additional) => {
-      await openPicker(additional ? '标记其他表单或步骤' : '标记登录框');
+    const saveField = async (field, role) => {
+      await openPicker();
       if (role !== '用户名') await clickPicker(role);
       await page.locator(field).click();
       await clickPicker(`${role} · 已选`, false);
       await clickPicker('保存标记');
       await expect(page.locator(markHost)).toHaveCount(0);
     };
-    await saveField('#step-one', '用户名', false);
-    await saveField('#other-badge', '用户名', true);
+    await saveField('#step-one', '用户名');
+    await saveField('#other-badge', '用户名');
     await page.locator('#next').click();
-    await saveField('#step-two', '密码', true);
+    await saveField('#step-two', '密码');
     await page.reload();
     const fillPrimary = async field => {
       const menu = await openMenu(page, field);
@@ -276,8 +360,17 @@ async function run(name, primary, secondary, buildHash) {
     await expect(page.locator('#other-badge')).toHaveValue('');
     await fillPrimary('#other-badge');
     await expect(page.locator('#other-badge')).toHaveValue(username);
+    if (!headless) {
+      stage('native SidePanel marking entry');
+      await page.goto(`${primary.origin}/gate`);
+      await checkSidePanel(context, page, vault, worker, id);
+      await page.bringToFront();
+      await clickPicker('取消');
+      await expect(page.locator(markHost)).toHaveCount(0);
+    }
     assert.deepEqual(errors, []);
-    const report = { browser: name, buildHash, cancelledWithoutSaving: true, persistedAfterUnlockAndReload: true,
+    const report = { browser: name, buildHash, nativeContextMenu: nativeMenu, nativeSidePanel: !headless,
+      popupEntry: true, noMatchGuidance: true, cancelledWithoutSaving: true, persistedAfterUnlockAndReload: true,
       selectedRoles: ['username', 'password', 'otp'], noAutofillBeforeUse: true, protectedFill: true,
       unmarkedFieldsUntouched: true, firstFocusAfterNavigation: true, ambiguityRejected: true, hiddenFallbackRejected: true,
       routeAndPortIsolated: true, partialFillWarned: true, separateFormsAndSteps: true, errors };

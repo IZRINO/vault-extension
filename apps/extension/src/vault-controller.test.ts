@@ -16,7 +16,7 @@ import initSync, { wasm_make_local_wal, wasm_sync_conflicts, wasm_sync_devices, 
 import { prepareBrowserCsv } from './browser-csv';
 import { isVaultPage } from './sender-policy';
 import { endpointFingerprint } from './sync/bootstrap';
-import { saveDavConnection } from './sync/connection';
+import { saveDavConnection, saveDavProgress, savedDavTarget } from './sync/connection';
 import { preparePackVersion } from './sync/pack-transport';
 import { openPackContent } from './sync/pack-content';
 import { savePackSetup } from './vault-storage';
@@ -33,6 +33,7 @@ const state = vi.hoisted(() => ({ files: undefined as VaultFiles | undefined, se
   settings: { autoLockMinutes: 15, pinFailures: 0 } as LocalSettings, pause: undefined as Promise<void> | undefined,
   pauseEnte: undefined as (() => Promise<void>) | undefined,
   pauseAudit: undefined as ((signal: AbortSignal | undefined) => Promise<void>) | undefined,
+  pauseSessionSave: undefined as (() => Promise<void>) | undefined,
   pauseSessionClear: undefined as Promise<void> | undefined, idleState: 'active' as 'active' | 'locked',
   failSave: false, pendingWal: [] as JournalCommit[], legacy: false, local: {} as Record<string, unknown>,
   packAnchor: undefined as RemoteAnchor | undefined,
@@ -62,7 +63,11 @@ vi.mock('./vault-storage', () => ({
     }
   },
   loadSessionState: async () => structuredClone(state.session),
-  saveSessionState: async (session: SessionState) => { state.session = structuredClone(session); },
+  saveSessionState: async (session: SessionState) => {
+    const saved = structuredClone(session);
+    await state.pauseSessionSave?.();
+    state.session = saved;
+  },
   clearSessionState: async () => {
     if (state.pauseSessionClear) await state.pauseSessionClear;
     state.session = undefined;
@@ -77,7 +82,11 @@ vi.mock('./bridge', () => ({
     if (operation === 'sync-pack-material') return Array.from(wasm_sync_pack_material(...args as Parameters<typeof wasm_sync_pack_material>));
     if (operation === 'sync:authenticate-head') {
       const head = wasm_sync_authenticate_head(...args as Parameters<typeof wasm_sync_authenticate_head>);
-      try { return { vaultId: head.vault_id, keyEpoch: head.key_epoch, localHead: Array.from(head.local_head) }; } finally { head.free(); }
+      try {
+        return { vaultId: head.vault_id, keyEpoch: head.key_epoch, localHead: Array.from(head.local_head), wrap: Array.from(head.session_wrap),
+          snapshotId: head.snapshot_id, snapshotEpoch: head.snapshot_epoch, root: Array.from(head.root),
+          history: Array.from({ length: 5 }, (_, index) => head.history_id(index)).filter(Boolean) };
+      } finally { head.free(); }
     }
     if (operation === 'sync:genesis') {
       const genesis = wasm_sync_create_genesis(...args as Parameters<typeof wasm_sync_create_genesis>);
@@ -178,6 +187,7 @@ beforeEach(() => {
   state.files = structuredClone(fixture); state.session = undefined; state.pause = undefined;
   state.pauseEnte = undefined;
   state.pauseAudit = undefined;
+  state.pauseSessionSave = undefined;
   state.pauseSessionClear = undefined;
   state.idleState = 'active';
   state.failSave = false;
@@ -208,6 +218,21 @@ const packInput = { provider: 'custom', base: 'https://dav.example.test/', folde
 const davListing = (path: string, date?: number) => new Response(`<multistatus xmlns="DAV:"><response><href>${path}</href><propstat>` +
   '<prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>',
   { status: 207, headers: date === undefined ? {} : { Date: new Date(date).toUTCString() } });
+
+function packRootListing() {
+  const row = (name: string, folder: boolean) => `<response><href>${name}</href><propstat><prop>` +
+    `<resourcetype>${folder ? '<collection/>' : ''}</resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response>`;
+  return new Response(`<multistatus xmlns="DAV:">${row('/pack/', true)}${row('/pack/pack-root.txt', false)}` +
+    `${row('/pack/versions/', true)}${row('/pack/packages/', true)}</multistatus>`, { status: 207 });
+}
+
+async function seedVerifiedReadOnlyCopy() {
+  const target = await savedDavTarget(fixture.vaultId);
+  if (!target) throw new Error('The legacy polling fixture needs a saved target.');
+  // The polling fixtures exercise the directory check after a full snapshot has been verified.
+  const time = Date.now();
+  await saveDavProgress(target, { linked: true, writable: false, lastSuccessAt: time, cloudCopyAt: time }, () => {});
+}
 
 async function linkedPack(packWriteMode?: 'move') {
   const controller = await unlocked();
@@ -337,6 +362,32 @@ describe('webpage password capture with the encrypted vault', () => {
     expect(await controller.handle({ type: 'list' })).toHaveLength(33);
   });
 
+  it('checks the active website for matching logins without returning credentials or extending the session', async () => {
+    const controller = await unlocked();
+    const autofill = startCapture(controller);
+    const vaultPage = { id: source.id, url: `${menu.origin}/sidepanel.html`, origin: menu.origin };
+    let activeUrl = url;
+    const tab = () => ({ ...source.tab, url: activeUrl, active: true, windowId: 1 });
+    Object.assign(browser, { tabs: { get: async () => tab(), query: async () => [tab()] } });
+    const request = () => ({ type: 'mark-match' as const, page: { tabId: source.tab.id, windowId: 1, url: activeUrl } });
+    const item = record();
+    item.data.uris = [{ uri: url, matchRule: 'exact' }, { uri: 'https://sibling.example.com/signin', matchRule: 'domain' }];
+    await controller.handle({ type: 'upsert', itemJson: JSON.stringify(item) });
+    await controller.handle({ type: 'set-equivalent-domains', groups: [['example.com', 'other-example.net']] });
+    await expect(autofill.handle(request(), vaultPage)).resolves.toBe(true);
+    const sessionActivity = state.session?.lastActivityMs;
+    const future = Date.now() + 1000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(future);
+    activeUrl = 'https://example-bank.com/other';
+    try {
+      await expect(autofill.handle(request(), vaultPage)).resolves.toBe(false);
+      activeUrl = 'https://other-example.net/signin';
+      await expect(autofill.handle(request(), vaultPage)).resolves.toBe(true);
+      await expect(autofill.handle(request(), source)).rejects.toThrow('仅密码库');
+      expect(state.session?.lastActivityMs).toBe(sessionActivity);
+    } finally { clock.mockRestore(); }
+  });
+
   it('persists only an approved top-level mark and rejects reuse after a document change', async () => {
     const controller = await unlocked();
     const autofill = startCapture(controller);
@@ -344,8 +395,9 @@ describe('webpage password capture with the encrypted vault', () => {
     const draft: MarkDraft = { form: { id: 'fixture_signin' }, fields: { password: { type: 'password', name: 'fixture_private_field' } } };
     let activeUrl = `${url}?session=fixture_private_query`;
     let page = { ...source, url: activeUrl, tab: { ...source.tab, url: activeUrl } };
+    const current = () => ({ tabId: source.tab.id, url: activeUrl, windowId: 1 });
     let selection = '';
-    const get = async () => ({ ...source.tab, url: activeUrl });
+    const get = async () => ({ ...source.tab, url: activeUrl, active: true, windowId: 1 });
     Object.assign(browser, { tabs: { get, query: async () => [await get()],
       sendMessage: async (_: number, message: { type: string; token: string }) => {
         if (message.type !== 'mark-open') return null;
@@ -353,11 +405,12 @@ describe('webpage password capture with the encrypted vault', () => {
         await autofill.handle({ type: 'mark-ready', token: selection }, page);
         return { ready: true };
       } } });
-    await expect(autofill.handle({ type: 'mark-start' }, page)).rejects.toThrow('仅密码库');
-    await autofill.handle({ type: 'mark-start' }, vaultPage);
+    await expect(autofill.handle({ type: 'mark-start', page: current() }, page)).rejects.toThrow('仅密码库');
+    await expect(autofill.handle({ type: 'mark-start', page: { ...current(), url } }, vaultPage)).rejects.toThrow('网页已变化');
+    await autofill.handle({ type: 'mark-start', page: current() }, vaultPage);
     await autofill.handle({ type: 'mark-cancel', token: selection }, page);
     expect(state.local.loginMarksSealed).toBeUndefined();
-    await autofill.handle({ type: 'mark-start' }, vaultPage);
+    await autofill.handle({ type: 'mark-start', page: current() }, vaultPage);
     await expect(autofill.handle({ type: 'mark-save', token: selection, draft }, { ...page, frameId: 1 })).rejects.toThrow('标记会话');
     await expect(autofill.handle({ type: 'mark-save', token: selection, draft }, { ...page, documentId: 'new-document' })).rejects.toThrow('标记会话');
     const [saved] = await autofill.handle({ type: 'mark-save', token: selection, draft }, page) as [LoginMark];
@@ -374,7 +427,7 @@ describe('webpage password capture with the encrypted vault', () => {
     expect(await restarted.marking.read(url.replace('.com', '.com:7443'))).toEqual([]);
     await expect(restarted.handle({ type: 'begin', kind: 'login' }, page)).rejects.toThrow('标记已变化');
     const nextStep: MarkDraft = { form: draft.form, fields: { username: { type: 'text', id: 'account_step' } } };
-    await autofill.handle({ type: 'mark-start' }, vaultPage);
+    await autofill.handle({ type: 'mark-start', page: current() }, vaultPage);
     const [first, second] = await autofill.handle({ type: 'mark-save', token: selection, draft: nextStep }, page) as [LoginMark, LoginMark];
     expect(first).toEqual(saved);
     expect(second).toMatchObject({ ...nextStep, revision: 1 });
@@ -384,15 +437,15 @@ describe('webpage password capture with the encrypted vault', () => {
     await expect(restarted.handle({ type: 'begin', kind: 'username', markId: markKey(second), markSet: markSetKey([first, second]) }, page))
       .resolves.toMatchObject({ token: expect.any(String) });
     const edited: MarkDraft = { form: { id: 'replacement' }, fields: draft.fields };
-    await autofill.handle({ type: 'mark-start', key: markKey(saved) }, vaultPage);
+    await autofill.handle({ type: 'mark-start', page: current(), key: markKey(saved) }, vaultPage);
     const [replacement, unchanged] = await autofill.handle({ type: 'mark-save', token: selection, draft: edited }, page) as [LoginMark, LoginMark];
     expect(replacement).toMatchObject({ ...edited, id: saved.id, revision: saved.revision + 1 });
     expect(unchanged).toEqual(second);
-    await autofill.handle({ type: 'mark-start', key: markKey(replacement) }, vaultPage);
-    const updated = await restarted.handle({ type: 'mark-enable', key: markKey(replacement), enabled: false }, vaultPage) as { marks: [LoginMark, LoginMark] };
+    await autofill.handle({ type: 'mark-start', page: current(), key: markKey(replacement) }, vaultPage);
+    const updated = await restarted.handle({ type: 'mark-enable', page: current(), key: markKey(replacement), enabled: false }, vaultPage) as { marks: [LoginMark, LoginMark] };
     expect(updated.marks[0]).toMatchObject({ id: saved.id, revision: replacement.revision + 1, enabled: false });
     await expect(autofill.handle({ type: 'mark-save', token: selection, draft }, page)).rejects.toThrow('已经变化');
-    await restarted.handle({ type: 'mark-delete', key: markKey(updated.marks[0]) }, vaultPage);
+    await restarted.handle({ type: 'mark-delete', page: current(), key: markKey(updated.marks[0]) }, vaultPage);
     expect(await restarted.handle({ type: 'mark-get' }, page)).toEqual([second]);
   });
 });
@@ -467,14 +520,183 @@ describe('real WASM + background session integration', () => {
     await expect(controller.handle({ type: 'audit' })).rejects.toThrow('解锁');
   });
 
+  it('displays a masked saved connection and only reuses its password for the same directory and account', async () => {
+    const controller = await unlocked();
+    const input = { provider: 'custom', base: 'https://dav.example.test/private-root/',
+      folder: 'Private directory', username: 'private-account@example.test', password: 'private-application-secret' } as const;
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => davListing(new URL(String(url)).pathname));
+    try {
+      await controller.handle({ type: 'webdav-test', input, remember: true });
+      const status = await controller.handle({ type: 'webdav-status' });
+      expect(status).toMatchObject({ connection: { provider: 'custom', directory: 'https://dav.example.test/…', username: 'p•••' } });
+      for (const secret of ['private-root', 'Private directory', 'private-account', input.password]) {
+        expect(JSON.stringify(status)).not.toContain(secret);
+        expect(JSON.stringify(state.local)).not.toContain(secret);
+      }
+      request.mockClear();
+      await expect(controller.handle({ type: 'webdav-test', input: { ...input, password: '' }, remember: true }))
+        .resolves.toMatchObject({ kind: 'empty' });
+      expect(new Headers(request.mock.lastCall![1]?.headers).get('Authorization')).toBe(`Basic ${btoa(`${input.username}:${input.password}`)}`);
+      request.mockClear();
+      for (const edit of [{ folder: 'another' }, { username: 'another@example.test' }]) {
+        await expect(controller.handle({ type: 'webdav-test', input: { ...input, ...edit, password: '' }, remember: true }))
+          .rejects.toThrow('请填写应用专用密码');
+      }
+      expect(request).not.toHaveBeenCalled();
+    } finally { await controller.lock(); request.mockRestore(); }
+  });
+
+  it('does not display the previous WebDAV library or permit sync for a newly saved directory', async () => {
+    const controller = await linkedPack();
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => davListing(new URL(String(url)).pathname));
+    try {
+      await controller.handle({ type: 'webdav-test', input: { ...packInput, folder: 'different-directory' }, remember: true });
+      const status = await controller.handle({ type: 'webdav-status' });
+      expect(status).toMatchObject({ saved: true, linked: false, writeVerified: false, indicator: { kind: 'waiting', action: 'settings' } });
+      expect(status).not.toHaveProperty('format');
+      expect(status).not.toHaveProperty('conflicts');
+      expect(status).not.toHaveProperty('siteRulesApplied');
+      request.mockClear();
+      await expect(controller.handle({ type: 'webdav-sync' })).resolves.toEqual({ kind: 'unlinked', pending: false });
+      expect(request).not.toHaveBeenCalled();
+    } finally { await controller.lock(); request.mockRestore(); }
+  });
+
+  it('keeps the saved connection when another account cannot authenticate the linked library at the same URL', async () => {
+    const controller = await linkedPack();
+    const before = structuredClone(state.local.webDavSealed);
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) =>
+      init?.method === 'PROPFIND' ? packRootListing() : new Response(null, { status: 404 }));
+    try {
+      const input = { ...packInput, username: 'another-account', password: 'new-fixture' };
+      request.mockResolvedValueOnce(davListing('/pack/'));
+      await expect(controller.handle({ type: 'webdav-test', input, remember: true })).rejects.toThrow('原同步目录');
+      expect(state.local.webDavSealed).toEqual(before);
+      await expect(controller.handle({ type: 'webdav-test', input, remember: true })).rejects.toThrow('版本');
+      expect(state.local.webDavSealed).toEqual(before);
+      expect(request.mock.calls.map(([, init]) => init?.method)).toEqual(['PROPFIND', 'PROPFIND', 'GET']);
+      expect(new Headers(request.mock.lastCall![1]?.headers).has('If-None-Match')).toBe(false);
+    } finally { await controller.lock(); request.mockRestore(); }
+  });
+
+  it('does not reuse a cloud receipt when a v0.2.1 profile replaces its saved seal', async () => {
+    const controller = await unlocked();
+    const { key, wrap } = state.session!;
+    const storeOldConnection = (username: string) => {
+      const config = webDavConfig({ ...packInput, username });
+      state.local.webDavSealed = { vaultId: fixture.vaultId,
+        bytes: Array.from(wasm_seal_webdav(key, wrap, JSON.stringify(config))) };
+    };
+    try {
+      storeOldConnection('previous-account');
+      const previous = (await savedDavTarget(fixture.vaultId))!;
+      state.local.webDavProgress = { ...previous, linked: true, writable: true, conflicts: 0, pending: false,
+        outcome: 'settled', lastSuccessAt: 1, cloudCopyAt: 1, writableSyncAt: 1 };
+      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({ kind: 'synced', writableSyncAt: 1 });
+      storeOldConnection('replacement-account');
+      expect((await savedDavTarget(fixture.vaultId))?.targetId).not.toEqual(previous.targetId);
+      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({ kind: 'waiting', writableSyncAt: undefined });
+    } finally { await controller.lock(); }
+  });
+
+  it('shares scoped waiting, running and blocked states with the toolbar and clears an interrupted run on restart', async () => {
+    const controller = await linkedPack();
+    const start = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const { setTitle, setBadgeText } = { setTitle: vi.fn(), setBadgeText: vi.fn() };
+    vi.stubGlobal('browser', { ...browser, action: { setTitle, setBadgeText, setBadgeBackgroundColor: vi.fn() } });
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      start.resolve();
+      await release.promise;
+      return new Response(null, { status: 429 });
+    });
+    try {
+      state.packAnchor!.conflictCount = 2;
+      await controller.handle({ type: 'webdav-status' });
+      expect(await controller.handle({ type: 'webdav-indicator' })).toMatchObject({ kind: 'conflicts', conflicts: 2 });
+      const merging = controller.handle({ type: 'webdav-sync' }).catch(error => error);
+      await start.promise;
+      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({ kind: 'conflicts', conflicts: 2 });
+      release.resolve();
+      await merging;
+      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({ kind: 'blocked', action: 'settings' });
+      expect((await controller.handle({ type: 'webdav-sync' }) as { kind: string }).kind).toBe('paused');
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally { release.resolve(); await controller.lock(); request.mockRestore(); }
+  });
+
+  it('does not persist an in-flight state across service-worker recreation', async () => {
+    const controller = await linkedPack();
+    const start = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const { setTitle, setBadgeText } = { setTitle: vi.fn(), setBadgeText: vi.fn() };
+    vi.stubGlobal('browser', { ...browser, action: { setTitle, setBadgeText, setBadgeBackgroundColor: vi.fn() } });
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      start.resolve();
+      await release.promise;
+      return new Response(null, { status: 429 });
+    });
+    try {
+      await controller.handle({ type: 'webdav-status' });
+      expect(await controller.handle({ type: 'webdav-indicator' })).toMatchObject({ kind: 'waiting', action: 'sync' });
+      const flight = controller.handle({ type: 'webdav-sync' }).catch(error => error);
+      await start.promise;
+      const running = await controller.handle({ type: 'webdav-indicator' });
+      expect(running).toMatchObject({ kind: 'running', label: '同步中' });
+      await vi.waitFor(() => expect(setTitle).toHaveBeenLastCalledWith({ title: 'Vault · 同步中' }));
+      const restarted = new VaultController();
+      expect(await restarted.handle({ type: 'webdav-indicator' })).toMatchObject({ kind: 'waiting' });
+      release.resolve();
+      expect(await flight).toBeInstanceOf(Error);
+      expect(await controller.handle({ type: 'webdav-indicator' })).toMatchObject({ kind: 'blocked', action: 'settings' });
+      await vi.waitFor(() => expect(setTitle).toHaveBeenLastCalledWith({ title: expect.stringContaining('网盘请求过多') }));
+      expect((await controller.handle({ type: 'webdav-sync' }) as { kind: string }).kind).toBe('paused');
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally { release.resolve(); await controller.lock(); request.mockRestore(); }
+  });
+
+  it('records writable cloud evidence only after a verified sync for the current vault and account', async () => {
+    const controller = await linkedPack();
+    const root = state.packAnchor!.pack!.known[0]!;
+    const rootWire = JSON.stringify([[1, root.id, root.vaultId, [], root.sha256, root.bytes, root.createdAt, root.keyEpoch,
+      btoa(String.fromCharCode(...root.head!))], root.recordAuth!.mac]);
+    const packageName = '/pack/packages/p_' + 'a'.repeat(32) + '.bin';
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      const pathname = new URL(String(url)).pathname;
+      if (init?.method === 'PROPFIND') return pathname === '/pack/' ? packRootListing() : davListing(pathname);
+      if (pathname === '/pack/pack-root.txt' && !new Headers(init?.headers).has('If-None-Match')) return new Response(rootWire);
+      if (pathname === packageName) return new Response(Uint8Array.of(1));
+      return new Response(null, { status: 304 });
+    });
+    try {
+      await expect(controller.handle({ type: 'webdav-status' })).resolves.toMatchObject({
+        indicator: { kind: 'waiting', cloudCopyAt: undefined, writableSyncAt: undefined },
+      });
+      request.mockResolvedValueOnce(new Response(null, { status: 503 }));
+      await expect(controller.handle({ type: 'webdav-sync' })).rejects.toThrow('503');
+      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({
+        kind: 'failed', cloudCopyAt: undefined, writableSyncAt: undefined,
+      });
+      await expect(controller.handle({ type: 'webdav-sync' })).resolves.toMatchObject({ kind: 'unchanged', pending: false });
+      expect(request.mock.calls.map(([url]) => new URL(String(url)).pathname)).toContain(packageName);
+      const synced = { kind: 'synced', cloudCopyAt: expect.any(Number), writableSyncAt: expect.any(Number) };
+      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject(synced);
+      const restarted = new VaultController();
+      await restarted.handle({ type: 'status' });
+      await expect(restarted.handle({ type: 'webdav-indicator' })).resolves.toMatchObject(synced);
+      await controller.handle({ type: 'webdav-test', input: { ...packInput, username: 'second-account', password: 'new-fixture' }, remember: true });
+      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({
+        kind: 'waiting', cloudCopyAt: undefined, writableSyncAt: undefined,
+      });
+    } finally { await controller.lock(); request.mockRestore(); }
+  });
+
   it.each([401, 403, 429])('requires a corrected saved application password and a successful probe after HTTP %s', async status => {
     const input = { provider: 'koofr', base: '', folder: 'fixture', username: 'fixture-account', password: 'retired-app-password' } as const;
     const corrected = { ...input, password: 'replacement-app-password' };
     const listed = () => new Response('<multistatus xmlns="DAV:"><response><href>/dav/Koofr/fixture/</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>',
       { status: 207 });
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => listed());
-    const setBadgeText = vi.fn();
-    vi.stubGlobal('browser', { ...browser, action: { setBadgeText, setBadgeBackgroundColor: vi.fn() } });
+    const setTitle = vi.fn();
+    vi.stubGlobal('browser', { ...browser, action: { setTitle, setBadgeText: vi.fn(), setBadgeBackgroundColor: vi.fn() } });
     const controller = await unlocked();
     let restarted: VaultController | undefined;
     try {
@@ -483,11 +705,12 @@ describe('real WASM + background session integration', () => {
       fetchMock.mockResolvedValueOnce(new Response(null, { status }));
       await expect(controller.handle({ type: 'webdav-test' })).rejects.toThrow();
       expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(setBadgeText).toHaveBeenLastCalledWith({ text: '!' });
+      await vi.waitFor(() => expect(setTitle).toHaveBeenLastCalledWith({ title: expect.stringContaining('同步失败') }));
 
       state.remoteVaultId = fixture.vaultId;
       restarted = new VaultController();
       await expect(restarted.handle({ type: 'webdav-scheduled' })).resolves.toMatchObject({ kind: 'paused' });
+      await expect(restarted.handle({ type: 'webdav-status' })).resolves.toMatchObject({ pauseRecovery: 'credentials' });
       await expect(restarted.handle({ type: 'webdav-test' })).rejects.toThrow('修正连接设置');
       await expect(restarted.handle({ type: 'webdav-test', input, remember: true })).rejects.toThrow('更换应用专用密码');
       await expect(restarted.handle({ type: 'webdav-test', input: corrected })).rejects.toThrow('修正连接设置');
@@ -497,12 +720,12 @@ describe('real WASM + background session integration', () => {
       await expect(restarted.handle({ type: 'webdav-test', input: corrected, remember: true })).resolves.toMatchObject({ kind: 'missing' });
       await expect(restarted.handle({ type: 'webdav-status' })).resolves.toMatchObject({ saved: true, paused: status });
       expect(state.local.webDavSealed).toEqual(before);
-      expect(setBadgeText).toHaveBeenLastCalledWith({ text: '!' });
+      await vi.waitFor(() => expect(setTitle).toHaveBeenLastCalledWith({ title: expect.stringContaining('同步失败') }));
 
       await expect(restarted.handle({ type: 'webdav-test', input: corrected, remember: true })).resolves.toMatchObject({ kind: 'empty', writeAllowed: false });
       await expect(restarted.handle({ type: 'webdav-status' })).resolves.toMatchObject({ saved: true, paused: undefined });
       expect(state.local.webDavSealed).not.toEqual(before);
-      expect(setBadgeText).toHaveBeenLastCalledWith({ text: '' });
+      await vi.waitFor(() => expect(setTitle).toHaveBeenLastCalledWith({ title: expect.stringContaining('等待同步') }));
       expect(fetchMock).toHaveBeenCalledTimes(4);
       expect(fetchMock.mock.calls.every(call => call[1]?.method === 'PROPFIND')).toBe(true);
       expect(JSON.stringify(state.local)).not.toContain(corrected.password);
@@ -546,6 +769,7 @@ describe('real WASM + background session integration', () => {
     const controller = await linkedPack('move');
     const anchor = state.packAnchor!;
     state.packAnchor = { ...anchor, pack: undefined, checkedAt: Date.now(), draftCount: 1 };
+    await seedVerifiedReadOnlyCopy();
     const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => davListing('/pack/wal/'));
     try {
       const reopened = new VaultController();
@@ -664,6 +888,7 @@ describe('real WASM + background session integration', () => {
       });
       try {
         await expect(controller.handle({ type: 'webdav-sync' })).rejects.toThrow();
+        await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({ kind: 'failed' });
         await expect(new VaultController().handle({ type: 'webdav-status' })).resolves.toMatchObject({
           writeVerified: fault === 'unavailable directory entry',
         });
@@ -720,6 +945,8 @@ describe('real WASM + background session integration', () => {
     let delay = false;
     const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
       const path = new URL(String(url)).pathname;
+      // The first writable round checks the actual current package against its signed metadata.
+      if (path === '/pack/packages/p_' + 'a'.repeat(32) + '.bin') return new Response(Uint8Array.of(1));
       if (init?.method === 'GET') return new Response(null, { status: 304 });
       if (delay && path === '/pack/versions/') { started.resolve(); await release.promise; }
       return davListing(path, now + (path === '/second/' ? 72 : 45) * 1000);
@@ -746,10 +973,21 @@ describe('real WASM + background session integration', () => {
   it.each([403, 429])('restarts linked polling after a non-Koofr HTTP %s without replacing a valid password', async status => {
     const input = { provider: 'custom', base: 'https://dav.example.test/', folder: 'fixture', username: 'unprivileged', password: 'app-fixture-password' } as const;
     const correctAccount = status === 403 ? { ...input, username: 'authorized' } : input;
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+    const version = '00000000000001_01020304_00000000000001';
+    let remote: { head: Uint8Array<ArrayBuffer>; snap: Uint8Array<ArrayBuffer> } | undefined;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
       const name = new URL(String(url)).pathname;
-      return new Response(`<multistatus xmlns="DAV:"><response><href>${name}</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>`,
-        { status: 207 });
+      if (remote) {
+        if (init?.method === 'GET' && name === '/fixture/head.bin') return new Response(remote.head, { headers: { ETag: '"head"' } });
+        if (init?.method === 'GET' && name === `/fixture/snap_${version}.bin`) return new Response(remote.snap);
+        if (name === '/fixture/') {
+          const row = (path: string, collection: boolean) => `<response><href>${path}</href><propstat><prop>` +
+            `<resourcetype>${collection ? '<collection/>' : ''}</resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response>`;
+          return new Response(`<multistatus xmlns="DAV:">${row(name, true)}${row(`${name}head.bin`, false)}` +
+            `${row(`${name}snap_${version}.bin`, false)}${row(`${name}wal/`, true)}</multistatus>`, { status: 207 });
+        }
+      }
+      return davListing(name);
     });
     let controller: VaultController | undefined, restarted: VaultController | undefined;
     try {
@@ -761,22 +999,37 @@ describe('real WASM + background session integration', () => {
       state.remoteVaultId = fixture.vaultId;
       state.remotePoll = { endpoint: await endpointFingerprint(webDavConfig(input).url), objects: [], checkedAt: Date.now() };
       restarted = await unlocked();
+      if (status === 403) {
+        const { key, wrap } = state.session!;
+        const files = state.files!;
+        const genesis = wasm_sync_create_genesis(key, wrap, files.head, files.snap, version);
+        try {
+          remote = { head: new Uint8Array(genesis.head), snap: new Uint8Array(genesis.snap) };
+          state.packAnchor = { ...state.remotePoll, ...remote, vaultId: files.vaultId, etag: '"head"',
+            appliedHead: files.head, appliedSnap: files.snap, hasRecords: false };
+        } finally { genesis.free(); }
+      }
       const handle = vi.spyOn(restarted, 'handle');
       const scheduled = () => handle.mock.results[handle.mock.calls.map(([message]) => message.type).lastIndexOf('webdav-scheduled')]?.value;
       await vi.advanceTimersByTimeAsync(1200);
       await expect(scheduled()).resolves.toMatchObject({ kind: 'paused' });
       expect(fetchMock).toHaveBeenCalledTimes(2);
+      await expect(restarted.handle({ type: 'webdav-status' })).resolves.toMatchObject({ pauseRecovery: 'retest' });
       await expect(restarted.handle({ type: 'webdav-test', input: { ...correctAccount, folder: 'different' }, remember: true }))
         .rejects.toThrow('不同');
       expect(fetchMock).toHaveBeenCalledTimes(2);
 
-      await expect(restarted.handle({ type: 'webdav-test', input: correctAccount, remember: true })).resolves.toMatchObject({ kind: 'empty' });
-      expect(fetchMock).toHaveBeenCalledTimes(3);
+      await expect(restarted.handle({ type: 'webdav-test', input: correctAccount, remember: true }))
+        .resolves.toMatchObject({ kind: status === 403 ? 'existing' : 'empty' });
+      const checkedRequests = fetchMock.mock.calls.slice(2).map(([url, init]) => [new URL(String(url)).pathname, init?.method]);
+      expect(checkedRequests).toEqual(status === 403
+        ? [['/fixture/', 'PROPFIND'], ['/fixture/head.bin', 'GET']] : [['/fixture/', 'PROPFIND']]);
       await expect(restarted.handle({ type: 'webdav-status' })).resolves.toMatchObject({ linked: true, writeVerified: false });
+      await seedVerifiedReadOnlyCopy();
       handle.mockClear();
       await vi.advanceTimersByTimeAsync(1200);
       await expect(scheduled()).resolves.toEqual({ kind: 'unchanged', pending: false });
-      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(fetchMock).toHaveBeenCalledTimes(status === 403 ? 5 : 4);
       expect(fetchMock.mock.lastCall?.[0]).toBe('https://dav.example.test/fixture/wal/');
       const last = fetchMock.mock.lastCall?.[1];
       expect(last?.method).toBe('PROPFIND');
@@ -809,6 +1062,7 @@ describe('real WASM + background session integration', () => {
       await controller.handle({ type: 'webdav-clock', enabled: true });
       state.remoteVaultId = fixture.vaultId;
       state.pendingWal = []; // Initial login is already present at the last common head.
+      await seedVerifiedReadOnlyCopy();
       const poll = async () => {
         state.remotePoll = { endpoint: await endpointFingerprint(webDavConfig(input).url), objects: [], checkedAt: now };
         await expect(controller.handle({ type: 'webdav-scheduled' })).resolves.toEqual({ kind: 'unchanged', pending: false });
@@ -859,8 +1113,8 @@ describe('real WASM + background session integration', () => {
       await expect(restarted.handle({ type: 'webdav-test', input, remember: true })).resolves.toMatchObject({ kind: 'missing', writeAllowed: false });
       await expect(restarted.handle({ type: 'webdav-status' })).resolves.toMatchObject({ saved: false, paused: 429 });
       await expect(restarted.handle({ type: 'webdav-test', input, remember: true })).resolves.toMatchObject({ writeAllowed: false });
-      await expect(restarted.handle({ type: 'webdav-status' })).resolves.toEqual({ saved: true, paused: undefined,
-        offsetSeconds: 45, clockExpiresAt: time + 30 * 60_000 + 1, compensation: false });
+      await expect(restarted.handle({ type: 'webdav-status' })).resolves.toMatchObject({ saved: true, paused: undefined,
+        offsetSeconds: 45, clockExpiresAt: time + 30 * 60_000 + 1, compensation: false, indicator: { kind: 'waiting' } });
       const stored = JSON.stringify(state.local);
       expect(stored).not.toContain(input.password);
       expect(stored).not.toContain(input.username);
@@ -916,6 +1170,7 @@ describe('real WASM + background session integration', () => {
       idle: { queryState: async () => 'active', setDetectionInterval() {}, onStateChanged: { addListener() {} } },
       runtime: {
         id, onMessage: { addListener: (listener: typeof listenMessage) => { listenMessage = listener; } },
+        sendMessage: async () => undefined,
         onConnect: { addListener() {} },
         onInstalled: { addListener() {} }, onStartup: { addListener() {} },
       },
@@ -1049,6 +1304,46 @@ describe('real WASM + background session integration', () => {
     expect((await expired.handle({ type: 'status' }) as VaultStatus).unlocked).toBe(false);
     expect(state.session).toBeUndefined();
     await expect(expired.handle({ type: 'list' })).rejects.toThrow('解锁');
+  });
+  it('restores a browser session after the old idle deadline and still honors system lock', async () => {
+    const controller = await unlocked();
+    await expect(controller.handle({ type: 'set-autolock', minutes: null })).resolves.toMatchObject({ autoLockMinutes: null });
+    state.session!.lastActivityMs = Date.now() - 3 * 60 * 60 * 1000;
+    expect(await new VaultController().handle({ type: 'status' })).toMatchObject({ unlocked: true, autoLockMinutes: null });
+    state.idleState = 'locked';
+    expect(await new VaultController().handle({ type: 'status' })).toMatchObject({ unlocked: false, autoLockMinutes: null });
+    await expect(new VaultController().handle({ type: 'list' })).rejects.toThrow('解锁');
+  });
+  it('does not restore a browser session if lock overlaps a pending session refresh', async () => {
+    const controller = await unlocked();
+    await controller.handle({ type: 'set-autolock', minutes: null });
+    const saving = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+    state.pauseSessionSave = async () => { saving.resolve(); await finish.promise; };
+    const ongoing = controller.handle({ type: 'list' });
+    const interrupted = expect(ongoing).rejects.toThrow('已锁定');
+    await saving.promise;
+    const lock = controller.lock();
+    // Give the storage adapter a chance to finish a lock that does not await its in-flight write.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    finish.resolve();
+    await lock;
+    await interrupted;
+    expect(await new VaultController().handle({ type: 'status' })).toMatchObject({ unlocked: false });
+  });
+  it('does not return an automatically resumed password after a second account becomes eligible', async () => {
+    const controller = await unlocked();
+    const url = 'https://login.example.com/form';
+    const first = record('First account');
+    first.data = { kind: 'login', username: 'one', password: 'Synthetic-first', uris: [{ uri: url, matchRule: 'exact' }] };
+    await controller.handle({ type: 'upsert', itemJson: JSON.stringify(first) });
+    const [selected] = await controller.handle({ type: 'autofill-candidates', url, kind: 'login', groups: [] }) as { id: string }[];
+    const next = record('Another account');
+    next.data = { ...first.data, username: 'two' };
+    await controller.handle({ type: 'upsert', itemJson: JSON.stringify(next) });
+    await expect(controller.deliverContinuedLogin({
+      id: selected!.id, url, kind: 'login', manual: false, vaultId: fixture.vaultId, keyEpoch: fixture.keyEpoch, frameId: 0,
+    }, async () => {}, async () => { throw new Error('A changed authorization must never deliver a password'); }))
+      .rejects.toThrow('匹配凭证已变化');
   });
   it('does not restore an unlocked session while a cold worker is clearing it for a lock', async () => {
     await unlocked();
@@ -1468,7 +1763,7 @@ describe('real WASM + background session integration', () => {
     const handle = detail.otp?.kind === 'time' ? detail.otp.handle! : '';
     const start = Date.now();
     // Advance to the same RFC test window within the current clock cycle.
-    const fixtureTime = Math.floor(start / 60000) * 60000 + 59000;
+    const fixtureTime = Math.ceil(start / 60000) * 60000 + 59000;
     const date = vi.spyOn(Date, 'now').mockReturnValue(fixtureTime);
     try {
       const phaseCode = (timestamp: number) => wasm_totp_at(secret, timestamp).split(':')[0];

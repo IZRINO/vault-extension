@@ -59,6 +59,44 @@
   background: var(--lamp-off);
 }
 
+.sync-capsule {
+  margin-block: 3px 8px;
+}
+
+.sync-capsule-trigger {
+  display: inline-flex;
+  min-height: 34px;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 10px;
+  border-radius: 99px;
+  background: var(--door-well);
+  cursor: pointer;
+  font-size: var(--t-xs);
+  font-weight: 600;
+  list-style: none;
+}
+
+.sync-capsule-trigger::-webkit-details-marker {
+  display: none;
+}
+
+.sync-capsule[open] .sync-capsule-trigger > .icon:last-child {
+  transform: rotate(180deg);
+}
+
+.sync-capsule-body {
+  display: grid;
+  gap: 6px;
+  max-width: 640px;
+  padding-block: 8px 2px;
+  font-size: var(--t-s);
+}
+
+.sync-capsule-body > p {
+  margin: 0;
+}
+
 .band-actions {
   display: flex;
   gap: 2px;
@@ -431,14 +469,14 @@
   justify-content: flex-start;
   gap: 10px;
   border-color: var(--door-edge);
-  background: var(--door-glass);
+  background: var(--door-well);
   color: var(--on-door);
   text-align: left;
 }
 
 .btn-door:hover:not(:disabled) {
   border-color: var(--on-door);
-  background: rgb(255 255 255 / 0.28);
+  background: color-mix(in srgb, var(--door-well) 50%, transparent);
 }
 
 .btn-door small {

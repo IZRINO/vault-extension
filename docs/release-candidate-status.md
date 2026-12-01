@@ -1,8 +1,10 @@
-# Vault Extension 候选包验证记录
+# Vault Extension v0.1.0 候选包验证归档
 
-2026-11-20。对应[架构 v1.4](../密码管理器浏览器插件-技术架构与选型文档.md)与[工单 T01–T38](development-tickets.md)。生产 ZIP 不等于正式准出；不代签，也不把模拟证据当作系统设备、第三方服务或应用互通的证据。
+当前正式版为 **v0.2.1**。Edge 与 Helium 同包回归、真实 Koofr 建库及坚果云新版实测仍待签收。[v0.2.1 发布说明](releases/v0.2.1.md) · [验收总览 #51](https://github.com/IZRINO/vault-extension/issues/51) · [真实网盘验证记录](agents/whole-pack-webdav.md)
 
-当前可安装包为 **Vault 0.1.0**。2026-11-21 [原生 Popup 冷启动优化结案](cold-wake-diagnostics.md#结案决定)，50 ms 不再是发布门槛。WASM 会话恢复的独立指标仍未达标；真实设备和第三方环境仍待日常试用。候选包不等于正式签收。
+之后的 **Wave 1 本地候选**单独记录，不代替正式 v0.2.1 验收：[候选包与双浏览器报告](wave-1/delivery.md)。
+
+以下归档以 2026-11-20 的 Vault 0.1.0 候选包为起点，当时采用架构 v1.4。WASM 会话恢复的独立指标在该基线未达标，真实设备和第三方环境当时待验收。2026-11-21 结案决定将 Popup 冷启动耗时改为仅记录。[当前架构](../密码管理器浏览器插件-技术架构与选型文档.md) · [工单 T01–T38](development-tickets.md) · [冷开结案决定](cold-wake-diagnostics.md#结案决定)
 
 ## 当前候选包 0.1.0
 

@@ -81,7 +81,8 @@ export function markedForm(marks: LoginMark[], target: Control): boolean {
   return !!form && marks.some(mark => matching(form, mark.form));
 }
 
-export function fillMarked(marks: LoginMark[], mark: LoginMark, target: Control, kind: FillKind, payload: FillPayload) {
+export function fillMarked(marks: LoginMark[], mark: LoginMark, target: Control, kind: FillKind, payload: FillPayload,
+  stillValid?: () => boolean) {
   const match = markForTarget(marks, target);
   if (match?.mark !== mark || match.kind !== kind) return { filled: false, needsRemark: true };
   const url = location.href;
@@ -94,7 +95,7 @@ export function fillMarked(marks: LoginMark[], mark: LoginMark, target: Control,
     if (!field || !value || role === 'otp' && !/^[A-Z0-9]{5,8}$/.test(value)) continue;
     const valid = () => {
       const current = markForTarget(marks, field);
-      return location.href === url && current?.mark === mark && current.kind === kindByRole[role];
+      return location.href === url && current?.mark === mark && current.kind === kindByRole[role] && (!stillValid || stillValid());
     };
     if (valid() && setValue(field, value, valid)) filled = true;
     else needsRemark = true;

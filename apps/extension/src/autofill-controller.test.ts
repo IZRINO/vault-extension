@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AutofillController } from './autofill-controller';
 import type { AutofillSettings } from './autofill-settings';
+import type { ContinuedLogin, FillPayload } from './autofill-messages';
 import type { VaultController } from './vault-controller';
 
 const extensionId = 'fixture-extension';
@@ -10,12 +11,19 @@ const menu = { id: extensionId, url: `chrome-extension://${extensionId}/inline-m
 let controller: AutofillController;
 let tabUrl: string;
 let unlocked: boolean;
+let initializedLocked: boolean;
 let settings: AutofillSettings;
 let tabWait: Promise<void> | undefined;
-let handle: ReturnType<typeof vi.fn>;
+let handle: ReturnType<typeof vi.fn<(message: { type: string }) => Promise<unknown>>>;
 let sendMessage: ReturnType<typeof vi.fn>;
+const keyEpoch = 2;
+const unlockedStatus = { unlocked: true, configured: true, vaultId: 'fixture-vault', keyEpoch, pinEnabled: false,
+  autoLockMinutes: 15, changesSinceBackup: 0 };
+const firstCandidate = { id: 'credential-a', title: 'Fixture account', account: 'test', requireReprompt: false };
+const ordinaryPanel = { id: extensionId, url: `chrome-extension://${extensionId}/sidepanel.html`, documentId: 'native-panel' };
 beforeEach(() => {
   tabUrl = top; unlocked = true;
+  initializedLocked = false;
   settings = { sites: {}, equivalentDomains: [] };
   tabWait = undefined;
   handle = vi.fn(async (message: { type: string }) => {
@@ -37,9 +45,185 @@ beforeEach(() => {
     tabs: { get: async () => { await tabWait; return { id: 1, url: tabUrl }; }, sendMessage },
     storage: { local: { get: async () => ({}) } },
   });
-  controller = new AutofillController({ handle } as unknown as VaultController);
+  controller = new AutofillController({ handle, get lockedForContinuation() { return initializedLocked; },
+    async deliverContinuedLogin(request: ContinuedLogin, confirm: () => Promise<void>,
+    deliver: (payload: FillPayload) => Promise<void>) {
+    await confirm();
+    const payload = await handle({ ...request, type: 'autofill-read' }) as FillPayload;
+    await confirm();
+    await deliver(payload);
+  } } as unknown as VaultController);
 });
+
+async function requestLocked(options: { crossOrigin?: boolean; candidates?: typeof firstCandidate[]; initialized?: boolean } = {}) {
+  const topUrl = options.crossOrigin ? 'https://container.example.com/login' : url;
+  const frameId = options.crossOrigin ? 3 : 0;
+  const tab = { id: 1, url: topUrl, active: true, windowId: 5 };
+  const original = { ...source, frameId, tab };
+  const originalPanel = { contextType: 'SIDE_PANEL', documentId: ordinaryPanel.documentId, windowId: tab.windowId };
+  unlocked = false;
+  initializedLocked = options.initialized === true;
+  const nativeOpen = vi.fn(async () => undefined);
+  Object.assign(browser, { sidePanel: { open: nativeOpen } });
+  Object.assign(browser.tabs, { get: async () => ({ ...tab }) });
+  Object.assign(browser.runtime, { sendMessage: async () => undefined,
+    getContexts: async (filter: { documentIds?: string[] }) =>
+      filter.documentIds?.includes(ordinaryPanel.documentId) ? [originalPanel] : [] });
+  handle.mockImplementation(async message => {
+    if (message.type === 'status') return { ...unlockedStatus, unlocked };
+    if (message.type === 'autofill-settings') return settings;
+    if (!unlocked) throw new Error('请先解锁密码库。');
+    if (message.type === 'login-mark') return [];
+    if (message.type === 'autofill-candidates') return options.candidates ?? [firstCandidate];
+    if (message.type === 'autofill-read') return { values: { password: 'fixture-secret' } };
+  });
+  sendMessage.mockImplementation(async (_tab, message, target) => {
+    expect(target.documentId).toBe(original.documentId);
+    if (message.type === 'locked-probe' || message.type === 'probe') return { ready: true, url, fields: [] };
+    return { ready: true, filled: true };
+  });
+  const reply = await controller.handle({ type: 'begin', kind: 'login' }, original) as { unlockToken: string; panelOpened?: boolean };
+  await controller.handle({ type: 'locked-ready', token: reply.unlockToken }, original);
+  return { token: reply.unlockToken, panelOpened: reply.panelOpened, original, nativeOpen, topUrl, tab };
+}
+
 describe('autofill authorization', () => {
+  it('lets the original document request the native panel after a cold worker confirms the lock', async () => {
+    const { token, panelOpened, original, nativeOpen } = await requestLocked();
+    try {
+      expect(panelOpened).toBeUndefined();
+      expect(nativeOpen).not.toHaveBeenCalled();
+      const open = { type: 'locked-open', token } as const;
+      await expect(controller.handle(open, { ...original, documentId: 'replaced-document' })).resolves.toBe(false);
+      await expect(controller.handle(open, { ...original, tab: { ...original.tab, windowId: 6 } })).resolves.toBe(false);
+      expect(nativeOpen).not.toHaveBeenCalled();
+      nativeOpen.mockRejectedValueOnce(new Error('This method requires a user action'));
+      await expect(controller.handle(open, original)).resolves.toBe(false);
+      await expect(controller.handle(open, original)).resolves.toBe(true);
+      expect(nativeOpen.mock.calls).toEqual([[{ windowId: 5 }], [{ windowId: 5 }]]);
+      expect(handle).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'autofill-read' }));
+    } finally { controller.clear(); }
+  });
+
+  it('opens the original window on the first event when the worker already knows the vault is locked', async () => {
+    const { panelOpened, nativeOpen } = await requestLocked({ initialized: true });
+    try {
+      expect(panelOpened).toBe(true);
+      expect(nativeOpen.mock.calls).toEqual([[{ windowId: 5 }]]);
+    } finally { controller.clear(); }
+  });
+
+  it('resumes the only eligible account once after unlock in the original browser window', async () => {
+    const { token: unlockToken, original, nativeOpen } = await requestLocked();
+    expect(unlockToken).toEqual(expect.any(String));
+    const opened = controller.openLocked(unlockToken, original);
+    expect(nativeOpen).toHaveBeenCalledWith({ windowId: 5 });
+    await expect(opened).resolves.toBe(true);
+    await expect(controller.handle({ type: 'locked-current' }, ordinaryPanel)).resolves.toMatchObject({ token: unlockToken });
+    expect(sendMessage.mock.calls.filter(([, message]) => message.type === 'locked-fill')).toHaveLength(0);
+    expect(handle).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'autofill-read' }));
+
+    unlocked = true;
+    await Promise.all([controller.resumeAfterUnlock(unlockToken, ordinaryPanel, unlockedStatus),
+      controller.resumeAfterUnlock(unlockToken, ordinaryPanel, unlockedStatus)]);
+    expect(sendMessage.mock.calls.filter(([, message]) => message.type === 'locked-fill')).toEqual([
+      [1, { target: 'vault-fill', type: 'locked-fill', token: unlockToken, url,
+        kind: 'login', payload: { values: { password: 'fixture-secret' } } }, { documentId: 'document-a' }],
+    ]);
+    await expect(controller.handle({ type: 'locked-current' }, ordinaryPanel)).resolves.toBeNull();
+  });
+
+  it.each(['cancelled', 'expired', 'system lock', 'another tab', 'same URL reload', 'other page', 'different vault',
+    'new key epoch', 'replaced form', 'disabled site', 'different window', 'extension tab', 'web document'])(
+    'does not access credentials when the original locked request is %s', async outcome => {
+      const { token } = await requestLocked();
+      if (outcome === 'cancelled') await controller.handle({ type: 'locked-cancel', token }, ordinaryPanel);
+      if (outcome === 'expired') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 91_000);
+      if (outcome === 'system lock') controller.clear();
+      if (outcome === 'another tab') controller.selected(2, 5);
+      if (outcome === 'same URL reload') controller.cancelLockedTab(1);
+      if (outcome === 'other page') controller.navigated(1, 'https://login.example.com/other');
+      if (outcome === 'replaced form') sendMessage.mockImplementation(async () => ({ ready: false }));
+      if (outcome === 'disabled site') settings.sites['https://login.example.com'] = { inlineDisabled: true, passkeyDisabled: false, saveDisabled: false };
+      const sender = outcome === 'extension tab' ? { ...ordinaryPanel, tab: { url: ordinaryPanel.url } }
+        : outcome === 'web document' ? source : ordinaryPanel;
+      const current = outcome === 'different vault' ? { ...unlockedStatus, vaultId: 'other-vault' }
+        : outcome === 'new key epoch' ? { ...unlockedStatus, keyEpoch: keyEpoch + 1 } : unlockedStatus;
+      unlocked = true;
+      try {
+        await controller.resumeAfterUnlock(token, sender, current, outcome === 'different window' ? 6 : 5);
+        expect(handle).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'autofill-read' }));
+        expect(sendMessage.mock.calls.some(([, message]) => message.type === 'locked-fill' || message.type === 'locked-menu')).toBe(false);
+      } finally {
+        controller.clear();
+        vi.restoreAllMocks();
+      }
+    });
+
+  it.each(['multiple accounts', 'required proof', 'cross-origin'])(
+    'continues through the ordinary confirmation menu instead of reading secrets: %s', async outcome => {
+      const { token, topUrl } = await requestLocked({
+        crossOrigin: outcome === 'cross-origin',
+        candidates: outcome === 'multiple accounts' ? [firstCandidate, { ...firstCandidate, id: 'credential-b' }]
+          : [{ ...firstCandidate, requireReprompt: outcome === 'required proof' }],
+      });
+      unlocked = true;
+      await controller.resumeAfterUnlock(token, ordinaryPanel, unlockedStatus, 5);
+      expect(handle).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'autofill-read' }));
+      const menuToken = sendMessage.mock.calls.find(([, message]) => message.type === 'locked-menu')?.[1].menuToken;
+      expect(menuToken).toEqual(expect.any(String));
+      const sender = { ...menu, tab: { id: 1, url: topUrl } };
+      const choices = await controller.handle({ type: 'menu', token: menuToken }, sender);
+      if (outcome === 'cross-origin') {
+        expect(choices).toMatchObject({ crossOrigin: true });
+        await expect(controller.handle({ type: 'fill', token: menuToken, id: 'credential-a', confirmCrossOrigin: false }, sender))
+          .rejects.toThrow('来源风险');
+      } else if (outcome === 'required proof') {
+        expect(choices).toMatchObject({ candidates: [{ requireReprompt: true }] });
+      } else expect(choices).toMatchObject({ candidates: [{ id: 'credential-a' }, { id: 'credential-b' }] });
+      await expect(controller.handle({ type: 'locked-current' }, ordinaryPanel)).resolves.toBeNull();
+    });
+
+  it('drops an automatic credential read when a fresh lock arrives before delivery', async () => {
+    const { token } = await requestLocked();
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const run = handle.getMockImplementation()!;
+    handle.mockImplementation(async message => {
+      if (message.type === 'autofill-read') { entered.resolve(); await release.promise; }
+      return run(message);
+    });
+    unlocked = true;
+    const resume = controller.resumeAfterUnlock(token, ordinaryPanel, unlockedStatus, 5);
+    await entered.promise;
+    controller.clear(); // The synchronous vault lock callback fires before any subsequent delivery.
+    release.resolve();
+    await resume;
+    expect(sendMessage.mock.calls.some(([, message]) => message.type === 'locked-fill')).toBe(false);
+  });
+
+  it('cancels from the native panel even while an unlock continuation is being checked', async () => {
+    const { token } = await requestLocked();
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    sendMessage.mockImplementation(async (_tab, message, target) => {
+      expect(target.documentId).toBe('document-a');
+      if (message.type === 'locked-probe') {
+        entered.resolve();
+        await release.promise;
+        return { ready: true, url, fields: [] };
+      }
+      return { ready: true, filled: true };
+    });
+    unlocked = true;
+    const resume = controller.resumeAfterUnlock(token, ordinaryPanel, unlockedStatus, 5);
+    await entered.promise;
+    try {
+      await expect(controller.handle({ type: 'locked-cancel', token, windowId: 5 }, ordinaryPanel)).resolves.toBe(true);
+    } finally { release.resolve(); }
+    await resume;
+    expect(handle).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'autofill-read' }));
+    expect(sendMessage.mock.calls.some(([, message]) => message.type === 'locked-fill')).toBe(false);
+  });
+
   it('cannot reuse a grant removed while its tab is being checked', async () => {
     const { token } = await controller.handle({ type: 'begin', kind: 'login' }, source) as { token: string };
     const wait = Promise.withResolvers<void>();

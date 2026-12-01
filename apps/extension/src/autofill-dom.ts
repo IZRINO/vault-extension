@@ -72,11 +72,12 @@ export function setValue(field: Control, value: string, stillValid?: () => boole
   field.blur();
   return true;
 }
-export function fillControls(target: Control, kind: FillKind, payload: FillPayload): boolean {
+export function fillControls(target: Control, kind: FillKind, payload: FillPayload, stillValid?: () => boolean): boolean {
   if (!visible(target) || !safeAction(target) || fillKind(target) !== kind) return false;
   const candidates = controls(target.form ?? target.getRootNode() as Document | ShadowRoot)
     .filter(field => visible(field) && field.form === target.form && safeAction(field));
   const values = payload.values;
+  const set = (field: Control, value: string) => (!stillValid || stillValid()) && setValue(field, value, stillValid);
   if (kind === 'otp') {
     const code = values.otp;
     if (!code || !/^[A-Z0-9]{5,8}$/.test(code)) return false;
@@ -84,23 +85,23 @@ export function fillControls(target: Control, kind: FillKind, payload: FillPaylo
     if (target instanceof HTMLInputElement && target.maxLength === 1) {
       if (parts.length !== code.length) return false;
       // Resolve every target before the first write.
-      parts.forEach((field, index) => setValue(field, code[index]!));
-    } else { setValue(target, code); }
-    return true;
+      return parts.every((field, index) => set(field, code[index]!));
+    }
+    return set(target, code);
   }
-  if (kind === 'username') { if (!values.username) return false; setValue(target, values.username); return true; }
+  if (kind === 'username') return !!values.username && set(target, values.username);
   let count = 0;
   for (const field of candidates) {
     const key = fieldKey(field);
     if (!key) {
       const customKey = [field.name, field.id].find(name => payload.custom && Object.hasOwn(payload.custom, name));
-      if (customKey && payload.custom?.[customKey] && visible(field)) { setValue(field, payload.custom[customKey]!); count++; }
+      if (customKey && payload.custom?.[customKey] && visible(field) && set(field, payload.custom[customKey]!)) count++;
       continue;
     }
     if (kind === 'login' && !['username', 'password', 'email'].includes(key)) continue;
     if (kind === 'login' && key === 'password' && field !== target) continue;
     const value = kind === 'login' && key === 'email' ? values.username : values[key];
-    if (value && visible(field)) { setValue(field, value); count++; }
+    if (value && visible(field) && set(field, value)) count++;
   }
   return count > 0;
 }

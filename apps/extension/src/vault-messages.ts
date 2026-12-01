@@ -83,7 +83,8 @@ export function capacityErrorText(error: unknown): string | undefined {
 }
 export type VaultMessage =
   | { type: 'webdav-status' }
-  | { type: 'webdav-test'; input?: import('./sync/webdav').WebDavInput; remember?: boolean }
+  | { type: 'webdav-indicator' }
+  | { type: 'webdav-test'; input?: import('./sync/webdav').WebDavEditInput; remember?: boolean }
   | { type: 'webdav-clock'; enabled: boolean }
   | { type: 'webdav-create'; input?: import('./sync/webdav').WebDavInput; masterPassword: string; deviceName?: string }
   | { type: 'webdav-join'; input: import('./sync/webdav').WebDavInput; method: 'master' | 'recovery'; secret: string }
@@ -91,7 +92,7 @@ export type VaultMessage =
   | { type: 'webdav-site-rules-choice'; use: boolean; stamp: string }
   | { type: 'webdav-rule-conflicts' }
   | { type: 'webdav-rule-conflict-choice'; stamp: string; index: number; choice: 'first' | 'second' }
-  | { type: 'webdav-merge'; input: import('./sync/webdav').WebDavInput; method: 'master' | 'recovery'; secret: string; proof: Proof; stamp?: string }
+  | { type: 'webdav-merge'; input?: import('./sync/webdav').WebDavInput; method: 'master' | 'recovery'; secret: string; proof: Proof; stamp?: string }
   | { type: 'webdav-enable-write'; masterPassword: string }
   | { type: 'webdav-update-key'; password: string }
   | { type: 'webdav-sync'; confirmation?: { stamp: string; proof: Proof } }
@@ -111,6 +112,7 @@ export type VaultMessage =
   | { type: 'import-migration'; format: MigrationFormat; bytes: number[]; password?: string; mapping?: CsvMapping; stamp: string; proof: Proof }
   | { type: 'export-migration'; format: MigrationFormat; proof: Proof; encrypted?: boolean; password?: string; confirmPlaintext: boolean }
   | { type: 'autofill-candidates'; url: string; kind: import('./autofill-messages').FillKind; groups: string[][] }
+  | { type: 'autofill-has-login'; url: string }
   | { type: 'autofill-current'; url: string; username: string; password: string; groups: string[][] }
   | { type: 'autofill-save-target'; url: string; username: string }
   | { type: 'autofill-save'; url: string; username: string; password: string; expected: import('./autofill-messages').CaptureTarget; proof?: Proof }
@@ -122,8 +124,8 @@ export type VaultMessage =
   | { type: 'set-autofill-site'; origin: string; flags: Partial<import('./autofill-settings').SiteFlags> }
   | { type: 'status' | 'open' | 'lock' | 'list' | 'audit' | 'remove-pin' | 'remove-prf' }
   | { type: 'create'; masterPassword: string; calibrate?: boolean }
-  | { type: 'unlock'; password: string }
-  | { type: 'unlock-pin'; pin: string }
+  | { type: 'unlock'; password: string; continuation?: { token: string; windowId: number } }
+  | { type: 'unlock-pin'; pin: string; continuation?: { token: string; windowId: number } }
   | { type: 'recover'; recoveryCode: string; newPassword: string }
   | { type: 'change-password'; currentPassword: string; newPassword: string }
   | { type: 'get' | 'get-edit'; id: string; proof?: Proof }
@@ -132,7 +134,7 @@ export type VaultMessage =
   | { type: 'delete'; id: string }
   | { type: 'empty-trash'; expectedIds: string[] }
   | { type: 'create-pin'; pin: string; proof: Proof }
-  | { type: 'set-autolock'; minutes: number }
+  | { type: 'set-autolock'; minutes: number | null }
   | { type: 'generate-password' | 'generate-passphrase'; optionsJson: string }
   | { type: 'strength'; password: string; hints: string[] }
   | { type: 'copy-sensitive'; value: string }
@@ -148,13 +150,15 @@ export type VaultMessage =
   | { type: 'read-otp'; id: string; handle: string }
   | { type: 'next-hotp'; id: string; proof?: Proof }
   | { type: 'register-prf'; credentialId: number[]; salt: number[]; output: number[]; proof: Proof }
-  | { type: 'unlock-prf'; output: number[] }
+  | { type: 'unlock-prf'; output: number[]; continuation?: { token: string; windowId: number } }
   | { type: 'hibp'; id: string; confirmOnline: boolean; proof?: Proof };
 
 export interface VaultStatus {
   configured: boolean; unlocked: boolean; pinEnabled: boolean;
   prf?: { credentialId: number[]; salt: number[] };
-  vaultId?: string; keyEpoch?: number; autoLockMinutes: number; changesSinceBackup: number;
+  vaultId?: string; keyEpoch?: number; autoLockMinutes: number | null; changesSinceBackup: number;
+  localBackupConfirmedAt?: number;
+  localBackupConfirmed?: true;
   remoteKeyUpdate?: boolean;
 }
 export interface VaultOpening {

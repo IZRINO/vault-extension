@@ -55,6 +55,48 @@
   box-shadow: var(--shadow-1);
 }
 
+.dav-details {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+}
+
+.dav-details > div {
+  display: grid;
+  grid-template-columns: 7em minmax(0, 1fr);
+  gap: 8px;
+}
+
+.dav-details dt {
+  color: var(--ink-2);
+}
+
+.dav-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.backup-coverage summary {
+  flex-wrap: wrap;
+}
+
+.backup-coverage summary > small {
+  font-size: var(--t-xs);
+  color: var(--ink-2);
+}
+
+.backup-coverage-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  list-style: none;
+}
+
+.backup-coverage-list p {
+  margin: 0;
+  color: var(--ink-2);
+}
+
 .card > h2,
 .card > h3 {
   font-size: var(--t-l);
@@ -413,6 +455,51 @@ details.fold[open] > summary > .icon {
   display: grid;
   gap: 12px;
   padding: 4px 12px 14px;
+}
+
+.current-site {
+  max-width: 680px;
+  margin-bottom: 12px;
+}
+
+.current-site-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.current-site-head > div {
+  flex: 1 1 6em;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.current-site-head h2 {
+  font-size: var(--t-m);
+}
+
+.current-site-head > .btn {
+  flex-shrink: 0;
+  max-width: 100%;
+  white-space: normal;
+}
+
+details.site-options {
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
+}
+
+details.site-options > summary {
+  min-height: 36px;
+  padding-inline: 0;
+  font-size: var(--t-s);
+}
+
+.site-options > .fold-body {
+  padding: 4px 0 0;
 }
 
 .site-rule-list {

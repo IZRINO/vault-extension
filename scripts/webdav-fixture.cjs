@@ -8,7 +8,7 @@ async function webdavFixture(options = {}) {
   const requests = [];
   const transfers = [];
   let generation = 0;
-  const state = { failWal: false, rejectNextHeadWrite: false, password: 'fixture-app-password', stopNextProbe: undefined,
+  const state = { failWal: false, rejectNextHeadWrite: false, password: 'fixture-app-password', secondUsername: undefined, stopNextProbe: undefined,
     packCommitFailure: undefined, beforePackCommit: undefined, beforePackList: undefined, failRootPut: false, rootAttempts: [],
     ignorePutAbsent: false, move: undefined };
   const row = (path, folder, obj = objects.get(path)) => `<D:response><D:href>${path}</D:href><D:propstat>` +
@@ -31,7 +31,10 @@ async function webdavFixture(options = {}) {
       res.once('finish', () => { transfer.status = res.statusCode; });
     }
     const auth = 'Basic ' + Buffer.from('fixture-user:' + state.password).toString('base64');
-    if (req.headers.authorization !== auth) { res.writeHead(401).end(); return; }
+    const secondAuth = state.secondUsername && 'Basic ' + Buffer.from(state.secondUsername + ':' + state.password).toString('base64');
+    if (req.headers.authorization !== auth && !(secondAuth && req.headers.authorization === secondAuth)) {
+      res.writeHead(401).end(); return;
+    }
     if (req.method === 'PROPFIND') {
       for await (const chunk of req) transfer.uploadBytes += chunk.length;
       if (state.stopNextProbe) {
@@ -41,7 +44,10 @@ async function webdavFixture(options = {}) {
         return;
       }
       if (req.headers.depth !== '1' || !folders.has(path)) { res.writeHead(404).end(); return; }
-      if (path.endsWith('/versions/')) await state.beforePackList?.();
+      if (path.endsWith('/versions/')) {
+        const status = await state.beforePackList?.();
+        if (status === 503) { res.writeHead(status).end(); return; }
+      }
       const child = key => key.startsWith(path) && key !== path && !key.slice(path.length).replace(/\/$/, '').includes('/');
       const rows = [row(path, true), ...[...folders].filter(child).map(key => row(key, true)),
         ...[...objects.keys()].filter(child).map(key => row(key, false))];

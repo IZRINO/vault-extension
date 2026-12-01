@@ -27,7 +27,7 @@ export function Settings({ status, proof, refresh, work, busy, notice }: ToolsPr
     return () => { mounted = false; };
   }, []);
   return <section className="tools"><p className="eyebrow">此设备</p><h2>安全与备份</h2>
-    <label>自动锁定<select aria-label="自动锁定" value={status.autoLockMinutes} onChange={e => void work(async () => { await request({ type: 'set-autolock', minutes: Number(e.target.value) }); await refresh(); })}>
+    <label>自动锁定<select aria-label="自动锁定" value={status.autoLockMinutes ?? ''} onChange={e => void work(async () => { await request({ type: 'set-autolock', minutes: Number(e.target.value) }); await refresh(); })}>
       {[1, 5, 15, 30, 60, 240].map(n => <option key={n} value={n}>{n} 分钟无操作后</option>)}</select></label>
     <p className="hint">系统锁屏会立即锁定密码库。</p>
     <form onSubmit={e => { e.preventDefault(); void work(async () => { await request({ type: 'create-pin', pin, proof: await proof() }); setPin(''); await refresh(); notice('已设置本机 PIN。'); }); }}>

@@ -65,23 +65,54 @@ async function verifyCircuitRecovery(page, send) {
   const retest = page.getByRole('button', { name: '重测已保存的连接', exact: true });
   const save = page.getByRole('button', { name: '测试并保存连接', exact: true });
   const password = page.getByLabel('应用专用密码', { exact: true });
+  const edit = page.getByRole('button', { name: '修改连接', exact: true });
+  const correction = page.getByRole('button', { name: '修正连接设置', exact: true });
+  const editor = page.getByRole('heading', { name: '修改网盘连接', exact: true });
   const paused = page.getByRole('status').filter({ hasText: '网盘连接已暂停' });
   const sealed = () => page.evaluate(async () => (await chrome.storage.local.get('webDavSealed')).webDavSealed);
   try {
-    await page.getByRole('button', { name: '设置', exact: true }).click();
-    await page.getByRole('button', { name: /^网盘连接/ }).click();
+    const settings = page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '设置', exact: true });
+    try {
+      await settings.click();
+      await expect(settings).toHaveAttribute('aria-current', 'page');
+      await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible();
+      await page.getByRole('main').getByRole('button', { name: /^网盘连接/ }).click();
+    } catch (error) {
+      console.error(await page.locator('body').ariaSnapshot(), (await page.pageErrors()).map(error => error.message));
+      throw error;
+    }
     await fillDavInputs(page, dav.config);
     await page.getByLabel('同步目录名', { exact: true }).fill('scratch');
     await save.click();
     await expect(retest).toBeEnabled();
+    await edit.focus();
+    await page.keyboard.press('Enter');
+    await expect(editor).toBeFocused();
+    await expect(edit).toHaveAttribute('aria-expanded', 'true');
+    await page.getByRole('button', { name: '取消修改', exact: true }).click();
+    await expect(edit).toBeFocused();
+
+    dav.state.stopNextProbe = 429;
+    await retest.click();
+    await expect(paused).toContainText('稍后');
+    assert.equal((await send({ type: 'webdav-status' })).paused, 429);
+    const beforeRecovery = dav.requests.length;
+    await page.getByRole('button', { name: '重测并保存连接', exact: true }).click();
+    await expect(paused).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: '已保存的连接', exact: true })).toBeFocused();
+    assert.deepEqual(dav.requests.slice(beforeRecovery), [{ method: 'PROPFIND', path: '/dav/scratch/', ifMatch: undefined }]);
+    assert.equal((await send({ type: 'webdav-status' })).paused, undefined);
+
     const before = await sealed();
     dav.state.stopNextProbe = 401;
     await retest.click();
     await expect(paused).toContainText('修正连接设置');
-    await expect(retest).toBeDisabled();
+    await expect(retest).toHaveCount(0);
     assert.equal((await send({ type: 'webdav-status' })).paused, 401);
     const start = dav.requests.length;
 
+    await correction.click();
+    await expect(editor).toBeFocused();
     await password.fill(dav.config.password);
     await save.click();
     await expect(page.getByRole('alert')).toContainText('修正连接设置');

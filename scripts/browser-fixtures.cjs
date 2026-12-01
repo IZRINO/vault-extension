@@ -47,7 +47,7 @@ async function waitForBuiltInFilters(context, name) {
   } finally { await cdp.detach(); }
 }
 // Toolbar Popups and the built-in filter background page are not exposed as Playwright Pages.
-async function evaluateBrowserTarget(cdp, targetId, expression) {
+async function callBrowserTarget(cdp, targetId, method, params = {}) {
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: false });
   let listener, timer;
   try {
@@ -57,15 +57,15 @@ async function evaluateBrowserTarget(cdp, targetId, expression) {
         const message = JSON.parse(event.message);
         if (message.id !== 1) return;
         const error = message.error?.message ?? message.result?.exceptionDetails?.exception?.description ?? message.result?.exceptionDetails?.text;
-        if (error) reject(new Error(`Could not evaluate the browser target: ${error}`));
-        else resolve(message.result.result.value);
+        if (error) reject(new Error(`Could not call ${method} on the browser target: ${error}`));
+        else resolve(message.result);
       };
       cdp.on('Target.receivedMessageFromTarget', listener);
       timer = setTimeout(() => reject(new BrowserTargetTimeout('Browser target did not respond')), 4000);
     });
     const [, value] = await Promise.all([
       cdp.send('Target.sendMessageToTarget', {
-        sessionId, message: JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, returnByValue: true } }),
+        sessionId, message: JSON.stringify({ id: 1, method, params }),
       }),
       result,
     ]);
@@ -76,4 +76,10 @@ async function evaluateBrowserTarget(cdp, targetId, expression) {
     await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => undefined);
   }
 }
-module.exports = { extensionBuildHash, waitForBuiltInFilters, waitForSetupTab, evaluateNativePopup: evaluateBrowserTarget };
+
+async function evaluateBrowserTarget(cdp, targetId, expression) {
+  const { result } = await callBrowserTarget(cdp, targetId, 'Runtime.evaluate', { expression, returnByValue: true });
+  return result.value;
+}
+
+module.exports = { extensionBuildHash, waitForBuiltInFilters, waitForSetupTab, callBrowserTarget, evaluateNativePopup: evaluateBrowserTarget };

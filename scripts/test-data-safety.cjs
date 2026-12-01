@@ -184,6 +184,12 @@ async function run(name) {
       await page.getByRole('button', { name: '文件已保存', exact: true }).click();
       await expect(page.getByText('已记录这次备份。')).toBeVisible();
       assert.equal(await countChanges(send), 1);
+      for (let index = 0; index < 9; index++) await add(send, 'Change after backup ' + index);
+      await page.reload();
+      await page.getByRole('button', { name: '密码库', exact: true }).click();
+      await expect(page.getByText('最近改动尚未备份', { exact: true })).toBeVisible();
+      await expect(page.getByText('已确认本地加密备份', { exact: true })).toBeVisible();
+      await expect(page.getByText('尚未备份', { exact: true })).toHaveCount(0);
     });
 
     await withVault('new-profile', true, 'setup', async ({ page, send }) => {
@@ -266,7 +272,7 @@ async function enterProof(page, password) {
 async function requestDownload(page) {
   await page.getByLabel('备份密码', { exact: true }).fill(backupPassword);
   await page.getByLabel('再次输入备份密码', { exact: true }).fill(backupPassword);
-  await page.getByRole('button', { name: '导出 .vaultpack', exact: true }).click();
+  await page.getByRole('button', { name: '导出加密备份', exact: true }).click();
   const download = page.waitForEvent('download');
   await enterProof(page, sourcePassword);
   await expect(page.getByRole('button', { name: '文件已保存', exact: true })).toBeVisible();

@@ -11,6 +11,7 @@ import EnteAuth from './EnteAuth';
 import { AreaField } from './components';
 import type { AutofillSettings } from '../autofill-policy';
 import type { DavConnectionStatus } from '../sync/connection';
+import type { SyncResult } from '../sync/run';
 import Migration from './Migration';
 import WebDav from './WebDav';
 import AuthMigration from './AuthMigration';
@@ -18,14 +19,15 @@ import PortableMigration from './PortableMigration';
 
 export type SettingsPage = 'home' | 'security' | 'password' | 'backup' | 'backup-import' | 'csv' | 'ente' | 'browser' | 'domains' | 'bitwarden' | 'mapped-csv' | 'webdav' | 'auth-migration' | 'portable-migration';
 const titles: Record<SettingsPage, string> = { home: '设置', security: '解锁与自动锁定', password: '更改主密码', backup: '备份与恢复', 'backup-import': '备份与恢复', csv: '导入浏览器密码', ente: 'Ente Auth 验证器迁移', browser: '浏览器设置', domains: '关联域名', bitwarden: 'Bitwarden 密码库迁移', 'mapped-csv': 'CSV 字段映射与导出', webdav: '网盘连接', 'auth-migration': '导入其他验证器', 'portable-migration': '其他密码库与 CXF' };
-export default function Settings({ status, page, setPage, refresh }: {
+export default function Settings({ status, page, setPage, refresh, syncReview }: {
   status: VaultStatus; page: SettingsPage; setPage(page: SettingsPage): void; refresh(): Promise<void>;
+  syncReview?: SyncResult;
 }) {
   return <div className="view">
     {page === 'home' ? <><h1 className="page-title">设置</h1><p className="lede">密码库加密保存在这台电脑上。记得另存备份，换电脑时也能带走。</p>
       <div className="nav-rows">
         {([
-          ['security', Lock, '解锁与自动锁定', `主密码${status.pinEnabled ? '、PIN' : ''}${status.prf ? '、系统解锁' : ''} · ${status.autoLockMinutes} 分钟后锁定`],
+          ['security', Lock, '解锁与自动锁定', `主密码${status.pinEnabled ? '、PIN' : ''}${status.prf ? '、系统解锁' : ''} · ${status.autoLockMinutes === null ? '仅关闭浏览器时锁定' : `${status.autoLockMinutes} 分钟后锁定`}`],
           ['password', KeyRound, '更改主密码', '用当前主密码设置一个新的主密码'],
           ['webdav', Cloud, '网盘连接', '测试 WebDAV 连接与时间偏差'],
           ['backup', HardDrive, '备份与恢复', '保存加密备份，或从备份恢复凭证'],
@@ -52,7 +54,7 @@ export default function Settings({ status, page, setPage, refresh }: {
     {page === 'mapped-csv' && <Migration key="csv" format="csv" refresh={refresh} />}
     {page === 'domains' && <EquivalentDomains />}
     {page === 'browser' && <BrowserSettings />}
-    {page === 'webdav' && <WebDav refresh={refresh} />}
+    {page === 'webdav' && <WebDav refresh={refresh} initialSyncResult={syncReview} />}
   </div>;
 }
 
@@ -84,10 +86,15 @@ function Security({ status, refresh }: { status: VaultStatus; refresh(): Promise
     try { await action(proof); } finally { proof.secret = ''; }
   }
   return <>
-    <SelectField label="自动锁定" value={status.autoLockMinutes} onChange={value => void work(async () => {
-      await request({ type: 'set-autolock', minutes: Number(value) }); await refresh(); notify('自动锁定时间已更新。');
-    })} disabled={busy} hint="系统锁屏会立即锁定。查看状态不会延长解锁时间。">
+    <SelectField label="自动锁定" value={status.autoLockMinutes ?? 'browser'} onChange={value => void work(async () => {
+      await request({ type: 'set-autolock', minutes: value === 'browser' ? null : Number(value) });
+      await refresh();
+      notify('已更新自动锁定设置。');
+    })} disabled={busy} hint={status.autoLockMinutes === null
+      ? '浏览器开着时，能使用这台电脑的人也可能使用你的密码。公用电脑请保留自动锁定。主动锁定和系统锁屏仍会立即锁定。'
+      : '「仅关闭浏览器时锁定」会让密码库在浏览器打开期间保持解锁。公用电脑请保留无操作后锁定。'}>
       {[1, 5, 15, 30, 60, 240].map(minutes => <option key={minutes} value={minutes}>{minutes} 分钟无操作后</option>)}
+      <option value="browser">仅关闭浏览器时锁定</option>
     </SelectField>
     <form className="section" onSubmit={event => { event.preventDefault(); void work(() => verified(async proof => {
       await request({ type: 'create-pin', pin, proof }); setPin(''); await refresh(); notify('已设置本机 PIN。');
@@ -152,7 +159,14 @@ function Backup({ refresh, initialMode }: { refresh(): Promise<void>; initialMod
       <button type="button" className="chip" disabled={busy} aria-pressed={mode === 'export'} onClick={() => { setMode('export'); setPassword(''); setAgain(''); setPreview(undefined); }}>导出备份</button>
       <button type="button" className="chip" disabled={busy} aria-pressed={mode === 'import'} onClick={() => { setMode('import'); setPassword(''); setAgain(''); setPreview(undefined); }}>导入备份</button>
     </div>
-    <p className="lede">{mode === 'export' ? '导出需要验证当前主密码；备份使用独立文件密码加密。' : '已有密码和条目字段不会被备份覆盖。'}</p>
+    <p className="lede">{mode === 'export' ? '本地加密备份是独立文件。导出需验证当前主密码，恢复时使用文件密码。' : '已有密码和条目字段不会被备份覆盖。'}</p>
+    <details className="fold">
+      <summary>备份文件与应急恢复码<Ico of={ChevronRight} /></summary>
+      <div className="fold-body">
+        <p>云端密文副本在所选网盘。另存的加密备份是本地 `.vaultpack` 文件。</p>
+        <p>应急恢复码用于找回已有库的访问权，请离线保管。恢复凭证还需可用的密码库或加密备份。</p>
+      </div>
+    </details>
     {!receipt && <form className="form" onSubmit={event => { event.preventDefault(); void work(async () => {
       if (mode === 'export') {
         if (password !== again) throw new Error('两次备份密码输入不一致。');
@@ -187,7 +201,7 @@ function Backup({ refresh, initialMode }: { refresh(): Promise<void>; initialMod
       {mode === 'import' && preview && <p className="banner banner-ok" role="status">新增 {preview.added} 条 · 更新验证码计数或通行密钥 {preview.updated} 条 · 跳过 {preview.skipped} 条</p>}
       <div className="actions">
         <button className="btn btn-primary" disabled={busy || (mode === 'import' && (!file || !!preview && preview.added + preview.updated === 0))}>
-          <Ico of={mode === 'export' ? Download : Upload} />{mode === 'export' ? '导出 .vaultpack' : preview ? '确认合入' : '验证并预览'}
+          <Ico of={mode === 'export' ? Download : Upload} />{mode === 'export' ? '导出加密备份' : preview ? '确认合入' : '验证并预览'}
         </button>
         {mode === 'import' && preview && <button type="button" className="btn" disabled={busy}
           onClick={() => { setPreview(undefined); setPassword(''); }}>取消</button>}

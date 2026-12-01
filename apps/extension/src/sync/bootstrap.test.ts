@@ -398,9 +398,12 @@ function records(local: Side) {
 const titles = (local: Side) => records(local).map(item => item.title);
 const fixtureId = (n: number) => `${n.toString(16).padStart(14, '0')}_09abcd11_${n.toString(16).padStart(14, '0')}`;
 const fixtureNote = (length: number) => createHash('shake256', { outputLength: length }).update('synthetic note').digest('base64');
-const sync = (local: Side, request: typeof fetch, extras: { write?: boolean; idle?: boolean; signal?: AbortSignal; force?: boolean } = {}) =>
+const sync = (local: Side, request: typeof fetch, extras: {
+  write?: boolean; idle?: boolean; signal?: AbortSignal; force?: boolean; verifyRemote?: boolean;
+} = {}) =>
   runDavSync({ ...config, writeVerified: extras.write ?? true }, {
-    ...local, forceHead: !!extras.force, compactWhenIdle: !!extras.idle, context: { signal: extras.signal }, authorize: async () => false,
+    ...local, forceHead: !!extras.force, verifyRemote: extras.verifyRemote,
+    compactWhenIdle: !!extras.idle, context: { signal: extras.signal }, authorize: async () => false,
     commit: async (anchor, files, consume, clock) => {
       local.anchor = structuredClone(anchor); local.files = structuredClone(files);
       if (clock) local.clock = structuredClone(clock);
@@ -412,6 +415,24 @@ describe('WebDAV sync with the real Wasm codec', () => {
   beforeAll(async () => {
     await initCore({ module_or_path: await readFile(new URL('../../../../crates/vault-core/pkg/vault_core_bg.wasm', import.meta.url)) });
     await initSync({ module_or_path: await readFile(new URL('../../../../crates/vault-sync/pkg/vault_sync_bg.wasm', import.meta.url)) });
+  });
+
+  it('does not accept the first sync on a new target from the previous account’s cached snapshot', async () => {
+    const { dav, genesis, open } = await setup();
+    const local = await open();
+    const snapshotPath = `/dav/vault/${genesis.genesis.snapshotId}.bin`;
+    const saved = dav.objects.get(snapshotPath)!;
+    expect(saved).toBeDefined();
+    dav.objects.delete(snapshotPath);
+    const prior = structuredClone(local.files);
+    await expect(sync(local, dav.fetcher, { force: true, verifyRemote: true })).rejects.toThrow('远端');
+    expect(local.files).toEqual(prior);
+
+    dav.objects.set(snapshotPath, saved);
+    dav.requests.length = 0;
+    await expect(sync(local, dav.fetcher, { verifyRemote: true })).resolves.toMatchObject({ pending: false });
+    expect(dav.requests.some(({ method, path }) => method === 'GET' && path === snapshotPath)).toBe(true);
+    expect(dav.requests.every(({ method }) => method === 'GET' || method === 'PROPFIND')).toBe(true);
   });
 
   it('keeps the directory readable when two devices sync with one WAL slot remaining', async () => {

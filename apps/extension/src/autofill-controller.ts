@@ -1,9 +1,9 @@
 import type { VaultController } from './vault-controller';
-import type { AutofillMessage, CaptureTarget, FillKind, FillSource, MarkingMessage, MenuState } from './autofill-messages';
+import type { AutofillMessage, CaptureTarget, FillKind, FillOpening, FillSource, LockedFillPrompt, MarkingMessage, MenuState } from './autofill-messages';
 import type { VaultStatus } from './vault-messages';
 import { defaultFlags, resolveSiteFlags, sameSite, siteRuleMatches, siteRulesFor, validateSiteRule, webUrl, type AutofillSettings, type SiteFlags } from './autofill-policy';
 import { isVaultPage } from './sender-policy';
-import { LoginMarkingController, type WebSender as Sender } from './login-marking-controller';
+import { LoginMarkingController, type WebSender } from './login-marking-controller';
 import { markKey, markSetKey } from './login-marks';
 
 interface Grant {
@@ -12,16 +12,38 @@ interface Grant {
   manual: boolean;
   markId?: string;
   markSet?: string;
+  continuedWindow?: number;
   capture?: { username: string; password: string; submittedUrl: string; target?: CaptureTarget };
 }
+type Sender = WebSender & { documentLifecycle?: string; tab?: WebSender['tab'] & { active?: boolean; windowId?: number } };
+interface LockedFill extends LockedFillPrompt {
+  source: FillSource;
+  windowId: number;
+  vaultId: string;
+  keyEpoch: number;
+  kind: FillKind;
+  manual: boolean;
+  resuming?: true;
+  ready?: true;
+  panelOpened?: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+}
+const LOCKED_FILL_MS = 90_000;
 const kinds = new Set(['login', 'username', 'otp', 'card', 'identity']);
 export class AutofillController {
   private grants = new Map<string, Grant>();
-  private actions = new Map<number, { url: URL; capture: boolean; manual: boolean }>();
+  private actions = new Map<number, { url: URL; capture: boolean; manual: boolean; windowId?: number }>();
   private capturing = new Map<number, Promise<void>>();
+  private locked = new Map<number, LockedFill>();
   readonly marking: LoginMarkingController;
   constructor(private vault: VaultController) { this.marking = new LoginMarkingController(vault, sender => this.source(sender)); }
   clear(tabId?: number) {
+    this.clearGrants(tabId);
+    for (const request of this.locked.values()) {
+      if (tabId == null || request.source.tabId === tabId) this.endLocked(request);
+    }
+  }
+  clearGrants(tabId?: number) {
     this.marking.clear(tabId);
     if (tabId == null) this.capturing.clear(); else this.capturing.delete(tabId);
     if (tabId == null) this.actions.clear(); else this.actions.delete(tabId);
@@ -32,6 +54,7 @@ export class AutofillController {
     }
   }
   navigated(tabId: number, url: string) {
+    this.cancelLockedTab(tabId);
     let origin: string | undefined;
     try { origin = webUrl(url).origin; } catch { /* A non-web page cannot resume a capture. */ }
     const action = this.actions.get(tabId);
@@ -50,6 +73,185 @@ export class AutofillController {
     for (const [token, grant] of this.grants) {
       if (disables(webUrl(grant.source.url), !!grant.capture, grant.manual)) this.consume(token);
     }
+    for (const request of this.locked.values()) {
+      if (disables(webUrl(request.source.url), false, request.manual)) this.endLocked(request);
+    }
+  }
+  cancelLockedTab(tabId: number) {
+    if (this.actions.get(tabId)?.capture === false) this.actions.delete(tabId);
+    const pending = this.locked.get(tabId);
+    if (pending) this.endLocked(pending);
+    for (const [token, grant] of this.grants) {
+      if (grant.continuedWindow !== undefined && grant.source.tabId === tabId) this.retireContinuedMenu(token, grant);
+    }
+  }
+  selected(tabId: number, windowId: number) {
+    for (const [id, action] of this.actions) {
+      if (!action.capture && action.windowId === windowId && id !== tabId) this.actions.delete(id);
+    }
+    for (const request of this.locked.values()) {
+      if (request.windowId === windowId && request.source.tabId !== tabId) this.endLocked(request);
+    }
+    for (const [token, grant] of this.grants) {
+      if (grant.continuedWindow === windowId && grant.source.tabId !== tabId) this.retireContinuedMenu(token, grant);
+    }
+  }
+  cancelWindow(windowId: number, otherWindows = false) {
+    const affected = (id: number | undefined) => id !== undefined && (id === windowId) !== otherWindows;
+    for (const [id, action] of this.actions) {
+      if (!action.capture && affected(action.windowId)) this.actions.delete(id);
+    }
+    for (const request of this.locked.values()) {
+      if (affected(request.windowId)) this.endLocked(request);
+    }
+    for (const [token, grant] of this.grants) {
+      if (affected(grant.continuedWindow)) this.retireContinuedMenu(token, grant);
+    }
+  }
+  panelClosed(windowId: number) {
+    for (const request of this.locked.values()) {
+      if (request.windowId === windowId && request.panelOpened) this.endLocked(request);
+    }
+  }
+  private retireContinuedMenu(token: string, grant: Grant) {
+    this.consume(token);
+    void browser.tabs.sendMessage(grant.source.tabId, { target: 'vault-fill', type: 'close', token },
+      { documentId: grant.source.documentId }).catch(() => undefined);
+  }
+  watchLocked(token: string, windowId: number, sender: Sender, port: { onDisconnect: { addListener(fn: () => void): void } }) {
+    let watched: LockedFill | undefined;
+    let disconnected = false;
+    port.onDisconnect.addListener(() => {
+      disconnected = true;
+      if (watched) this.endLocked(watched);
+    });
+    void this.currentLocked(sender, windowId, token).then(request => {
+      if (request?.token !== token) return;
+      watched = request;
+      if (disconnected) this.endLocked(request);
+    }).catch(() => undefined);
+  }
+  private lockedEvent() {
+    void browser.runtime.sendMessage({ target: 'vault-event', type: 'locked-fill-changed' }).catch(() => undefined);
+  }
+  private endLocked(request: LockedFill) {
+    if (this.locked.get(request.source.tabId) !== request) return;
+    clearTimeout(request.timer);
+    this.locked.delete(request.source.tabId);
+    void this.sendLocked(request, { type: 'locked-end', token: request.token }).catch(() => undefined);
+    this.lockedEvent();
+  }
+  private sendLocked(request: LockedFill, message: Record<string, unknown>) {
+    return browser.tabs.sendMessage(request.source.tabId, { target: 'vault-fill', ...message }, { documentId: request.source.documentId });
+  }
+  private available(request: LockedFill): boolean {
+    return this.locked.get(request.source.tabId) === request && request.expires > Date.now();
+  }
+  private sameLockedSender(request: LockedFill, sender: Sender): boolean {
+    const source = request.source;
+    return sender.id === browser.runtime.id && sender.tab?.id === source.tabId && sender.tab.windowId === request.windowId &&
+      sender.tab.active === true && sender.frameId === source.frameId && sender.documentId === source.documentId &&
+      (!sender.documentLifecycle || sender.documentLifecycle === 'active') &&
+      sender.origin === new URL(source.url).origin && sender.url === source.url && sender.tab.url === source.topUrl;
+  }
+  // Keep the API invocation inside the original user gesture. This route opens UI only.
+  openLocked(token: unknown, sender: Sender): Promise<boolean> {
+    const request = sender.tab?.id === undefined ? undefined : this.locked.get(sender.tab.id);
+    if (!request || request.token !== token || request.resuming || !this.available(request) ||
+        !this.sameLockedSender(request, sender) || !browser.sidePanel?.open) return Promise.resolve(false);
+    return browser.sidePanel.open({ windowId: request.windowId }).then(() => {
+      if (this.available(request)) request.panelOpened = true;
+      return true;
+    }, () => false);
+  }
+  private openOnLockedGesture(kind: FillKind, sender: Sender): Promise<boolean> | undefined {
+    if (!kinds.has(kind) || !this.vault.lockedForContinuation || !browser.sidePanel?.open ||
+        sender.id !== browser.runtime.id || !sender.documentId || !Number.isInteger(sender.frameId) ||
+        sender.documentLifecycle && sender.documentLifecycle !== 'active' ||
+        sender.tab?.windowId == null || sender.tab.id == null || !sender.tab.active) return;
+    try {
+      const url = webUrl(sender.url), top = webUrl(sender.tab.url);
+      if (url.origin !== sender.origin || sender.frameId === 0 && url.href !== top.href) return;
+      return browser.sidePanel.open({ windowId: sender.tab.windowId }).then(() => true, () => false);
+    } catch { return; }
+  }
+  private async trustedWindow(sender: Sender, windowHint?: number): Promise<number | undefined> {
+    if (!isVaultPage(sender, browser.runtime.id) || sender.tab || !browser.runtime.getContexts) return;
+    const url = new URL(sender.url!);
+    if (url.search || url.hash) return;
+    const contextType = url.pathname === '/sidepanel.html' ? 'SIDE_PANEL' : 'POPUP';
+    const contexts = await browser.runtime.getContexts({
+      contextTypes: [contextType], documentUrls: [url.href],
+      ...(sender.documentId ? { documentIds: [sender.documentId] } : {}),
+    });
+    if (contexts.length === 1 && contexts[0]!.windowId >= 0) {
+      const windowId = contexts[0]!.windowId;
+      return windowHint === undefined || windowHint === windowId ? windowId : undefined;
+    }
+    // Edge can omit sender.documentId and report windowId -1 for native UI.
+    // The trusted UI obtains its window from windows.getCurrent, and the worker
+    // independently requires a matching active normal browser window.
+    if (contexts.length !== 1 || !Number.isInteger(windowHint)) return;
+    const window = await browser.windows.getLastFocused({ windowTypes: ['normal'] });
+    // Browser chrome may temporarily take OS focus from its window while opening
+    // the side panel or toolbar popup. The originating normal window is unchanged.
+    if (window.id === windowHint) return window.id;
+  }
+  private async currentLocked(sender: Sender, windowHint?: number, cancelToken?: string): Promise<LockedFill | undefined> {
+    const windowId = await this.trustedWindow(sender, windowHint);
+    if (windowId === undefined) return;
+    for (const request of this.locked.values()) {
+      if (request.ready && request.windowId === windowId && this.available(request) &&
+          (cancelToken === undefined ? !request.resuming : request.token === cancelToken)) return request;
+    }
+  }
+  private async verifyLocked(request: LockedFill) {
+    const tab = await browser.tabs.get(request.source.tabId);
+    if (!this.available(request) || tab.windowId !== request.windowId || !tab.active ||
+        webUrl(tab.url).href !== request.source.topUrl) throw new Error('已取消本次填充。请在原网页重试。');
+  }
+  async resumeAfterUnlock(token: string, sender: Sender, status: VaultStatus, windowId?: number): Promise<void> {
+    const request = await this.currentLocked(sender, windowId);
+    if (!request || request.token !== token || request.resuming || !this.available(request)) return;
+    request.resuming = true;
+    try {
+      const { source, kind, manual } = request;
+      if (!status.unlocked || status.vaultId !== request.vaultId || status.keyEpoch !== request.keyEpoch) return;
+      await this.verifyLocked(request);
+      const settings = await this.settings();
+      const url = webUrl(source.url), top = webUrl(source.topUrl);
+      if (!manual && resolveSiteFlags(settings.sites, url).inlineDisabled) return;
+      const markSet = source.frameId === 0 && ['login', 'username', 'otp'].includes(kind)
+        ? markSetKey(await this.marking.enabled(source.url)) : undefined;
+      const probe = await this.sendLocked(request, { type: 'locked-probe', token, kind });
+      if (!probe?.ready || probe.url !== source.url || probe.markSet !== markSet) return;
+      await this.verifyLocked(request);
+      const candidates = await this.vault.handle({ type: 'autofill-candidates', url: source.url, kind,
+        groups: settings.equivalentDomains }) as MenuState['candidates'];
+      await this.verifyLocked(request);
+      const candidate = candidates.length === 1 ? candidates[0] : undefined;
+      if (!candidate || candidate.requireReprompt || url.origin !== top.origin || url.protocol !== 'https:' ||
+          (kind !== 'login' && kind !== 'username')) {
+        const grant = { source, kind, manual, expires: request.expires, continuedWindow: request.windowId,
+          markId: probe.markId, markSet } satisfies Grant;
+        const menuToken = crypto.randomUUID() + crypto.randomUUID();
+        this.grants.set(menuToken, grant);
+        setTimeout(() => {
+          if (this.grants.get(menuToken) === grant) this.retireContinuedMenu(menuToken, grant);
+        }, Math.max(0, grant.expires - Date.now()));
+        try {
+          const ready = await this.sendLocked(request, { type: 'locked-menu', token, menuToken, kind });
+          if (!ready?.ready || !this.available(request)) this.consume(menuToken);
+        } catch { this.consume(menuToken); }
+        return;
+      }
+      await this.vault.deliverContinuedLogin({ id: candidate.id, url: source.url, kind, manual,
+        vaultId: request.vaultId, keyEpoch: request.keyEpoch, frameId: source.frameId, markSet },
+      () => this.verifyLocked(request), async payload => {
+        await this.sendLocked(request, { type: 'locked-fill', token, url: source.url, kind, payload });
+      });
+    } catch { /* A lost document, changed authorization, or newer lock cancels the intent. */ }
+    finally { this.endLocked(request); }
   }
   private consume(token: string) {
     const grant = this.grants.get(token);
@@ -83,12 +285,19 @@ export class AutofillController {
     const tab = await browser.tabs.get(source.tabId);
     if (this.grants.get(token) !== grant || grant.source !== source || grant.expires <= Date.now() ||
         (grant.menuDocument && grant.menuDocument !== sender.documentId)) throw new Error('填充窗口已失效，请重新点击网页中的锁图标。');
-    if (webUrl(tab.url).href !== grant.source.topUrl) { this.consume(token); throw new Error('网页已导航，已取消填充。'); }
+    if (webUrl(tab.url).href !== grant.source.topUrl ||
+        grant.continuedWindow !== undefined && (tab.windowId !== grant.continuedWindow || !tab.active)) {
+      this.consume(token);
+      throw new Error('网页已导航或切换，已取消填充。');
+    }
     grant.menuDocument = sender.documentId;
     return grant;
   }
-  async handle(message: AutofillMessage, sender: Sender): Promise<unknown> {
-    if (message.type !== 'capture') return this.dispatch(message, sender);
+  async handle(message: AutofillMessage, sender: Sender, ready: Promise<unknown> = Promise.resolve()): Promise<unknown> {
+    if (message.type === 'locked-open') return this.openLocked(message.token, sender);
+    const opening = message.type === 'begin' ? this.openOnLockedGesture(message.kind, sender) : undefined;
+    await ready;
+    if (message.type !== 'capture') return this.dispatch(message, sender, opening);
     if (sender.id !== browser.runtime.id || sender.frameId !== 0 || sender.tab?.id == null) {
       try { return await this.dispatch(message, sender); } finally { message.password = ''; }
     }
@@ -100,8 +309,26 @@ export class AutofillController {
     try { return await result; }
     finally { message.password = ''; if (this.capturing.get(tabId) === done) this.capturing.delete(tabId); }
   }
-  private async dispatch(message: AutofillMessage, sender: Sender): Promise<unknown> {
+  private async dispatch(message: AutofillMessage, sender: Sender, opening?: Promise<boolean>): Promise<unknown> {
     if (message.type.startsWith('mark-')) return this.marking.handle(message as MarkingMessage, sender);
+    if (message.type === 'locked-current') {
+      const pending = await this.currentLocked(sender, message.windowId);
+      return pending ? { token: pending.token, expires: pending.expires } satisfies LockedFillPrompt : null;
+    }
+    if (message.type === 'locked-cancel' || message.type === 'locked-ping' || message.type === 'locked-ready') {
+      const pending = sender.tab?.id === undefined
+        ? await this.currentLocked(sender, message.type === 'locked-cancel' ? message.windowId : undefined,
+          message.type === 'locked-cancel' ? message.token : undefined)
+        : this.locked.get(sender.tab.id);
+      if (!pending || pending.token !== message.token || !this.available(pending) ||
+          sender.tab && !this.sameLockedSender(pending, sender)) return false;
+      if (message.type === 'locked-cancel') this.endLocked(pending);
+      if (message.type === 'locked-ready' && !pending.ready) {
+        pending.ready = true;
+        this.lockedEvent();
+      }
+      return true;
+    }
     if (message.type === 'site' || message.type === 'site-rules') {
       if (!isVaultPage(sender, browser.runtime.id)) throw new Error('仅密码库界面可以修改网站设置。');
       if (message.type === 'site' && message.flags !== undefined) {
@@ -117,7 +344,7 @@ export class AutofillController {
       const manual = message.type === 'begin' && message.manual === true;
       const action = (message.type === 'begin' || message.type === 'capture') &&
         sender.id === browser.runtime.id && Number.isInteger(sender.tab?.id)
-        ? { url: webUrl(sender.url), capture: message.type === 'capture', manual } : undefined;
+        ? { url: webUrl(sender.url), capture: message.type === 'capture', manual, windowId: sender.tab!.windowId } : undefined;
       if (action) this.actions.set(sender.tab!.id!, action);
       const source = await this.source(sender);
       const settings = await this.settings();
@@ -145,7 +372,24 @@ export class AutofillController {
         typeof message.password !== 'string' || !message.password || message.password.length > 4096)) throw new Error('捕获的凭证无效。');
       if (!capturing && !kinds.has(message.kind)) throw new Error('不支持的填充类型。');
       const status = await this.vault.handle({ type: 'status' }) as VaultStatus;
-      if (!status.unlocked) throw new Error('请先打开 Vault 解锁密码库，然后重新点击。');
+      if (!status.unlocked) {
+        if (capturing || !status.configured || !status.vaultId || status.keyEpoch === undefined || status.remoteKeyUpdate ||
+            sender.tab?.windowId == null) throw new Error('请先打开 Vault 解锁密码库，然后重新点击。');
+        const tab = await browser.tabs.get(source.tabId);
+        if (!tab.active || tab.windowId !== sender.tab.windowId || webUrl(tab.url).href !== source.topUrl ||
+            this.actions.get(source.tabId) !== action || sender.documentLifecycle && sender.documentLifecycle !== 'active') {
+          throw new Error('网页已变化，请重新点击填充。');
+        }
+        this.clear(source.tabId);
+        const request: LockedFill = { source, kind: message.kind, manual, windowId: tab.windowId, vaultId: status.vaultId,
+          keyEpoch: status.keyEpoch, token: crypto.randomUUID(), expires: Date.now() + LOCKED_FILL_MS };
+        this.locked.set(source.tabId, request);
+        request.timer = setTimeout(() => this.endLocked(request), LOCKED_FILL_MS);
+        const panelOpened = await opening;
+        if (!this.available(request)) throw new Error('本次填充已取消。请在原网页重试。');
+        request.panelOpened = panelOpened;
+        return { unlockToken: request.token, expires: request.expires, panelOpened } satisfies FillOpening;
+      }
       let markId: string | undefined, markSet: string | undefined;
       if (!capturing && source.frameId === 0 && ['login', 'username', 'otp'].includes(message.kind)) {
         const enabled = await this.marking.enabled(source.url);
@@ -193,7 +437,7 @@ export class AutofillController {
     }
     const settings = await this.settings();
     const source = webUrl(grant.capture?.submittedUrl ?? grant.source.url), top = webUrl(grant.source.topUrl);
-    const crossOrigin = !sameSite(source, top, settings.equivalentDomains);
+    const crossOrigin = (grant.continuedWindow !== undefined && source.origin !== top.origin) || !sameSite(source, top, settings.equivalentDomains);
     const flags = resolveSiteFlags(settings.sites, source);
     if (grant.capture ? flags.saveDisabled : !grant.manual && flags.inlineDisabled) {
       this.consume(message.token);

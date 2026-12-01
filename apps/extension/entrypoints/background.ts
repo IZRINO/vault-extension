@@ -2,9 +2,9 @@ import { VaultController, DAV_LEGACY_ALARM, LOCK_ALARM, IDLE_DETECTION_SECONDS }
 import { loadVaultCore } from '../src/vault-core';
 import { isVaultPage } from '../src/sender-policy';
 import { CLIPBOARD_ALARM, clearExpiredClipboard, restoreClipboardAlarm } from '../src/clipboard';
-import type { DavScheduledReason, VaultMessage } from '../src/vault-messages';
+import type { DavScheduledReason, VaultMessage, VaultStatus } from '../src/vault-messages';
 import { AutofillController } from '../src/autofill-controller';
-import type { AutofillMessage } from '../src/autofill-messages';
+import { LOCKED_FILL_PORT, type AutofillMessage } from '../src/autofill-messages';
 import type { SiteFlags } from '../src/autofill-settings';
 import { restoreDavBadge } from '../src/sync/connection';
 import { PasskeyController } from '../src/passkeys/controller';
@@ -21,6 +21,9 @@ export default defineBackground(() => {
     autofill.clear();
     passkeys.stop();
     notifyAutofill('settings-changed');
+  }, () => {
+    autofill.clear();
+    passkeys.stop();
   });
   const autofill = new AutofillController(vault);
   const passkeys = new PasskeyController(vault);
@@ -55,7 +58,8 @@ export default defineBackground(() => {
       }
     }).catch(() => undefined);
   }
-  browser.windows.onFocusChanged.addListener(() => {
+  browser.windows.onFocusChanged.addListener(windowId => {
+    if (windowId >= 0) autofill.cancelWindow(windowId, true);
     focusRevision++;
     clearTimeout(focusTimer);
     focusTimer = setTimeout(() => {
@@ -65,10 +69,9 @@ export default defineBackground(() => {
   });
   // The browser can discard its alarms while the service worker is away.
   updateDavSchedule();
-  const notifyAutofill = (type: 'settings-changed' | 'site-settings-changed') => {
-    void browser.tabs.query({}).then(tabs => Promise.allSettled(tabs.filter(tab => tab.id != null)
+  const notifyAutofill = (type: 'settings-changed' | 'site-settings-changed') =>
+    browser.tabs.query({}).then(tabs => Promise.allSettled(tabs.filter(tab => tab.id != null)
       .map(tab => browser.tabs.sendMessage(tab.id!, { target: 'vault-fill', type })))).catch(() => undefined);
-  };
   const siteChanged = (rule: string, flags: Partial<SiteFlags>) => {
     if (flags.passkeyDisabled === true) passkeys.stop(undefined, rule);
     autofill.siteChanged(rule, flags);
@@ -76,6 +79,10 @@ export default defineBackground(() => {
   };
   browser.runtime.onConnect.addListener(port => {
     if (port.name === PASSKEY_PORT) passkeys.connect(port);
+    if (port.name.startsWith(LOCKED_FILL_PORT + ':') && port.sender) {
+      const [, windowId, token] = port.name.split(':');
+      if (token) autofill.watchLocked(token, Number(windowId), port.sender, port);
+    }
     if (port.name === QR_SCAN_PORT) {
       if (!port.sender || !isVaultPage(port.sender, browser.runtime.id)) { port.disconnect(); return; }
       connectQrScan(port, ready, (source, signal) => vault.scanOtp(source, signal));
@@ -84,7 +91,7 @@ export default defineBackground(() => {
   browser.idle.setDetectionInterval(IDLE_DETECTION_SECONDS);
   browser.runtime.onMessage.addListener((message, sender, respond) => {
     if (message?.target === 'vault-autofill') {
-      void ready.then(() => autofill.handle(message as AutofillMessage, sender)).then(
+      void autofill.handle(message as AutofillMessage, sender, ready).then(
         value => {
           if (message.type === 'site' && message.flags !== undefined) siteChanged(message.origin, message.flags);
           respond({ ok: true, value });
@@ -99,12 +106,8 @@ export default defineBackground(() => {
       );
       return true;
     }
-    if (message?.target === 'vault-event' && message.type === 'locked' && !sender.tab &&
-        (!sender.url || sender.url === browser.runtime.getURL('/background.js')) && sender.id === browser.runtime.id) {
-      autofill.clear(); passkeys.stop();
-    }
     if (message?.target !== 'vault') return;
-    if (['webdav-scheduled', 'autofill-save', 'autofill-save-target', 'login-mark'].includes(message.type)) {
+    if (['webdav-scheduled', 'autofill-save', 'autofill-save-target', 'autofill-has-login', 'login-mark'].includes(message.type)) {
       respond({ ok: false, error: '无效的内部消息。' });
       return;
     }
@@ -112,7 +115,6 @@ export default defineBackground(() => {
       respond({ ok: false, error: '消息来源不允许访问密码库。' });
       return;
     }
-    if (message.type === 'lock') { autofill.clear(); passkeys.stop(); }
     // The trusted open request can start compiling the static binary while storage access
     // levels are being applied. Vault/session reads still wait for that protection.
     if (message.type === 'open') void loadVaultCore().catch(() => undefined);
@@ -126,7 +128,17 @@ export default defineBackground(() => {
     void completed.then(
       value => {
         if (message.type === 'set-autofill-site') siteChanged(message.origin, message.flags);
-        if (['unlock', 'unlock-pin', 'unlock-prf', 'recover', 'create', 'webdav-create', 'webdav-join', 'webdav-update-key', 'set-equivalent-domains'].includes(message.type)) {
+        if (['unlock', 'unlock-pin', 'unlock-prf'].includes(message.type)) {
+          autofill.clearGrants();
+          const refreshed = notifyAutofill('settings-changed');
+          const continuation = message.continuation;
+          if (continuation && typeof continuation.token === 'string' && Number.isInteger(continuation.windowId)) {
+            void refreshed.then(() => autofill.resumeAfterUnlock(continuation.token, sender, value as VaultStatus, continuation.windowId))
+              .catch(() => undefined).finally(() => respond({ ok: true, value }));
+            return;
+          }
+          autofill.clear();
+        } else if (['recover', 'create', 'webdav-create', 'webdav-join', 'webdav-update-key', 'set-equivalent-domains'].includes(message.type)) {
           autofill.clear();
           notifyAutofill('settings-changed');
         }
@@ -136,14 +148,20 @@ export default defineBackground(() => {
     );
     return true;
   });
-  browser.idle.onStateChanged.addListener(state => { if (state === 'locked') { autofill.clear(); passkeys.stop(); void vault.lock(); } });
+  browser.idle.onStateChanged.addListener(state => {
+    if (state === 'locked') void vault.lock().catch(() => undefined);
+  });
   browser.tabs.onRemoved.addListener(tabId => { autofill.clear(tabId); passkeys.stop(tabId); });
   browser.tabs.onUpdated.addListener((tabId, update) => {
     if (update.url != null) autofill.navigated(tabId, update.url);
+    if (update.status === 'loading') autofill.cancelLockedTab(tabId);
     if (update.status === 'loading' || update.url != null) { passkeys.stop(tabId); autofill.marking.clear(tabId); }
   });
-  browser.tabs.onActivated.addListener(info => passkeys.selected(info.tabId, info.windowId));
-  browser.windows.onRemoved.addListener(id => passkeys.closed(id));
+  browser.tabs.onActivated.addListener(info => { autofill.selected(info.tabId, info.windowId); passkeys.selected(info.tabId, info.windowId); });
+  browser.tabs.onDetached?.addListener(tabId => autofill.cancelLockedTab(tabId));
+  browser.tabs.onReplaced?.addListener((_tabId, oldTabId) => autofill.cancelLockedTab(oldTabId));
+  browser.sidePanel?.onClosed?.addListener(({ windowId }) => autofill.panelClosed(windowId));
+  browser.windows.onRemoved.addListener(id => { autofill.cancelWindow(id); passkeys.closed(id); });
   browser.commands.onCommand.addListener(async (command, tab) => {
     if (command === 'fill-login') {
       const active = tab ?? (await browser.tabs.query({ active: true, currentWindow: true }))[0];
@@ -151,7 +169,12 @@ export default defineBackground(() => {
     }
   });
   function registerMenu() {
-    void browser.contextMenus.removeAll().then(() => browser.contextMenus.create({ id: 'vault-fill', title: '使用 Vault 填充', contexts: ['editable'] })).catch(() => undefined);
+    void browser.contextMenus.removeAll().then(() => {
+      browser.contextMenus.create({ id: 'vault-fill', title: '使用 Vault 填充', contexts: ['editable'] });
+      browser.contextMenus.create({
+        id: 'vault-mark', title: '标记此登录框', contexts: ['editable'], documentUrlPatterns: ['http://*/*', 'https://*/*'],
+      });
+    }).catch(() => undefined);
   }
   browser.runtime.onInstalled.addListener(({ reason }) => {
     registerMenu();
@@ -160,15 +183,19 @@ export default defineBackground(() => {
   browser.contextMenus.onClicked.addListener((info, tab) => {
     if (info.menuItemId === 'vault-fill' && tab?.id != null) void browser.tabs.sendMessage(tab.id,
       { target: 'vault-fill', type: 'open', reason: 'context-menu' }, { frameId: info.frameId ?? 0 }).catch(() => undefined);
+    if (info.menuItemId === 'vault-mark' && info.editable && (info.frameId ?? 0) === 0 &&
+        info.pageUrl && (info.frameUrl == null || info.frameUrl === info.pageUrl) && tab?.id != null &&
+        tab.active && tab.url === info.pageUrl) {
+      void autofill.marking.startSelection(tab.id, info.pageUrl, tab.windowId, undefined, ready).catch(() => undefined);
+    }
   });
+  browser.tabs.onActivated.addListener(({ tabId, windowId }) => autofill.marking.selected(tabId, windowId));
   browser.alarms.onAlarm.addListener(alarm => {
     if (alarm.name === DAV_ALARM) updateDavSchedule('interval');
     if (alarm.name === DAV_LEGACY_ALARM) {
       void ready.then(() => vault.handle({ type: 'webdav-scheduled', reason: 'legacy-interval' })).catch(() => undefined);
     }
-    if (alarm.name === LOCK_ALARM) void ready.then(() => vault.lockExpiredSession()).then(locked => {
-      if (locked) { autofill.clear(); passkeys.stop(); }
-    }).catch(() => undefined);
+    if (alarm.name === LOCK_ALARM) void ready.then(() => vault.lockExpiredSession()).catch(() => undefined);
     if (alarm.name === CLIPBOARD_ALARM) void clearExpiredClipboard().catch(() => undefined);
   });
   browser.runtime.onStartup.addListener(() => {

@@ -207,6 +207,7 @@ interface WholeSyncOptions {
   transport: PackSyncTransport;
   material: Uint8Array<ArrayBuffer>;
   writable: boolean;
+  verifyCurrentPackage?: boolean;
   device?: string;
   check(): void;
   commit(anchor: RemoteAnchor, files: VaultFiles): Promise<void>;
@@ -270,7 +271,15 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
   if (!base) throw missingBase();
   const [tip] = listing.tips;
   const one = listing.tips.length === 1 && tip;
-  if (one && one.id === base.id && !state.dirty) return settled(anchor, 'unchanged');
+  if (one && one.id === base.id && !state.dirty) {
+    // A new connection's first proof needs a readable copy of the currently
+    // applied version. Later unchanged rounds keep the zero-transfer path.
+    if (options.verifyCurrentPackage) {
+      await transport.download(base);
+      check();
+    }
+    return settled(anchor, 'unchanged');
+  }
   if (anchor.localRestoreHeld) return { kind: 'read-only', pending: true };
   const tipIds = listing.tips.map(version => version.id).sort();
   if (!writable && (state.dirty || state.integrated?.join(',') === tipIds.join(','))) {

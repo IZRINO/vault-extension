@@ -38,10 +38,10 @@ async function observeOtpMessages(pages) {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
     const shapes = {
       vault: { open: [], status: [], list: [], get: ['id', 'proof'], 'read-otp': ['id', 'handle'],
-        'next-hotp': ['id', 'proof'], 'copy-sensitive': ['value'], 'webdav-status': [], 'autofill-settings': [] },
-      'vault-autofill': { flags: [], pending: [], 'mark-get': [], 'mark-manage': [], 'site-rules': ['origin'],
+        'next-hotp': ['id', 'proof'], 'copy-sensitive': ['value'], 'webdav-status': [], 'webdav-indicator': [], 'autofill-settings': [] },
+      'vault-autofill': { flags: [], pending: [], 'mark-get': [], 'mark-manage': ['page'], 'mark-match': ['page'], 'site-rules': ['origin'],
         begin: ['kind', 'manual'], menu: ['token'], close: ['token'], fill: ['token', 'id', 'confirmCrossOrigin', 'copyOtp', 'proof'] },
-      'vault-event': { locked: [], 'sync-changed': [] },
+      'vault-event': { locked: [], 'sync-changed': [], 'webdav-indicator': [] },
     };
     const field = (name, value) => {
       if (name === 'id') return typeof value === 'string' && uuid.test(value);
@@ -51,6 +51,15 @@ async function observeOtpMessages(pages) {
         ['master', 'pin'].includes(value.method) && typeof value.secret === 'string' && !/otpauth(?:-migration)?:|^[A-Z2-7]{16,}=*$/i.test(value.secret);
       if (name === 'kind') return value === 'otp';
       if (name === 'origin') { try { return new URL(value).origin === value && /^https?:\/\//.test(value); } catch { return false; } }
+      if (name === 'page') {
+        if (!value || Object.keys(value).sort().join(',') !== 'tabId,url,windowId' ||
+            !Number.isInteger(value.tabId) || !Number.isInteger(value.windowId) ||
+            typeof value.url !== 'string' || value.url.length > 8192) return false;
+        try {
+          const url = new URL(value.url);
+          return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !/otpauth(?:-migration)?:/i.test(value.url);
+        } catch { return false; }
+      }
       if (name === 'value') return typeof value === 'string' && /^(?:\d{6,8}|[23456789BCDFGHJKMNPQRTVWXY]{5})$/.test(value);
       return typeof value === 'boolean';
     };

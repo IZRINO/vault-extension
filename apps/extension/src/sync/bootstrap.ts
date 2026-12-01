@@ -60,7 +60,8 @@ export async function listRemoteWal(client: WebDavClient): Promise<WalListing> {
     .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
-export async function fetchRemoteWal(client: WebDavClient, entries: WalListing, cached: readonly RemoteWal[] = []): Promise<RemoteWal[]> {
+export async function fetchRemoteWal(client: WebDavClient, entries: WalListing, cached: readonly RemoteWal[] = [],
+  verifyRemote = false): Promise<RemoteWal[]> {
   const cache = new Map(cached.map(wal => [wal.id, wal]));
   let remaining = MAX_REMOTE_WAL_BYTES;
   const objects: RemoteWal[] = [];
@@ -68,7 +69,7 @@ export async function fetchRemoteWal(client: WebDavClient, entries: WalListing, 
     const existing = cache.get(entry.id);
     // A late immutable PUT can recreate the exact absorbed object after compaction with a new ETag.
     // A changed or newly supplied tag always requires verifying the bytes, not just trusting its name.
-    const object = existing && (!entry.etag || existing.etag === entry.etag) ? existing :
+    const object = !verifyRemote && existing && (!entry.etag || existing.etag === entry.etag) ? existing :
       await client.get(`wal/${entry.id}.bin`, Math.min(remaining, WAL_LIMIT));
     if (!object || object === 'unchanged' || object.bytes.length === 0 || object.bytes.length > remaining) throw incomplete();
     if (existing && !sameBytes(existing.bytes, object.bytes)) throw incomplete();

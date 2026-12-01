@@ -14,7 +14,11 @@ export interface WebDavInput {
   confirmHttp?: boolean;
 }
 
-export interface WebDavConfig { url: string; username: string; password: string; writeVerified?: boolean; packWriteMode?: 'move' }
+export type WebDavEditInput = WebDavInput & { retainDirectory?: true; retainUsername?: true };
+export interface WebDavConfig {
+  url: string; username: string; password: string; provider?: WebDavInput['provider'];
+  writeVerified?: boolean; packWriteMode?: 'move';
+}
 export type DavStopStatus = 401 | 403 | 429;
 export type DavProbe = { kind: 'empty' | 'existing' | 'incomplete' | 'missing'; offsetSeconds: number | null; writeAllowed: false; format?: 'pack' };
 export interface DavEntry { name: string; collection: boolean; etag?: string; bytes?: number }
@@ -125,7 +129,7 @@ export function webDavConfig(input: WebDavInput): WebDavConfig {
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback && input.provider === 'custom' && input.confirmHttp === true)) {
     throw new Error('WebDAV 必须使用 HTTPS。HTTP 只可用于明确同意的本机调试。');
   }
-  return { url: url.href, username: input.username.trim(), password: input.password };
+  return { url: url.href, username: input.username.trim(), password: input.password, provider: input.provider };
 }
 
 export async function boundedBody(response: Response, limit: number, expectedLength?: number): Promise<Uint8Array<ArrayBuffer>> {

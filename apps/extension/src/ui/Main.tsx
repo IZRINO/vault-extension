@@ -1,5 +1,7 @@
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, Dices, LayoutGrid, Plus, Search, Settings as SettingsIcon, ShieldCheck, X, type LucideIcon } from 'lucide-react';
+import { Check, ChevronDown, Cloud, Dices, LayoutGrid, Plus, Search, Settings as SettingsIcon, ShieldCheck, X, type LucideIcon } from 'lucide-react';
+import type { DavIndicator } from '../sync/connection';
+import type { SyncResult } from '../sync/run';
 import { request, type ItemDetailData, type ItemSummary, type VaultItem, type VaultStatus } from '../vault-messages';
 import { ErrorBanner, Ico, MenuButton, type MenuEntry } from './components';
 import { DialogHost, useDialogs } from './dialogs';
@@ -57,7 +59,9 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [conflicts, setConflicts] = useState(0);
+  const [sync, setSync] = useState<DavIndicator>();
+  const [syncReview, setSyncReview] = useState<SyncResult>();
+  const syncDetails = useRef<HTMLDetailsElement>(null);
   const mounted = useRef(true);
   const running = useRef(0);
   const dirty = useRef(false);
@@ -119,23 +123,20 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
     return () => browser.runtime.onMessage.removeListener(syncChanged);
   }, [reload, fail]);
   useEffect(() => {
-    let current = true;
-    let changed = false;
-    const update = (value: unknown) => {
-      if (current) setConflicts(typeof value === 'number' ? value : 0);
+    let revision = 0, alive = true;
+    const update = () => {
+      const requested = ++revision;
+      void request<DavIndicator>({ type: 'webdav-indicator' }).then(value => {
+        if (alive && revision === requested) setSync(value);
+      }).catch(() => undefined);
     };
-    const onChanged = (changes: Record<string, { newValue?: unknown }>, area: string) => {
-      if (area === 'local' && changes.webDavConflicts) {
-        changed = true;
-        update(changes.webDavConflicts.newValue);
-      }
+    const notified = (message?: { target?: string; type?: string }) => {
+      if (message?.target === 'vault-event' && message.type === 'webdav-indicator') update();
     };
-    browser.storage.onChanged.addListener(onChanged);
-    void browser.storage.local.get<{ webDavConflicts?: number }>('webDavConflicts').then(value => {
-      if (!changed) update(value.webDavConflicts);
-    }).catch(() => undefined);
-    return () => { current = false; browser.storage.onChanged.removeListener(onChanged); };
-  }, []);
+    browser.runtime.onMessage.addListener(notified);
+    update();
+    return () => { alive = false; browser.runtime.onMessage.removeListener(notified); };
+  }, [status.vaultId]);
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => setNotice(''), 4200);
@@ -151,10 +152,24 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
     if (ok) dirty.current = false;
     return ok;
   }
-  async function go(next: Tab, page: SettingsPage = 'home') {
+  async function go(next: Tab, page: SettingsPage = 'home', review?: SyncResult) {
     if (!await leave()) return;
+    if (syncDetails.current) syncDetails.current.open = false;
+    setSyncReview(review);
     setTab(next); setScreen({ name: 'list' }); setSettingsPage(page); setError(''); setNotice('');
   }
+  const runSync = () => void work(async () => {
+    const result = await request<SyncResult>({ type: 'webdav-sync' }).catch(e => {
+      const text = errorText(e);
+      if (/^WebDAV 请求未完成（HTTP 5\d{2}）。$/.test(text)) {
+        throw new Error(`${text}请稍后重试。`);
+      }
+      throw e;
+    });
+    if (result.kind === 'confirm-deletion') await go('settings', 'webdav', result);
+    else if (result.kind === 'conflicts') setNotice('有变更等待合并。');
+    await reload();
+  });
   async function fetchItem<T extends VaultItem>(summary: Pick<ItemSummary, 'id' | 'requireReprompt'>, type: 'get' | 'get-edit' = 'get') {
     const verified = summary.requireReprompt ? await dialogs.proof() : undefined;
     try { return await request<T>({ type, id: summary.id, proof: verified }); }
@@ -242,6 +257,24 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
           <span className="lamp">已解锁</span>
           <ShellActions onError={fail} onLock={() => void request({ type: 'lock' }).then(refresh).catch(fail)} />
         </div>
+        {sync && sync.kind !== 'off' && <details className="sync-capsule" ref={syncDetails}>
+          <summary className="sync-capsule-trigger" aria-label={`网盘同步：${sync.label}`}>
+            <Ico of={Cloud} /><span role="status">{sync.label}</span><Ico of={ChevronDown} />
+          </summary>
+          <div className="sync-capsule-body">
+            {sync.reason && <p>{sync.reason}</p>}
+            <p>上次同步成功：{sync.lastSuccessAt ? <time dateTime={new Date(sync.lastSuccessAt).toISOString()}>
+              {new Date(sync.lastSuccessAt).toLocaleString('zh-CN')}</time> : '尚未完成'}</p>
+            <div className="actions">
+              {(sync.action === 'sync' || sync.action === 'retry') && <button type="button" className="btn btn-s"
+                disabled={busy} onClick={runSync}>{sync.action === 'retry' ? '重试' : '立即同步'}</button>}
+              {sync.action === 'merge' && <button type="button" className="btn btn-s" disabled={busy}
+                onClick={() => sync.itemConflicts === 0 ? void go('settings', 'webdav') : void openConflictReview().catch(fail)}>去合并</button>}
+              <button type="button" className="btn btn-s" disabled={busy} onClick={() => void go('settings', 'webdav')}>
+                {sync.action === 'verify-writes' ? '验证写入能力' : '网盘设置'}</button>
+            </div>
+          </div>
+        </details>}
         {onList && <div className="band-search">
           <div className="search">
             <Ico of={Search} />
@@ -255,11 +288,11 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
         {busy && <div className="busy-bar" />}
         {error && <div className="stage-alert"><ErrorBanner text={error} onClose={() => setError('')} /></div>}
         <main className="content" ref={content}>
-          {onList && conflicts > 0 && <div className="banner banner-warn">
-            <button type="button" className="btn" onClick={() => void openConflictReview().catch(fail)}>处理 {conflicts} 项同步冲突</button>
+          {onList && sync?.kind === 'conflicts' && !!sync.itemConflicts && <div className="banner banner-warn">
+            <button type="button" className="btn" onClick={() => void openConflictReview().catch(fail)}>处理 {sync.itemConflicts} 项同步冲突</button>
           </div>}
-          {tab === 'vault' && screen.name === 'list' && <SiteSettings />}
-          {tab === 'vault' && screen.name === 'list' && <VaultList items={items} query={query} filter={filter} changesSinceBackup={status.changesSinceBackup}
+          {onList && <SiteSettings items={items} />}
+          {tab === 'vault' && screen.name === 'list' && <VaultList items={items} query={query} filter={filter} status={status} sync={sync}
             setFilter={setFilter} clearQuery={() => setQuery('')} open={summary => void open(summary)} quickCopy={quickCopy}
             create={() => create('login')} restore={item => void setTrashed(item, false)} remove={item => void remove(item)}
             emptyTrash={ids => void emptyTrash(ids)} backup={() => void go('settings', 'backup')} importCsv={() => void go('settings', 'csv')} />}
@@ -273,7 +306,9 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
             close={() => void leave().then(ok => { if (ok) setScreen(screen.back ? { name: 'detail', item: screen.back } : { name: 'list' }); })} />}
           {tab === 'generator' && <Generator />}
           {tab === 'audit' && <Audit open={openById} items={items} />}
-          {tab === 'settings' && <Settings status={status} page={settingsPage} setPage={setSettingsPage} refresh={reload} />}
+          {tab === 'settings' && <Settings status={status} page={settingsPage} setPage={page => {
+            setSyncReview(undefined); setSettingsPage(page);
+          }} refresh={reload} syncReview={syncReview} />}
           </Suspense>
         </main>
         <div className="toast-region" role="status" aria-live="polite">

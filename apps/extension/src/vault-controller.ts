@@ -10,11 +10,13 @@ import type { CaptureTarget, FillCandidate, FillKind, FillPayload } from './auto
 import { planMigration, type MigrationBatch } from './migration';
 import { AUTH_BACKUP_FORMATS, MAX_AUTH_BACKUP_BYTES, MAX_MIGRATION_BYTES, PORTABLE_FORMATS, STALE_EDIT, type AuthBackupPreview, type MigrationExport, type MigrationPreview } from './vault-messages';
 import type { QrScan } from './vault-messages';
-import { clearDavWriteProof, DavRequestGate, davClockOffset, davStatus, observeDavClock, openSavedDav, readDavClock, requireDavHealthy, saveDavConnection, setDavCompensation, showConflictBadge, testDav } from './sync/connection';
+import { clearDavWriteProof, DavRequestGate, davClockOffset, davIndicator, davPauseRecovery, davStatus, observeDavClock, openSavedDav, readDavClock, readDavProgress,
+  refreshDavBadge, requireDavHealthy, saveDavConnection, saveDavProgress, savedDavTarget, setDavCompensation,
+  summarizeSavedDav, testDav, type DavProgressUpdate, type DavTarget } from './sync/connection';
 import { adoptDevice, nextJournalVersion, type JournalClock } from './sync/journal-device';
 import { endpointFingerprint, HEAD_LIMIT, packSyncFrames, readRemoteVault, type RemoteHeadInfo, type ReplayOutput } from './sync/bootstrap';
-import { proveLegacyWritesInVault, WebDavClient, webDavConfig, type WebDavConfig } from './sync/webdav';
-import { runDavSync, type SyncResult } from './sync/run';
+import { proveLegacyWritesInVault, WebDavClient, webDavConfig, type DavContext, type DavProbe, type WebDavConfig } from './sync/webdav';
+import { requireRemoteHistory, runDavSync, type SyncResult } from './sync/run';
 import { deviceProfile } from './sync/device-profile';
 import { listHistory, prepareRestore, restoreHistory, restoreHistoryLocally } from './sync/history';
 import { newPackVersionId, PackIntegrityError, PackTransport, preparePackVersion, type PackVersion } from './sync/pack-transport';
@@ -25,7 +27,7 @@ import { emptySiteRules, openPackRules, preservePackRuleConflicts, resolvePackRu
 import { wholeHistory } from './sync/pack-history';
 import type { PasskeyCandidate, PasskeyPerformResult, PasskeyReply, PasskeyResolution, PasskeySelection, TrustedRequest } from './passkeys/protocol';
 import { checkScanSource, type ScanSource, type ScanTicket } from './qr-scan';
-import { markKey, markScope, sameMarkDraft, validLoginMark, validMarkDraft, type LoginMark } from './login-marks';
+import { markKey, markScope, markSetKey, sameMarkDraft, validLoginMark, validMarkDraft, type LoginMark } from './login-marks';
 
 export const LOCK_ALARM = 'vault-lock';
 export const DAV_LEGACY_ALARM = 'vault-webdav-legacy';
@@ -43,6 +45,21 @@ function provedPackConnection(config: WebDavConfig, transport: PackTransport): W
   return { ...config, writeVerified: true, packWriteMode: mode === 'move' ? mode : undefined };
 }
 const notifyDavPending = () => { void browser.runtime.sendMessage({ target: 'vault-event', type: 'webdav-pending' }).catch(() => undefined); };
+
+function davResultProgress(result: SyncResult,
+  verified: { writable: boolean; observedData: boolean; writableSyncAt?: number } | undefined): DavProgressUpdate {
+  if (result.kind === 'key-update' || result.kind === 'empty' || result.kind === 'confirm-deletion')
+    return { outcome: result.kind };
+  if (!result.pending && ['synced', 'unchanged', 'read-only'].includes(result.kind)) {
+    if (!verified) return {};
+    const now = Date.now();
+    const writable = verified.writable && result.kind !== 'read-only';
+    return { outcome: writable ? 'settled' : 'waiting', lastSuccessAt: now, writable,
+      ...(verified.observedData && { cloudCopyAt: now }),
+      ...(writable && verified.observedData && { writableSyncAt: verified.writableSyncAt ?? now }) };
+  }
+  return { outcome: 'waiting' };
+}
 
 async function digestHex(bytes: Uint8Array<ArrayBuffer>) {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
@@ -88,7 +105,8 @@ async function editPayload(itemJson: string) {
 
 function sessionExpired(session: store.SessionState, settings: store.LocalSettings): boolean {
   const now = Date.now();
-  return session.lastActivityMs > now || now - session.lastActivityMs >= settings.autoLockMinutes * 60000;
+  return session.lastActivityMs > now ||
+    settings.autoLockMinutes !== null && now - session.lastActivityMs >= settings.autoLockMinutes * 60000;
 }
 
 export class VaultController {
@@ -99,6 +117,7 @@ export class VaultController {
   private settings?: store.LocalSettings;
   private tail: Promise<unknown> = Promise.resolve();
   private locking?: Promise<void>;
+  private sessionWrite?: Promise<void>;
   private generation = 0;
   private lastCaptureMs = -Infinity;
   private autofill?: AutofillSettings;
@@ -108,12 +127,19 @@ export class VaultController {
   private davClock?: Promise<Awaited<ReturnType<typeof readDavClock>>>;
   private davTimer?: ReturnType<typeof setTimeout>;
   private davFlight?: Promise<SyncResult>;
+  private davRunning?: DavTarget;
   private packRevision = 0;
 
-  constructor(private readonly onSiteRulesChanged: () => void = () => {}) {}
+  constructor(private readonly onSiteRulesChanged: () => void = () => {}, private readonly onLock: () => void = () => {}) {}
+
+  get lockedForContinuation(): boolean {
+    return !!this.files && !this.files.remoteKeyUpdate && this.engine?.is_unlocked() === false;
+  }
 
   handle(message: VaultMessage): Promise<unknown> {
     if (message.type === 'lock') return this.lock();
+    if (message.type === 'webdav-indicator') return davIndicator(this.davRunning,
+      this.locking ? false : this.session && this.settings ? !sessionExpired(this.session, this.settings) : undefined);
     if (message.type === 'webdav-sync' || message.type === 'webdav-scheduled') return this.handleDavSync(message);
     return this.enqueue(check => this.dispatch(message, check));
   }
@@ -124,6 +150,34 @@ export class VaultController {
 
   changeLoginMark(message: Extract<VaultMessage, { type: 'login-mark' }>, confirmSource: () => Promise<void>) {
     return this.enqueue(check => this.dispatch(message, check, confirmSource));
+  }
+
+  deliverContinuedLogin(request: import('./autofill-messages').ContinuedLogin, confirmSource: () => Promise<void>,
+    deliver: (payload: FillPayload) => Promise<void>) {
+    return this.enqueue(async check => {
+      const files = this.files;
+      if (!this.session || !this.engine?.is_unlocked() || files?.vaultId !== request.vaultId || files.keyEpoch !== request.keyEpoch) {
+        throw new Error('密码库会话已变化，请重新点击填充。');
+      }
+      const url = webUrl(request.url);
+      const settings = await this.readAutofillSettings(check);
+      if (!request.manual && resolveSiteFlags(settings.sites, url).inlineDisabled) throw new Error('此网站已停用填充。');
+      if (request.frameId === 0) {
+        const marks = await this.dispatch({ type: 'login-mark', url: request.url }, check) as LoginMark[];
+        if (markSetKey(marks.filter(mark => mark.enabled)) !== request.markSet) throw new Error('登录框标记已变化，请重新点击。');
+      }
+      const candidates = this.fillCandidates(url, request.kind, settings.equivalentDomains, 2);
+      if (candidates.length !== 1 || candidates[0]!.id !== request.id || candidates[0]!.requireReprompt) {
+        throw new Error('匹配凭证已变化，请重新点击填充。');
+      }
+      await confirmSource();
+      check();
+      const payload = await this.dispatch({ type: 'autofill-read', id: request.id, url: request.url,
+        kind: request.kind, groups: settings.equivalentDomains }, check) as FillPayload;
+      await confirmSource();
+      check();
+      await deliver(payload);
+    });
   }
 
   private enqueue<T>(operation: (check: () => void) => Promise<T>): Promise<T> {
@@ -258,12 +312,19 @@ export class VaultController {
     clearTimeout(this.davTimer);
     this.davTimer = undefined;
     this.davClock = undefined;
-    const locking = store.clearSessionState().then(async () => {
+    this.davRunning = undefined;
+    // Clearing after a pending session refresh prevents it from recreating a
+    // recoverable session after the key has been revoked.
+    const clear = this.sessionWrite
+      ? this.sessionWrite.catch(() => undefined).then(() => store.clearSessionState()) : store.clearSessionState();
+    const locking = clear.then(async () => {
+      this.notifyDavIndicator();
       await browser.alarms.clear(LOCK_ALARM);
       await browser.alarms.clear(DAV_LEGACY_ALARM);
     });
     // Requests arriving after lock began must not read the session being erased.
     this.locking = locking;
+    this.onLock();
     void browser.runtime.sendMessage({ target: 'vault-event', type: 'locked' }).catch(() => undefined);
     void locking.then(() => {
       if (this.locking === locking) this.locking = undefined;
@@ -326,6 +387,9 @@ export class VaultController {
         this.engine.restore_from_session(saved.key, saved.wrap, files.head, files.snap);
         this.session = saved;
         performance.mark('vault:session-restored');
+        // Older session records do not have the non-sensitive toolbar projection.
+        // Refresh it after session restoration without waiting on toolbar painting.
+        this.notifyDavIndicator();
       } catch { await this.lock(false); }
     } finally {
       // A lock or failed parallel read can abandon a copy read from session storage.
@@ -342,7 +406,9 @@ export class VaultController {
     return { configured: !!this.files, unlocked: !!this.engine?.is_unlocked(), pinEnabled: !!this.settings?.pinWrap,
       prf: this.settings?.prf ? { credentialId: this.settings.prf.credentialId, salt: this.settings.prf.salt } : undefined,
       vaultId: this.files?.vaultId, keyEpoch: this.files?.keyEpoch,
-      autoLockMinutes: this.settings!.autoLockMinutes, changesSinceBackup: this.files?.changesSinceBackup ?? 0 };
+      autoLockMinutes: this.settings!.autoLockMinutes, changesSinceBackup: this.files?.changesSinceBackup ?? 0,
+      ...(this.files?.backedUpChangeCount !== undefined && { localBackupConfirmed: true as const }),
+      ...(this.files?.localBackupConfirmedAt !== undefined && { localBackupConfirmedAt: this.files.localBackupConfirmedAt }) };
   }
 
   private async activate(key: Uint8Array, wrap: number[], check: () => void) {
@@ -353,15 +419,22 @@ export class VaultController {
     try {
       await this.touch();
       check();
+      this.notifyDavIndicator();
       this.scheduleDav(1200, 'unlock');
     } catch (error) { await this.lock(); throw error; }
   }
 
   private async touch() {
-    if (!this.session) throw new Error('请先解锁密码库。');
-    this.session.lastActivityMs = Date.now();
-    await store.saveSessionState(this.session);
-    if (this.session) await browser.alarms.create(LOCK_ALARM, { when: this.session.lastActivityMs + this.settings!.autoLockMinutes * 60000 });
+    const session = this.session;
+    if (!session) throw new Error('请先解锁密码库。');
+    session.lastActivityMs = Date.now();
+    const minutes = this.settings!.autoLockMinutes;
+    const expiresAt = minutes === null ? null : session.lastActivityMs + minutes * 60_000;
+    const refresh = store.saveSessionState(session, { vaultId: this.files!.vaultId, expiresAt });
+    this.sessionWrite = refresh;
+    try { await refresh; }
+    finally { if (this.sessionWrite === refresh) this.sessionWrite = undefined; }
+    if (this.session === session && expiresAt !== null) await browser.alarms.create(LOCK_ALARM, { when: expiresAt });
   }
 
   private async verify(proof: Proof | undefined, check: () => void) {
@@ -429,6 +502,9 @@ export class VaultController {
     const anchor = resolvedAnchor ?? await store.loadRemoteAnchor(files.vaultId);
     const { clock, legacy } = await store.loadJournal(current.vaultId);
     check();
+    // Mark pending before a durable edit. If the worker stops between writes,
+    // the next status can reconcile conservatively without showing a green check.
+    if (anchor) await this.markDavPending(files.vaultId, check);
     if (anchor?.pack) {
       const identity = replacementClock ?? clock ?? nextJournalVersion(undefined, Date.now()).state;
       const protectedRows = resolvedAnchor ? undefined : anchor.conflicts;
@@ -546,6 +622,9 @@ export class VaultController {
         this.autofill = undefined;
         if (!existing) await this.activate(key, Array.from(session.wrap), check);
         else this.engine!.restore_from_session(key, session.wrap, files.head, files.snap);
+        const now = Date.now();
+        await this.reflectDavProgress(check, { linked: true, writable: true, cloudCopyAt: now,
+          ...(!edited && listing.tips.length === 1 && { outcome: 'settled', lastSuccessAt: now, writableSyncAt: now }) });
         await store.clearPackSetup(endpoint);
         return recoveryCode ? { recoveryCode, vaultId: files.vaultId } : undefined;
       }
@@ -598,6 +677,9 @@ export class VaultController {
       this.autofill = undefined;
       if (!existing) await this.activate(key, Array.from(wrap), check);
       else this.engine!.restore_from_session(key, wrap, files.head, files.snap);
+      const now = Date.now();
+      await this.reflectDavProgress(check, { linked: true, writable: true, cloudCopyAt: now,
+        ...(listing.tips.length === 1 && { outcome: 'settled', lastSuccessAt: now, writableSyncAt: now }) });
       await store.clearPackSetup(endpoint);
       return output ? { recoveryCode: output.recoveryCode, vaultId: files.vaultId } : undefined;
     } finally {
@@ -618,7 +700,8 @@ export class VaultController {
       throw new Error('请输入远端库自己的主密码或应急恢复码。');
     await requireDavHealthy();
     check();
-    const config = webDavConfig(message.input);
+    const config = message.input ? webDavConfig(message.input) : await openSavedDav(sourceSession!, source!.vaultId);
+    clearDavWriteProof(config);
     const key = randomBytes(32);
     let wrap: Uint8Array | undefined;
     try {
@@ -678,14 +761,14 @@ export class VaultController {
         await this.lock(false);
         await this.activate(key, Array.from(wrap!), check);
         await saveDavConnection(config, this.session!, next.vaultId, restored.offsetSeconds, check);
-        await showConflictBadge(merged.conflictCount).catch(() => undefined);
+        await this.reflectDavProgress(check, { linked: true, writable: false, cloudCopyAt: Date.now() });
         return this.status();
       }
       await store.saveRemoteAnchor(anchor, files, undefined, true);
       this.files = files;
       await this.activate(key, Array.from(wrap!), check);
       await saveDavConnection(config, this.session!, files.vaultId, restored.offsetSeconds, check);
-      await showConflictBadge(result.conflictCount).catch(() => undefined);
+      await this.reflectDavProgress(check, { linked: true, writable: false, cloudCopyAt: Date.now() });
       return this.status();
     } finally { key.fill(0); wrap?.fill(0); config.password = ''; config.username = ''; }
   }
@@ -766,7 +849,7 @@ export class VaultController {
       this.autofill = undefined;
       await this.activate(key, Array.from(session.wrap), check);
       await saveDavConnection(config, this.session!, vaultId, undefined, check);
-      await showConflictBadge(nextAnchor.conflictCount ?? 0).catch(() => undefined);
+      await this.reflectDavProgress(check, { linked: true, writable: false, cloudCopyAt: Date.now() });
       return this.status();
     } finally { material?.fill(0); session?.wrap.fill(0); }
   }
@@ -780,20 +863,56 @@ export class VaultController {
     }, wait);
   }
 
+  private notifyDavIndicator() {
+    void refreshDavBadge(this.davRunning, !!this.session).catch(() => undefined);
+    void browser.runtime.sendMessage?.({ target: 'vault-event', type: 'webdav-indicator' }).catch(() => undefined);
+  }
+
+  private async markDavPending(vaultId: string, check: () => void) {
+    const target = await savedDavTarget(vaultId);
+    if (target && await saveDavProgress(target, { pending: true }, check)) this.notifyDavIndicator();
+  }
+
+  private async reflectDavProgress(check: () => void, { target: activeTarget, ...update }: DavProgressUpdate & { target?: DavTarget } = {}) {
+    const files = this.files;
+    const target = activeTarget ?? (files && await savedDavTarget(files.vaultId));
+    if (!files || !target || target.vaultId !== files.vaultId) return;
+    const anchor = await store.loadRemoteAnchor(files.vaultId);
+    const itemConflicts = anchor?.conflictCount ?? 0;
+    const siteConflicts = anchor?.pack?.ruleConflicts ?? 0;
+    const pending = !!anchor && (anchor.pack ? hasPendingPackWork({ ...anchor, pack: { ...anchor.pack, checkFailed: false } }) :
+      !!(anchor.draftCount || anchor.outbox || anchor.rotationFrom != null || anchor.localRestoreHeld || await store.hasPendingWal(files.vaultId)));
+    check();
+    const changed = await saveDavProgress(target, {
+      conflicts: update.linked === false ? 0 : itemConflicts + siteConflicts,
+      itemConflicts: update.linked === false ? 0 : itemConflicts,
+      pending: update.linked === false ? false : pending, ...update,
+    }, check);
+    if (changed) this.notifyDavIndicator();
+  }
+
   private async davConnectionStatus(check: () => void) {
     const { files, session } = this;
     const state = await davStatus(files?.vaultId);
     if (!files) return state;
     const anchor = await store.loadRemoteAnchor(files.vaultId);
-    if (!anchor) return state;
+    let linked = false;
     let writeVerified = false;
-    if (session && state.saved && !state.paused && !anchor.localRestoreHeld) {
+    if (session && state.saved) {
       check();
-      const config = await openSavedDav(session, files.vaultId, anchor.pack ? 'pack' : 'legacy');
-      try { writeVerified = config.writeVerified === true && anchor.endpoint === await endpointFingerprint(config.url); }
+      const config = await openSavedDav(session, files.vaultId, anchor?.pack ? 'pack' : 'legacy');
+      try {
+        state.connection = summarizeSavedDav(config);
+        if (state.paused) state.pauseRecovery = davPauseRecovery(state.paused, config);
+        linked = !!anchor && anchor.endpoint === await endpointFingerprint(config.url);
+        writeVerified = linked && !state.paused && !anchor?.localRestoreHeld && config.writeVerified === true;
+      }
       finally { config.password = ''; config.username = ''; }
     }
-    return { ...state, linked: true, writeVerified, conflicts: anchor.conflictCount ?? 0, drafts: anchor.draftCount ?? 0,
+    if (session) await this.reflectDavProgress(check, { linked, ...(state.paused ? {} : { writable: writeVerified }) });
+    const indicator = await davIndicator(this.davRunning, !!session);
+    if (!anchor || !linked) return { ...state, indicator, linked: false, writeVerified: false };
+    return { ...state, indicator, linked: true, writeVerified, conflicts: anchor.conflictCount ?? 0, drafts: anchor.draftCount ?? 0,
       localRestoreHeld: !!anchor.localRestoreHeld, ...(anchor.pack && { format: 'pack' as const, siteRulesPending: anchor.pack.siteRules === 'pending',
         siteRulesApplied: anchor.pack.siteRules === 'applied', siteRuleConflicts: anchor.pack.ruleConflicts ?? 0,
         pending: hasPendingPackWork(anchor), checkFailed: anchor.pack.checkFailed === true }) };
@@ -826,6 +945,7 @@ export class VaultController {
         nextFiles, undefined, false, false);
       this.files = nextFiles;
       await this.activate(key, Array.from(wrap), check);
+      await this.reflectDavProgress(check, { outcome: 'waiting' });
       return this.status();
     } finally { key.fill(0); wrap?.fill(0); }
   }
@@ -837,7 +957,12 @@ export class VaultController {
     const flight = this.enqueue(check => this.prepareDavSync(message, check))
       .then(prepared => 'run' in prepared ? prepared.run() : prepared);
     this.davFlight = flight;
-    return flight.finally(() => { if (this.davFlight === flight) this.davFlight = undefined; });
+    return flight.finally(() => {
+      if (this.davFlight !== flight) return;
+      this.davFlight = undefined;
+      this.davRunning = undefined;
+      this.notifyDavIndicator();
+    });
   }
 
   private async prepareDavSync(message: DavSyncMessage, check: () => void): Promise<SyncResult | { run(): Promise<SyncResult> }> {
@@ -854,10 +979,29 @@ export class VaultController {
     if (!state.saved) return { kind: 'unlinked', pending: false };
     if (state.paused) return { kind: 'paused', pending: anchor.pack ? hasPendingPackWork(anchor) :
       !!anchor.draftCount || await store.hasPendingWal(files.vaultId) };
+    const target = await savedDavTarget(files.vaultId);
     check();
+    if (!target) return { kind: 'unlinked', pending: false };
     const config = await openSavedDav(session, files.vaultId, anchor.pack ? 'pack' : 'legacy');
+    let priorProgress: Awaited<ReturnType<typeof readDavProgress>>;
+    try {
+      const linked = anchor.endpoint === await endpointFingerprint(config.url);
+      check();
+      if (!linked) {
+        config.password = ''; config.username = '';
+        return { kind: 'unlinked', pending: false };
+      }
+      priorProgress = await readDavProgress(target);
+      check();
+    } catch (error) {
+      config.password = ''; config.username = '';
+      throw error;
+    }
+    this.davRunning = target;
+    this.notifyDavIndicator();
     const signal = this.davAbort.signal;
     const connection = this.davRequests.context(config, { check, signal });
+    const writable = config.writeVerified === true && !anchor.localRestoreHeld;
     if (anchor.pack) {
       let revision = this.packRevision;
       const current = () => {
@@ -884,23 +1028,24 @@ export class VaultController {
         let material: Uint8Array<ArrayBuffer> | undefined;
         try {
           current();
-          if (anchor.endpoint !== await endpointFingerprint(config.url)) throw new Error('连接地址与已验证的库不同。');
           material = await packMaterial(session);
           current();
+          const transport = new PackTransport(config, {
+            ...connection, check: current,
+            observeClock: async (offset, receivedAt) => {
+              await observeDavClock(files.vaultId, offset, receivedAt, current);
+              this.davClock = undefined;
+            },
+          });
           const result = await runWholeSync({
             files, session, anchor, material, device: (await store.loadJournal(files.vaultId)).clock?.deviceId,
-            transport: new PackTransport(config, {
-              ...connection, check: current,
-              observeClock: async (offset, receivedAt) => {
-                await observeDavClock(files.vaultId, offset, receivedAt, current);
-                this.davClock = undefined;
-              },
-            }),
-            writable: config.writeVerified === true && !anchor.localRestoreHeld,
+            transport,
+            writable, verifyCurrentPackage: !priorProgress?.cloudCopyAt || writable && !priorProgress.writableSyncAt,
             check: current,
             commit: (next, updated) => this.enqueue(async () => {
               current();
-              await this.commitWholePack(anchor, next, updated, current);
+              await this.commitWholePack(next, updated, current);
+              if (next.observedHead) await this.reflectDavProgress(current, { target, outcome: 'key-update' });
               revision = ++this.packRevision;
             }),
             authorize: stamp => this.enqueue(async () => {
@@ -911,17 +1056,28 @@ export class VaultController {
             }),
           });
           current();
+          if (result.kind === 'key-update') {
+            await this.lock(false);
+            return result;
+          }
           await recordCheck(false);
           current();
-          if (result.kind === 'key-update') await this.lock(false);
+          await this.enqueue(async () => this.reflectDavProgress(current, { target, linked: true,
+            ...davResultProgress(result, { writable, observedData: transport.stats.packageDownloadBytes > 0,
+              writableSyncAt: priorProgress?.writableSyncAt }) }));
           return result;
         } catch (error) {
           if (error === packChanged) return { kind: 'deferred', pending: true };
-          if (error instanceof PackIntegrityError && config.writeVerified) {
-            await connection.revokeWriting();
-            notifyDavPending();
-          }
-          await recordCheck(true);
+          const revoked = error instanceof PackIntegrityError && config.writeVerified === true;
+          if (revoked) await connection.revokeWriting();
+          await recordCheck(true).catch(() => undefined);
+          await this.enqueue(async () => {
+            // Revoking write proof deliberately invalidates the request gate. The
+            // failure still belongs to this saved target as long as it did not change.
+            check();
+            if (this.session !== session || revision !== this.packRevision) return;
+            await this.reflectDavProgress(check, { target, outcome: 'failed', ...(revoked && { writable: false }) });
+          }).catch(() => undefined);
           throw error;
         } finally { material?.fill(0); config.password = ''; config.username = ''; }
       } };
@@ -930,7 +1086,11 @@ export class VaultController {
       check();
       await browser.alarms.create(DAV_LEGACY_ALARM, { periodInMinutes: 2 });
       check();
-      const context = { ...connection,
+      let observedData = false;
+      const context: DavContext = { ...connection,
+        observeRead: (path, bytes) => {
+          if (bytes && path.endsWith('.bin') && (path.startsWith('snap_') || path.startsWith('wal/'))) observedData = true;
+        },
         observeClock: async (offset: number | null, receivedAt: number) => {
           await observeDavClock(files.vaultId, offset, receivedAt, connection.check);
           this.davClock = undefined;
@@ -940,11 +1100,15 @@ export class VaultController {
         await this.verifyMaster(message.confirmation.proof, check);
         return true;
       };
+      let strongVersion: boolean | undefined;
       const result = await runDavSync(config, {
         files, session, anchor, clock: (await store.loadJournal(files.vaultId)).clock,
         pending: await store.hasPendingWal(files.vaultId),
         compactWhenIdle: message.type === 'webdav-scheduled',
-        forceHead: message.type === 'webdav-sync', context,
+        forceHead: message.type === 'webdav-sync' || writable && priorProgress?.outcome === 'failed',
+        verifyRemote: !priorProgress?.cloudCopyAt || writable && !priorProgress.writableSyncAt,
+        context,
+        observeVersion: strong => { strongVersion = strong; },
         commit: async (next, current, consume, clock) => {
           check();
           await store.saveRemoteAnchor(next, current, clock, false, consume);
@@ -954,16 +1118,21 @@ export class VaultController {
             this.engine!.restore_from_session(session.key, session.wrap, current.head, current.snap);
             void browser.runtime.sendMessage({ target: 'vault-event', type: 'sync-changed' }).catch(() => undefined);
           }
-          if (next.conflictCount !== anchor.conflictCount) await showConflictBadge(next.conflictCount ?? 0).catch(() => undefined);
+          await this.reflectDavProgress(check, { target }).catch(() => undefined);
         },
         authorize,
       });
+      await this.reflectDavProgress(check, { target, linked: true, ...davResultProgress(result, strongVersion === undefined ? undefined :
+        { writable: writable && strongVersion, observedData, writableSyncAt: priorProgress?.writableSyncAt }) });
       if (result.kind === 'key-update') await this.lock(false);
       return result;
+    } catch (error) {
+      await this.reflectDavProgress(check, { target, outcome: 'failed' }).catch(() => undefined);
+      throw error;
     } finally { config.password = ''; config.username = ''; }
   }
 
-  private async commitWholePack(original: store.RemoteAnchor, next: store.RemoteAnchor, files: store.VaultFiles, check: () => void) {
+  private async commitWholePack(next: store.RemoteAnchor, files: store.VaultFiles, check: () => void) {
     check();
     const previous = this.files;
     await store.saveRemoteAnchor(next, files, undefined, false, false);
@@ -977,7 +1146,8 @@ export class VaultController {
       }
       void browser.runtime.sendMessage({ target: 'vault-event', type: 'sync-changed' }).catch(() => undefined);
     }
-    if (next.conflictCount !== original.conflictCount) await showConflictBadge(next.conflictCount ?? 0).catch(() => undefined);
+    await this.reflectDavProgress(check).catch(() => undefined);
+    this.notifyDavIndicator();
     notifyDavPending();
   }
 
@@ -1017,7 +1187,7 @@ export class VaultController {
     const saved = await this.persistMutation(updated, check, { resolvedAnchor: { ...anchor, conflicts: new Uint8Array(output.conflicts), conflictCount: output.conflictCount,
       draftCount: output.draftCount, pendingResolutions: anchor.pack ? undefined : pendingResolutions } });
     this.engine!.restore_from_session(session.key, session.wrap, saved.head, saved.snap);
-    await showConflictBadge(output.conflictCount).catch(() => undefined);
+    await this.reflectDavProgress(check).catch(() => undefined);
     void browser.runtime.sendMessage({ target: 'vault-event', type: 'sync-changed' }).catch(() => undefined);
     return output.conflictCount;
   }
@@ -1050,11 +1220,12 @@ export class VaultController {
           const next = applyPackView({ ...anchor, localRestoreHeld: readOnly, pack: { ...anchor.pack, dirty: true } }, view);
           const restored = { ...applyPackFiles(files, view), changesSinceBackup: files.changesSinceBackup + 1 };
           this.packRevision++;
-          await this.commitWholePack(anchor, next, restored, check);
+          await this.markDavPending(files.vaultId, check);
+          await this.commitWholePack(next, restored, check);
           if (!readOnly) {
             const result = await runWholeSync({ files: restored, session, anchor: next, material, transport, writable: true,
               check, authorize: async stamp => stamp === guard.stamp,
-              commit: (updated, current) => this.commitWholePack(next, updated, current, check) });
+              commit: (updated, current) => this.commitWholePack(updated, current, check) });
             if (result.kind === 'confirm-deletion' || result.kind === 'deferred' || result.kind === 'key-update' || result.kind === 'empty')
               throw new Error('历史已恢复到本机，待网盘同步。请在设置中查看同步状态。');
           }
@@ -1146,6 +1317,7 @@ export class VaultController {
       if (anchor.pack) this.packRevision++;
       clearDavWriteProof(config);
       await saveDavConnection(config, session, files.vaultId, undefined, check);
+      await this.reflectDavProgress(check, { linked: true, writable: false });
       if (anchor.pack) {
         const material = await packMaterial(session);
         try {
@@ -1161,6 +1333,8 @@ export class VaultController {
           this.davRequests.reset();
           if (anchor.localRestoreHeld)
             await store.saveRemoteAnchor({ ...anchor, localRestoreHeld: undefined }, files, undefined, false, false);
+          await this.reflectDavProgress(check, { linked: true, writable: true });
+          this.scheduleDav(2500);
           return;
         } finally { material.fill(0); }
       }
@@ -1175,6 +1349,7 @@ export class VaultController {
         check();
         await store.saveRemoteAnchor({ ...anchor, localRestoreHeld: undefined }, files, undefined, false, false);
       }
+      await this.reflectDavProgress(check, { linked: true, writable: true });
       this.scheduleDav(2500);
     } finally { config.password = ''; config.username = ''; }
   }
@@ -1236,7 +1411,8 @@ export class VaultController {
       check();
       const next = { ...anchor, pack: { ...anchor.pack, dirty: true, ruleConflicts: updated.domainConflicts?.length ?? 0 } };
       const current = { ...files, packRules };
-      await this.commitWholePack(anchor, next, current, check);
+      await this.markDavPending(files.vaultId, check);
+      await this.commitWholePack(next, current, check);
       this.packRevision++;
       return;
     }
@@ -1248,26 +1424,56 @@ export class VaultController {
         const anchor = message.remember === true && this.files && await store.loadRemoteAnchor(this.files.vaultId);
         if (anchor && anchor.pack) this.packRevision++;
         check();
-        const { probe, resumed } = await testDav(message.input, message.remember === true, this.session, this.files?.vaultId,
-          { check, signal: operation }, this.davRequests, anchor ? anchor.endpoint : undefined);
-        if (resumed && anchor) this.scheduleDav();
-        if (message.input && !anchor) {
-          const config = webDavConfig(message.input);
-          try {
-            const pending = await store.loadPackSetup(await endpointFingerprint(config.url));
-            check();
-            if (pending && (this.files ? pending.version.vaultId === this.files.vaultId : !pending.source)) {
-              // If another device won the root claim, offer join/merge instead of
-              // trying to finish our own pending genesis over that library.
-              const canResume = probe.kind !== 'existing' || (probe.format === 'pack' &&
-                await new PackTransport(config, this.davRequests.context(config, { check, signal: operation })).matchesGenesis(pending.version));
-              check();
-              if (canResume) return { ...probe, createPending: true };
+        let linked: boolean | undefined;
+        const inspect = message.input ? async (config: WebDavConfig, probe: DavProbe, context: DavContext, changedTarget: boolean) => {
+          if (anchor) {
+            linked = anchor.endpoint === await endpointFingerprint(config.url);
+            if (linked && changedTarget) {
+              if (probe.kind !== 'existing' || probe.format !== (anchor.pack ? 'pack' : undefined))
+                throw new Error('新网盘账号无法访问原同步目录中的密码库。请核对账号和目录权限，原连接已保留。');
+              const session = this.session!;
+              if (anchor.pack) {
+                const material = await packMaterial(session);
+                try {
+                  // A server can assign the same ETag to files seen by different accounts.
+                  const known = anchor.pack.known.map(({ recordAuth: _cached, ...version }) => version);
+                  await new PackTransport(config, context).list(material, anchor.vaultId, known);
+                } finally { material.fill(0); }
+              } else {
+                const head = await new WebDavClient(config, context).get('head.bin', HEAD_LIMIT);
+                if (!head || head === 'unchanged') throw new Error('新网盘账号无法读取原密码库的版本。原连接已保留。');
+                const args = [session.key, session.wrap];
+                const known = await derive<RemoteHeadInfo>('sync:authenticate-head', [anchor.head, ...args]);
+                context.check?.();
+                const remote = equalPackBytes(head.bytes, anchor.head) ? known :
+                  await derive<RemoteHeadInfo>('sync:authenticate-head', [head.bytes, ...args]);
+                requireRemoteHistory(remote, known);
+              }
+              context.check?.();
             }
-          } finally { config.password = ''; config.username = ''; }
+            return false;
+          }
+          const pending = await store.loadPackSetup(await endpointFingerprint(config.url));
+          check();
+          if (!pending || !(this.files ? pending.version.vaultId === this.files.vaultId : !pending.source)) return false;
+          // If another device won the root claim, offer join/merge instead of resuming our own genesis.
+          const canResume = probe.kind !== 'existing' || (probe.format === 'pack' &&
+            await new PackTransport(config, context).matchesGenesis(pending.version));
+          check();
+          return canResume;
+        } : undefined;
+        const { probe, resumed } = await testDav(message.input, message.remember === true, this.session, this.files?.vaultId,
+          { check, signal: operation }, this.davRequests, anchor ? anchor.endpoint : undefined, inspect);
+        if (message.remember && (probe.kind === 'empty' || probe.kind === 'existing' || resumed)) {
+          await this.reflectDavProgress(check, { ...(linked !== undefined && { linked }), writable: false });
+          this.notifyDavIndicator();
         }
+        if (resumed && anchor) this.scheduleDav();
         return probe;
-      } finally { this.davClock = undefined; }
+      } finally {
+        this.davClock = undefined;
+        this.notifyDavIndicator();
+      }
     }
     if (message.type === 'open') {
       const opening: VaultOpening = { status: this.status() };
@@ -1333,6 +1539,7 @@ export class VaultController {
           [this.files.head, message.type === 'recover' ? message.recoveryCode : message.currentPassword, message.newPassword, key, Date.now()]);
         check();
         const nextFiles = { ...this.files, head: new Uint8Array(output.head), keyEpoch: output.keyEpoch, updatedAtMs: Date.now() };
+        if (anchor) await this.markDavPending(this.files.vaultId, check);
         if (anchor) await store.saveRemoteAnchor({ ...anchor, rotationFrom: this.files.keyEpoch,
           pack: anchor.pack && { ...anchor.pack, dirty: true } }, nextFiles, undefined, false, false);
         else await store.saveVaultFiles(nextFiles);
@@ -1360,7 +1567,7 @@ export class VaultController {
       if (code.kind === 'hotp' || code.validTo === null) throw invalid();
       return { kind: code.kind, value: code.value, validTo: code.validTo, nextValue: code.nextValue } satisfies TimedOtpCode;
     }
-    if (message.type !== 'login-mark' || message.change) await this.touch();
+    if (message.type !== 'autofill-has-login' && (message.type !== 'login-mark' || message.change)) await this.touch();
     check();
     const session = this.session;
     switch (message.type) {
@@ -1584,19 +1791,17 @@ export class VaultController {
         login.data.password = message.password;
         return this.saveMutation(() => engine.upsert_item_json(JSON.stringify(login), Date.now(), '本机'), check);
       }
-      case 'autofill-candidates': {
+      case 'autofill-has-login': {
         const url = webUrl(message.url);
-        const results: FillCandidate[] = [];
-        for (const summary of JSON.parse(engine.list_summaries_json()) as ItemSummary[]) {
-          if (summary.trashed || !this.autofillKind(summary.kind, message.kind)) continue;
+        const { equivalentDomains } = await this.readAutofillSettings(check);
+        return (JSON.parse(engine.list_summaries_json()) as ItemSummary[]).some(summary => {
+          if (summary.trashed || summary.kind !== 'login') return false;
           const item = JSON.parse(engine.get_item_json(summary.id, true)) as VaultItem;
-          if (!this.autofillMatches(item, message.kind, url, message.groups)) continue;
-          results.push({ id: item.id, title: item.title, account: item.data.kind === 'login' ? String(item.data.username ?? '') : summary.subtitle,
-            requireReprompt: item.requireReprompt, otpKind: typeof item.data.totpUri === 'string'
-              ? item.data.totpUri.startsWith('otpauth://hotp/') ? 'hotp' : 'totp' : undefined });
-          if (results.length >= 30) break;
-        }
-        return results;
+          return this.autofillMatches(item, 'login', url, equivalentDomains);
+        });
+      }
+      case 'autofill-candidates': {
+        return this.fillCandidates(webUrl(message.url), message.kind, message.groups, 30);
       }
       case 'autofill-read': {
         await this.requireItemProof(message.id, message.proof, check);
@@ -1719,8 +1924,14 @@ export class VaultController {
         await store.saveSettings(settings); return this.status();
       }
       case 'set-autolock':
-        if (!Number.isInteger(message.minutes) || message.minutes < 1 || message.minutes > 240) throw new Error('锁定时间需为 1–240 分钟。');
-        settings.autoLockMinutes = message.minutes; await store.saveSettings(settings); await this.touch(); return this.status();
+        if (message.minutes !== null && (!Number.isInteger(message.minutes) || message.minutes < 1 || message.minutes > 240)) {
+          throw new Error('锁定时间需为 1–240 分钟，也可选择仅关闭浏览器时锁定。');
+        }
+        settings.autoLockMinutes = message.minutes;
+        await store.saveSettings(settings);
+        if (message.minutes === null) await browser.alarms.clear(LOCK_ALARM);
+        await this.touch();
+        return this.status();
       case 'copy-sensitive': {
         await copyWithExpiry(message.value, check);
         return null;
@@ -1747,8 +1958,9 @@ export class VaultController {
           throw new Error('无法确认这份备份，请重新导出。');
         }
         check();
-        if (changeCount > backedUp) {
-          const files = { ...this.files, backedUpChangeCount: changeCount, changesSinceBackup: total - changeCount };
+        if (changeCount >= backedUp) {
+          const files = { ...this.files, backedUpChangeCount: changeCount, changesSinceBackup: total - changeCount,
+            localBackupConfirmedAt: Date.now() };
           await store.saveVaultFiles(files);
           if (files.packRules) this.packRevision++;
           this.files = files;
@@ -1951,6 +2163,7 @@ export class VaultController {
       const bytes = await sealPackRules(this.session!, rules);
       check();
       const files = active ? { ...current, packRules: bytes } : { ...current, localPackRules: bytes };
+      if (active) await this.markDavPending(current.vaultId, check);
       await store.saveRemoteAnchor({ ...anchor, pack: { ...anchor.pack, dirty: anchor.pack.dirty || active } }, files, undefined, false, false);
       this.packRevision++;
       this.files = files;
@@ -1971,6 +2184,22 @@ export class VaultController {
   }
   private autofillKind(kind: string, fill: FillKind) {
     return kind === (fill === 'card' ? 'payment_card' : fill === 'identity' ? 'identity' : 'login');
+  }
+  private fillCandidates(url: URL, kind: FillKind, groups: string[][], limit: number): FillCandidate[] {
+    const engine = this.engine!;
+    const results: FillCandidate[] = [];
+    for (const summary of JSON.parse(engine.list_summaries_json()) as ItemSummary[]) {
+      if (summary.trashed || !this.autofillKind(summary.kind, kind)) continue;
+      const item = JSON.parse(engine.get_item_json(summary.id, true)) as VaultItem;
+      if (!this.autofillMatches(item, kind, url, groups)) continue;
+      results.push({
+        id: item.id, title: item.title, account: item.data.kind === 'login' ? String(item.data.username ?? '') : summary.subtitle,
+        requireReprompt: item.requireReprompt, otpKind: typeof item.data.totpUri === 'string'
+          ? item.data.totpUri.startsWith('otpauth://hotp/') ? 'hotp' : 'totp' : undefined,
+      });
+      if (results.length >= limit) break;
+    }
+    return results;
   }
   private captureTarget(url: URL, username: string, groups: string[][]): { target: CaptureTarget; item?: VaultItem } {
     let match: VaultItem | undefined;
