@@ -1,0 +1,17 @@
+diff --git a/scripts/test-pack-sync.cjs b/scripts/test-pack-sync.cjs
+--- a/scripts/test-pack-sync.cjs
++++ b/scripts/test-pack-sync.cjs
+@@ -195,10 +195,11 @@ function assertPublished(dav, name, since) {
+   const readback = rows.findIndex(row => row.path === cipherPath && row.method === 'GET' && row.downloadBytes === size);
+   const recordWrite = rows.findIndex(row => row.path === name && row.method === 'PUT');
+   assert(fileWrite >= 0 && readback > fileWrite && recordWrite > readback, 'Upload and full ciphertext readback precede commit');
+   if (name === `${root}pack-root.txt`) {
+-    const proofWrites = rows.slice(readback + 1, recordWrite).filter(row => proofPath.test(row.path) && row.method === 'PUT');
++    // v0.2.1 determines the safe exclusive write method before staging a production package.
++    const proofWrites = rows.slice(0, fileWrite).filter(row => proofPath.test(row.path) && row.method === 'PUT');
+     const proofDirectories = new Set(proofWrites.map(({ path }) => path.slice(0, path.lastIndexOf('/') + 1)));
+     assert.deepEqual([...proofDirectories].sort(), [root, `${root}packages/`, `${root}versions/`],
+-      'Genesis proves the root, package, and version write paths after readback and before publishing the root');
++      'Genesis proves exclusive writes in all three directories before staging the production package');
+   }
+   return parents;

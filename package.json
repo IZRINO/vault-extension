@@ -16,6 +16,7 @@
     "test:phase-2": "node scripts/test-phase-2.cjs",
     "test:autofill": "node scripts/test-autofill.cjs",
     "test:wave-2": "node scripts/test-wave-2.cjs",
+    "test:wave-3": "node scripts/test-wave-3.cjs",
     "test:migration": "node scripts/test-migration.cjs",
     "test:pack-sync": "node scripts/test-pack-sync.cjs",
     "test:passkeys": "node scripts/test-passkeys.cjs",

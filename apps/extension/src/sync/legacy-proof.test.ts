@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { probeWebDav, proveLegacyWritesInVault, WebDavClient, type WebDavConfig } from './webdav';
+import { DavDiagnosticTrace } from './dav-diagnostics';
 
 const url = 'https://dav.example/dav/vault/';
 const config: WebDavConfig = { url, username: 'fixture', password: 'fixture password' };
@@ -76,7 +77,14 @@ it('refuses a server that deletes using a stale ETag', async () => {
     return server.fetcher(input, init);
   };
   const original = [...server.objects];
-  await expect(proveLegacyWritesInVault(config, {}, fetcher)).rejects.toThrow(/过期版本标签删除/);
+  const diagnostic = new DavDiagnosticTrace('legacy');
+  const error: unknown = await proveLegacyWritesInVault(config, { diagnostic }, fetcher).catch(reason => reason);
+  expect(error).toMatchObject({ message: expect.stringMatching(/过期版本标签删除/) });
+  expect(diagnostic.report(error)).toMatchObject({ code: 'write_unverified', steps: expect.arrayContaining([
+    expect.objectContaining({ phase: 'wrong_tag', method: 'DELETE', status: 412 }),
+    expect.objectContaining({ phase: 'current_tag', method: 'PUT', status: 204 }),
+    expect.objectContaining({ phase: 'stale_tag', method: 'DELETE', status: 204, code: 'write_unverified' }),
+  ]) });
   expect([...server.objects]).toEqual(original);
 });
 

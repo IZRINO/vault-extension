@@ -98,7 +98,7 @@ export default function PortableMigration({ refresh }: { refresh(): Promise<void
         <SecretField label="文件密码" value={password} onChange={setPassword} autoComplete="new-password" minLength={12} maxLength={1024} required />
         <SecretField label="确认文件密码" value={confirmation} onChange={setConfirmation} autoComplete="new-password" minLength={12} maxLength={1024} required />
       </>}
-      <p className="hint">不导出递增计数、硬件绑定的通行密钥或回收站；完整备份使用 .vaultpack。</p>
+      <p className="hint">此格式不含递增计数、硬件绑定的通行密钥或回收站。完整备份请用「导出加密备份」。</p>
       <button className="btn btn-primary" disabled={busy}>验证并导出</button>
     </form>}
   </>;

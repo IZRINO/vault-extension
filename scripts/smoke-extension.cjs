@@ -56,7 +56,13 @@ async function verifyReadOnlySetup(page) {
     assert.equal(result.value.saved, false, 'Setup probe must not save the application password');
   } finally { await dav.close(); }
   await page.getByRole('button', { name: '测试连接', exact: true }).click();
-  await expect(page.getByRole('alert')).toContainText('无法连接 WebDAV');
+  await expect(page.getByRole('alert')).toContainText('请检查网络和网盘地址，再测试连接');
+  const detail = page.locator('details').filter({ has: page.locator('summary', { hasText: '技术详情' }) });
+  await expect(detail.locator('pre')).toBeHidden();
+  await detail.locator('summary').click();
+  const diagnostic = JSON.parse(await detail.locator('pre').innerText());
+  assert.equal(diagnostic.code, 'network');
+  assert(diagnostic.steps.some(step => step.phase === 'connection' && step.method === 'PROPFIND' && step.status === 'unknown'));
   assert.deepEqual(await storedConnection(), [{}, {}]);
 }
 
@@ -282,13 +288,20 @@ async function run(name) {
     assert.equal((await send({ type: 'status' })).prf, undefined);
     await cdp.send('WebAuthn.removeVirtualAuthenticator', authenticator);
     result.virtualPrfAndFallback = true;
+    const clip = () => page.evaluate(async () => {
+      const text = await navigator.clipboard.readText();
+      if (text === 'Clipboard-Secret-9981') return 'fixture';
+      if (text === 'ordinary-copy-must-survive') return 'replacement';
+      return text === '' ? 'empty' : 'external-copy';
+    });
     await send({ type: 'copy-sensitive', value: 'Clipboard-Secret-9981' });
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'Clipboard-Secret-9981');
-    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText()), { timeout: 45000, intervals: [1000] }).toBe('');
+    assert.equal(await clip(), 'fixture');
+    await expect.poll(clip, { timeout: 45000, intervals: [1000] }).toBe('empty');
     await send({ type: 'copy-sensitive', value: 'Clipboard-Secret-9981' });
     await page.evaluate(() => navigator.clipboard.writeText('ordinary-copy-must-survive'));
+    assert.equal(await clip(), 'replacement');
     await expect.poll(() => page.evaluate(async () => (await chrome.storage.session.get('clipboard')).clipboard), { timeout: 45000, intervals: [1000] }).toBeUndefined();
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'ordinary-copy-must-survive');
+    assert.equal(await clip(), 'replacement', 'The fixture clipboard replacement survives Vault cleanup');
     result.clipboardCleanupAndPreservation = true;
     assert.equal((await page.evaluate(() => chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] }))).length, 0);
     const popup = await context.newPage();

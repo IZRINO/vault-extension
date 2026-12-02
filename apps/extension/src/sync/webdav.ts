@@ -1,4 +1,6 @@
 import { SaxesParser } from 'saxes';
+import { davDiagnosticCode, DavProbeFailure, davStopCode, type DavDiagnosticCode, type DavDiagnosticStep,
+  type DavDiagnosticTrace, type DavEtagKind, type DavHttpMethod, type DavProbePhase, type DavWriteMethod } from './dav-diagnostics';
 
 export const davPresets = {
   nutstore: 'https://dav.jianguoyun.com/dav/',
@@ -24,13 +26,14 @@ export type DavProbe = { kind: 'empty' | 'existing' | 'incomplete' | 'missing'; 
 export interface DavEntry { name: string; collection: boolean; etag?: string; bytes?: number }
 export interface DavContext {
   signal?: AbortSignal;
+  diagnostic?: DavDiagnosticTrace;
   check?(): void;
   observeClock?(offsetSeconds: number | null, receivedAt: number): Promise<void>;
   observeRead?(path: string, bytes: number): void;
   stop?(status: DavStopStatus): void | Promise<void>;
 }
 
-export interface DavObject { bytes: Uint8Array<ArrayBuffer>; etag?: string }
+export interface DavObject { bytes: Uint8Array<ArrayBuffer>; etag?: string; etagKind?: DavEtagKind }
 type PutCondition = { absent: true } | { match: string };
 export const davSnapshotName = /^snap_[0-9a-f]{14}_[0-9a-f]{8}_[0-9a-f]{14}\.bin$/;
 export const davWalName = /^[0-9a-f]{14}_[0-9a-f]{8}_[0-9a-f]{14}\.bin$/;
@@ -49,36 +52,46 @@ const davObjectPath = (name: string) => name === 'head.bin' || name === 'wal-bud
   (name.startsWith('versions/') && (davPackRecordName.test(name.slice(9)) || isDavPackProbeIn(name.slice(9), 'versions/'))) ||
   (name.startsWith('packages/') && (davPackPackageName.test(name.slice(9)) || isDavPackProbeIn(name.slice(9), 'packages/')));
 const strongTag = (value: string | null) => value && /^"[\x21\x23-\x7e]{1,512}"$/.test(value) ? value : undefined;
+const tagKind = (value: string | null): DavEtagKind => strongTag(value) ? 'strong' : value === null ? 'missing' : 'weak';
 const discard = (response: Response) => { void response.body?.cancel().catch(() => undefined); };
 export class WebDavHttpError extends Error {
-  constructor(readonly status: number) { super(`WebDAV 请求未完成（HTTP ${status}）。`); }
+  constructor(readonly status: number, message = `WebDAV 请求未完成（HTTP ${status}）。`,
+    readonly diagnosticCode: DavDiagnosticCode = 'http_error') { super(message); }
 }
 const unexpected = (response: Response) => new WebDavHttpError(response.status);
 
-export class WebDavContentError extends Error {}
-export class WebDavLimitError extends WebDavContentError {}
-export class WebDavNetworkError extends Error {}
-const incompleteMoveRead = (status: number) => new WebDavContentError(`移动校验未收到完整文件响应（HTTP ${status}）。`);
+export class WebDavContentError extends Error {
+  constructor(message: string, options?: ErrorOptions, readonly diagnosticCode?: DavDiagnosticCode) {
+    super(message, options);
+  }
+}
+export class WebDavLimitError extends WebDavContentError {
+  constructor(message: string, readonly received?: number) { super(message, undefined, 'body_mismatch'); }
+}
+export class WebDavNetworkError extends Error {
+  constructor(message: string, options?: ErrorOptions, readonly received?: number,
+    readonly diagnosticCode: DavDiagnosticCode = 'network') { super(message, options); }
+}
+const incompleteMoveRead = (status: number) =>
+  new WebDavContentError(`移动校验未收到完整文件响应（HTTP ${status}）。`, undefined, 'body_mismatch');
 
 class WebDavReadError extends WebDavContentError {
-  constructor(readonly declared: number, readonly received: number, hint = '') {
-    super(`WebDAV 文件读回不完整。服务器声明 ${declared} 字节，实际收到 ${received} 字节。${hint}`);
+  constructor(readonly declared: number, readonly received: number) {
+    super(`WebDAV 文件读回不完整。服务器声明 ${declared} 字节，实际收到 ${received} 字节。`,
+      undefined, received === 0 ? 'body_empty' : 'body_mismatch');
   }
 }
 
-function koofrReadHint(response: Response) {
-  const requestId = response.headers.get('X-Request-ID') ?? '';
-  const reference = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId)
-    ? `请求编号 ${requestId}。` : '';
-  return `Koofr 免费账户的 WebDAV 有文件类型限制，可请 Koofr 支持核查这次下载。${reference}`;
+function declaredLength(response: Response) {
+  const length = response.headers.get('Content-Length');
+  return length !== null && /^\d+$/.test(length) ? Number(length) : undefined;
 }
 
 function fileLength(response: Response) {
   // Fetch decodes content encodings before exposing the stream; Content-Length measures the encoded body.
   const encoding = response.headers.get('Content-Encoding');
-  const length = response.headers.get('Content-Length');
   if (encoding && encoding.toLowerCase() !== 'identity') return undefined;
-  return length !== null && /^\d+$/.test(length) ? Number(length) : undefined;
+  return declaredLength(response);
 }
 
 const statusHint: Record<DavStopStatus, string> = {
@@ -88,9 +101,10 @@ const statusHint: Record<DavStopStatus, string> = {
 };
 const maxListingBytes = 1024 * 1024;
 const propfind = '<?xml version="1.0" encoding="UTF-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getetag/><D:getcontentlength/></D:prop></D:propfind>';
-const malformed = () => new WebDavContentError('WebDAV 目录响应不完整或格式无效。');
+const malformed = () => new WebDavContentError('WebDAV 目录响应不完整或格式无效。', undefined, 'directory_unverified');
 
 export class WebDavStop extends Error {
+  get diagnosticCode() { return davStopCode(this.status); }
   constructor(readonly status: DavStopStatus) { super(statusHint[status]); }
 }
 
@@ -148,13 +162,15 @@ export async function boundedBody(response: Response, limit: number, expectedLen
     while (true) {
       const { done, value } = await reader.read().catch((error: unknown) => {
         const detail = expectedLength === undefined ? '' : `服务器声明 ${expectedLength} 字节，实际收到 ${size} 字节。`;
-        throw new WebDavNetworkError(`WebDAV 文件传输中断。${detail}`, { cause: error });
+        let code: DavDiagnosticCode = 'network';
+        if (expectedLength !== undefined && size < expectedLength) code = size === 0 ? 'body_empty' : 'body_mismatch';
+        throw new WebDavNetworkError(`WebDAV 文件传输中断。${detail}`, { cause: error }, size, code);
       });
       if (done) break;
       size += value.byteLength;
       if (size > limit) {
         void reader.cancel().catch(() => undefined);
-        throw new WebDavLimitError('WebDAV 响应超过大小限制。');
+        throw new WebDavLimitError('WebDAV 响应超过大小限制。', size);
       }
       chunks.push(value);
     }
@@ -234,16 +250,45 @@ function checkDav(context: DavContext) {
 }
 
 export class WebDavClient {
-  constructor(readonly config: WebDavConfig, private readonly context: DavContext, private readonly request = fetch, private readonly now = Date.now) {}
+  private readonly responses = new WeakMap<Response, DavDiagnosticStep>();
+
+  constructor(readonly config: WebDavConfig, private readonly context: DavContext, private readonly request = fetch,
+    private readonly now = Date.now, private readonly phase: DavProbePhase = 'target', private readonly writeMethod?: DavWriteMethod) {}
+
+  withProbe(phase: DavProbePhase, writeMethod = this.writeMethod) {
+    return this.context.diagnostic ? new WebDavClient(this.config, this.context, this.request, this.now, phase, writeMethod) : this;
+  }
+
+  noteProbeFailure(code: DavDiagnosticCode) {
+    this.context.diagnostic?.note(this.phase, code, this.writeMethod);
+  }
+
+  private async readBody(response: Response, limit: number) {
+    const step = this.responses.get(response);
+    try {
+      const bytes = await boundedBody(response, limit, fileLength(response));
+      if (step) step.receivedBytes = bytes.length;
+      return bytes;
+    } catch (error) {
+      if (step) {
+        if (error instanceof WebDavReadError || error instanceof WebDavNetworkError || error instanceof WebDavLimitError)
+          step.receivedBytes = error.received;
+        step.code = davDiagnosticCode(error) ?? 'body_mismatch';
+      }
+      throw error;
+    }
+  }
 
   private async stop(status: DavStopStatus): Promise<never> {
     await this.context.stop?.(status);
     throw new WebDavStop(status);
   }
 
-  private async send(relative: string, method: string, headers: Record<string, string>, body?: BodyInit): Promise<Response> {
+  private async send(relative: string, method: DavHttpMethod, headers: Record<string, string>, body?: BodyInit): Promise<Response> {
     const target = new URL(relative, this.config.url);
     checkDav(this.context);
+    if (this.config.provider) this.context.diagnostic?.setProvider(this.config.provider);
+    const step = this.context.diagnostic?.start(this.phase, method, this.writeMethod);
     const login = new TextEncoder().encode(`${this.config.username}:${this.config.password}`);
     let response: Response;
     const timeout = AbortSignal.timeout(12_000);
@@ -257,14 +302,25 @@ export class WebDavClient {
       });
     } catch {
       checkDav(this.context);
+      if (step) step.code = 'network';
       throw new WebDavNetworkError('无法连接 WebDAV。请核对地址、网络和证书，连接不跟随重定向。');
     } finally { login.fill(0); }
+    if (step) {
+      step.status = response.status;
+      if (stopStatus(response.status)) step.code = davStopCode(response.status);
+      else if (method === 'MOVE' && [405, 501].includes(response.status)) step.code = 'atomic_write_unsupported';
+      if (response.status === 200 && (method === 'GET' || method === 'HEAD'))
+        step.etag = tagKind(response.headers.get('ETag'));
+      step.declaredBytes = declaredLength(response);
+      this.responses.set(response, step);
+    }
     if (this.context.signal?.aborted) { discard(response); checkDav(this.context); }
     if (stopStatus(response.status)) { discard(response); return this.stop(response.status); }
     return response;
   }
 
-  async get(name: string, limit: number, knownTag?: string): Promise<DavObject | 'unchanged' | undefined> {
+  async get(name: string, limit: number, knownTag?: string,
+    classify?: (object: DavObject) => DavDiagnosticCode | undefined): Promise<DavObject | 'unchanged' | undefined> {
     if (!davObjectPath(name)) throw malformed();
     const tag = strongTag(knownTag ?? null);
     const response = await this.send(name, 'GET', tag ? { 'If-None-Match': tag } : {});
@@ -272,17 +328,15 @@ export class WebDavClient {
     if (response.status === 304 && tag) { discard(response); return 'unchanged'; }
     if (response.status !== 200) { discard(response); throw unexpected(response); }
     let bytes: Uint8Array<ArrayBuffer>;
-    try { bytes = await boundedBody(response, limit, fileLength(response)); }
-    catch (error) {
-      checkDav(this.context);
-      if (error instanceof WebDavReadError && error.received === 0 && this.config.url.startsWith(davPresets.koofr)) {
-        throw new WebDavReadError(error.declared, error.received, koofrReadHint(response));
-      }
-      throw error;
-    }
+    try { bytes = await this.readBody(response, limit); }
+    catch (error) { checkDav(this.context); throw error; }
     checkDav(this.context);
     this.context.observeRead?.(name, bytes.length);
-    return { bytes, etag: strongTag(response.headers.get('ETag')) };
+    const header = response.headers.get('ETag'), etag = strongTag(header);
+    const object = { bytes, etag, ...(!etag && { etagKind: tagKind(header) }) };
+    const step = this.responses.get(response);
+    if (step && classify) step.code = classify(object);
+    return object;
   }
 
   private async conditionalPut(name: string, bytes: Uint8Array<ArrayBuffer>, condition: PutCondition) {
@@ -311,13 +365,20 @@ export class WebDavClient {
     return true;
   }
 
-  private async verifyMoveBytes(name: string, bytes: Uint8Array<ArrayBuffer>) {
+  private async verifyMoveBytes(name: string, bytes: Uint8Array<ArrayBuffer>, requireTag = false) {
+    const mismatch = (object: DavObject) => object.bytes.length === 0 && bytes.length ? 'body_empty' : 'body_mismatch';
+    const classify = (object: DavObject) => {
+      if (!sameBytes(object.bytes, bytes)) return mismatch(object);
+      if (requireTag && !object.etag) return object.etagKind === 'missing' ? 'etag_missing' : 'etag_weak';
+    };
     try {
-      const object = await this.get(name, bytes.length);
+      const object = await this.get(name, bytes.length, undefined, classify);
       checkDav(this.context);
-      if (!object || object === 'unchanged' || !sameBytes(object.bytes, bytes))
-        throw new WebDavContentError('网盘移动时读回的文件与预期内容不符。');
-      return object.etag;
+      if (!object || object === 'unchanged' || !sameBytes(object.bytes, bytes)) {
+        const code = !object || object === 'unchanged' ? 'body_mismatch' : mismatch(object);
+        throw new WebDavContentError('网盘移动时读回的文件与预期内容不符。', undefined, code);
+      }
+      return object;
     } catch (error) {
       if (error instanceof WebDavHttpError && error.status >= 200 && error.status < 300) throw incompleteMoveRead(error.status);
       throw error;
@@ -326,6 +387,8 @@ export class WebDavClient {
 
   async createByMove(name: string, bytes: Uint8Array<ArrayBuffer>,
     onRetainedSource?: (name: string, etag: string) => void): Promise<boolean> {
+    const sourceClient = this.withProbe('move_source', 'move');
+    const destinationClient = this.withProbe('move_destination', 'move');
     const slash = name.lastIndexOf('/') + 1, directory = name.slice(0, slash), file = name.slice(slash);
     const permitted = name === DAV_PACK_ROOT || (!directory && davPackProbeName.test(file)) ||
       (directory === 'versions/' && (davPackRecordName.test(file) || isDavPackProbeIn(file, directory))) ||
@@ -333,16 +396,20 @@ export class WebDavClient {
     if (!permitted) throw malformed();
     const source = `${directory}pack_verify_${crypto.randomUUID().replaceAll('-', '')}${file.slice(file.lastIndexOf('.'))}`;
     const occupied = () => new WebDavContentError('网盘的临时文件名已被占用。');
-    if (source === name || await this.moveFileExists(source)) throw occupied();
-    const upload = await this.conditionalPut(source, bytes, { absent: true });
+    if (source === name || await sourceClient.moveFileExists(source)) throw occupied();
+    const upload = await sourceClient.conditionalPut(source, bytes, { absent: true });
     checkDav(this.context);
     if (upload.status !== 201) {
       if (upload.status === 412) throw occupied();
       if (upload.ok) throw new WebDavContentError(`网盘未确认新建临时文件（HTTP ${upload.status}）。`);
       throw unexpected(upload);
     }
-    const etag = await this.verifyMoveBytes(source, bytes);
-    if (!etag) throw new WebDavContentError('临时文件缺少强版本标签（ETag）。');
+    const verified = await sourceClient.verifyMoveBytes(source, bytes, true);
+    const etag = verified.etag;
+    if (!etag) {
+      const code = verified.etagKind === 'missing' ? 'etag_missing' : 'etag_weak';
+      throw new WebDavContentError('临时文件缺少强版本标签（ETag）。', undefined, code);
+    }
     const response = await this.send(source, 'MOVE', {
       Destination: new URL(name, this.config.url).href, Overwrite: 'F', 'If-Match': etag,
     });
@@ -350,17 +417,19 @@ export class WebDavClient {
     checkDav(this.context);
     if (response.status === 412) {
       // If-Match on the source can also fail. A 412 alone does not prove a competing creation.
-      if (await this.verifyMoveBytes(source, bytes) !== etag || !await this.moveFileExists(name))
+      if ((await sourceClient.verifyMoveBytes(source, bytes, true)).etag !== etag || !await destinationClient.moveFileExists(name))
         throw new WebDavContentError('网盘拒绝移动，但无法验证原临时文件和已存在的目标。');
       onRetainedSource?.(source, etag);
       return false;
     }
     if (response.status !== 201) {
-      if (response.ok) throw new WebDavContentError(`网盘未确认独占创建移动目标（HTTP ${response.status}）。`);
+      if (response.ok) throw new WebDavContentError(`网盘未确认独占创建移动目标（HTTP ${response.status}）。`, undefined,
+        'atomic_write_unsupported');
+      if ([405, 501].includes(response.status)) throw new WebDavHttpError(response.status, undefined, 'atomic_write_unsupported');
       throw unexpected(response);
     }
-    if (await this.moveFileExists(source)) throw new WebDavContentError('网盘报告移动成功，但临时文件仍然存在。');
-    await this.verifyMoveBytes(name, bytes);
+    if (await sourceClient.moveFileExists(source)) throw new WebDavContentError('网盘报告移动成功，但临时文件仍然存在。');
+    await destinationClient.verifyMoveBytes(name, bytes);
     return true;
   }
 
@@ -399,10 +468,13 @@ export class WebDavClient {
     const response = await this.send(relative, 'PROPFIND', { Depth: '1', 'Content-Type': 'application/xml; charset=utf-8' }, propfind);
     const received = this.now();
     if (response.status === 404) { discard(response); return undefined; }
-    if (response.status !== 207) { discard(response); throw new Error(`服务器未返回可验证的 WebDAV 目录（HTTP ${response.status}）。`); }
+    if (response.status !== 207) {
+      discard(response);
+      throw new WebDavHttpError(response.status, `服务器未返回可验证的 WebDAV 目录（HTTP ${response.status}）。`);
+    }
     let rows: DavRow[];
     try {
-      const bytes = await boundedBody(response, maxListingBytes, fileLength(response));
+      const bytes = await this.readBody(response, maxListingBytes);
       this.context.observeRead?.(relative, bytes.length);
       rows = parseResponses(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     }
@@ -413,7 +485,11 @@ export class WebDavClient {
     }
     for (const row of rows) {
       for (const status of [row.status, ...row.properties.map(p => p.status)]) {
-        if (status && stopStatus(status)) return this.stop(status);
+        if (status && stopStatus(status)) {
+          const step = this.responses.get(response);
+          if (step) step.code = davStopCode(status);
+          return this.stop(status);
+        }
       }
     }
     checkDav(this.context);
@@ -421,7 +497,9 @@ export class WebDavClient {
     let selfCollection = false;
     for (const row of rows) {
       if (row.status && !(row.status >= 200 && row.status < 300)) throw new WebDavHttpError(row.status);
-      const url = new URL(row.href!, target);
+      let url: URL;
+      try { url = new URL(row.href!, target); }
+      catch { throw malformed(); }
       const pathname = canonicalPath(url);
       if (url.origin !== target.origin || url.username || url.password || url.search || url.hash) throw malformed();
       const props = row.properties.filter(p => p.status >= 200 && p.status < 300);
@@ -499,62 +577,73 @@ async function proveProbeObject(client: WebDavClient, kind: 'txt' | 'bin', canCl
     ? new TextEncoder().encode(`Vault WebDAV test ${label} ${crypto.randomUUID()}\n`)
     : crypto.getRandomValues(new Uint8Array(32));
   const a = payload('A'), b = payload('B');
-  const failure = (reason: string) => new Error(`网盘未通过条件写验证。${reason}密码库目录仍只读。`);
-  const duplicate = () => failure('网盘允许重复创建已有测试文件，可能覆盖其他设备的写入。请使用支持条件写入的 WebDAV。');
-  const readBack = async (stage: string) => {
-    try { return await client.get(name, 64); }
+  const failure = (reason: string, code: DavDiagnosticCode = 'write_unverified', phase: DavProbePhase = 'readback') => {
+    client.withProbe(phase, 'put').noteProbeFailure(code);
+    return new DavProbeFailure(code, `网盘未通过条件写验证。${reason}密码库目录仍只读。`);
+  };
+  const duplicate = (phase: DavProbePhase = 'exclusive_create') =>
+    failure('网盘未能证明同名测试文件受到保护。请使用支持条件写入的 WebDAV。', 'exclusive_create_ignored', phase);
+  const readBack = async (stage: string, phase: DavProbePhase = 'readback') => {
+    try { return await client.withProbe(phase, 'put').get(name, 64); }
     catch (error) {
-      if (error instanceof WebDavReadError) throw failure(`${stage}失败。${error.message}`);
+      if (error instanceof WebDavReadError) throw failure(`${stage}失败。${error.message}`, error.diagnosticCode, phase);
       throw error;
     }
   };
-  const readProbe = async (stage: string, expected: Uint8Array) => {
-    const object = await readBack(stage);
-    if (!object || object === 'unchanged') throw failure(`${stage}未取得测试文件。`);
+  const readProbe = async (stage: string, expected: Uint8Array, phase: DavProbePhase = 'readback') => {
+    const object = await readBack(stage, phase);
+    if (!object || object === 'unchanged') throw failure(`${stage}未取得测试文件。`, undefined, phase);
     if (object.bytes.length !== expected.length)
-      throw failure(`${stage}应有 ${expected.length} 字节，实际收到 ${object.bytes.length} 字节。`);
-    if (!sameBytes(object.bytes, expected)) throw failure(`${stage}的内容与写入内容不符。`);
-    if (!object.etag) throw failure(`${stage}缺少强版本标签（ETag）。`);
+      throw failure(`${stage}应有 ${expected.length} 字节，实际收到 ${object.bytes.length} 字节。`,
+        object.bytes.length === 0 ? 'body_empty' : 'body_mismatch', phase);
+    if (!sameBytes(object.bytes, expected)) throw failure(`${stage}的内容与写入内容不符。`, 'body_mismatch', phase);
+    if (!object.etag) throw failure(`${stage}缺少强版本标签（ETag）。`, object.etagKind === 'weak' ? 'etag_weak' : 'etag_missing', phase);
     return object.etag;
   };
   const removeAndVerify = async (etag: string) => {
-    if (!await client.delete(name, etag)) throw failure('网盘拒绝用当前版本标签删除测试文件。');
-    if (await readBack('删除后复查') !== undefined) throw failure('删除后复查仍能读到测试文件。');
+    if (!await client.withProbe('cleanup', 'put').delete(name, etag)) throw failure('网盘拒绝用当前版本标签删除测试文件。', undefined, 'cleanup');
+    if (await readBack('删除后复查', 'cleanup') !== undefined) throw failure('删除后复查仍能读到测试文件。', undefined, 'cleanup');
   };
   let created = false;
   try {
-    if (inVault && await readBack('检查测试文件名') !== undefined) throw failure('网盘报告同名测试文件已存在。');
-    created = await client.put(name, a, { absent: true });
-    if (!created) throw failure('网盘报告同名测试文件已存在。');
+    if (inVault && await readBack('检查测试文件名', 'target') !== undefined)
+      throw failure('网盘报告同名测试文件已存在。', undefined, 'target');
+    created = await client.withProbe('target', 'put').put(name, a, { absent: true });
+    if (!created) throw failure('网盘报告同名测试文件已存在。', undefined, 'target');
     const firstTag = await readProbe(kind === 'txt' ? '文本首次读回' : '首次读回', a);
     try {
-      if (await client.put(name, b, { absent: true })) throw duplicate();
+      if (await client.withProbe('exclusive_create', 'put').put(name, b, { absent: true })) throw duplicate();
     } catch (error) {
       if (kind === 'txt' && error instanceof WebDavHttpError && error.status >= 200 && error.status < 300) throw duplicate();
       throw error;
     }
     if (kind === 'txt') {
-      const original = await readBack('重复创建后读回');
-      if (!original || original === 'unchanged' || original.etag !== firstTag || !sameBytes(original.bytes, a)) throw duplicate();
+      const original = await readBack('重复创建后读回', 'unchanged');
+      if (!original || original === 'unchanged' || original.etag !== firstTag || !sameBytes(original.bytes, a)) throw duplicate('unchanged');
       await removeAndVerify(firstTag);
     } else {
       const wrongTag = `"never-${nonce}"`;
-      if (await client.put(name, b, { match: wrongTag })) throw failure('网盘允许用错误版本标签覆盖测试文件。');
-      if (await client.delete(name, wrongTag)) throw failure('网盘允许用错误版本标签删除测试文件。');
-      if (await readProbe('错误标签检查后读回', a) !== firstTag) throw failure('网盘拒绝错误版本标签后，测试文件的版本仍发生了变化。');
-      if (!await client.put(name, b, { match: firstTag })) throw failure('网盘拒绝用当前版本标签更新测试文件。');
-      const secondTag = await readProbe('更新后读回', b);
-      if (secondTag === firstTag) throw failure('更新后读回的版本标签仍和更新前相同。');
-      if (await client.put(name, a, { match: firstTag })) throw failure('网盘允许用过期版本标签覆盖测试文件。');
-      if (await client.delete(name, firstTag)) throw failure('网盘允许用过期版本标签删除测试文件。');
-      if (await readProbe('过期标签检查后读回', b) !== secondTag) throw failure('网盘拒绝过期版本标签后，测试文件的版本仍发生了变化。');
+      const wrong = client.withProbe('wrong_tag', 'put');
+      if (await wrong.put(name, b, { match: wrongTag })) throw failure('网盘允许用错误版本标签覆盖测试文件。', undefined, 'wrong_tag');
+      if (await wrong.delete(name, wrongTag)) throw failure('网盘允许用错误版本标签删除测试文件。', undefined, 'wrong_tag');
+      if (await readProbe('错误标签检查后读回', a, 'wrong_tag') !== firstTag)
+        throw failure('网盘拒绝错误版本标签后，测试文件的版本仍发生了变化。', undefined, 'wrong_tag');
+      const current = client.withProbe('current_tag', 'put');
+      if (!await current.put(name, b, { match: firstTag })) throw failure('网盘拒绝用当前版本标签更新测试文件。', undefined, 'current_tag');
+      const secondTag = await readProbe('更新后读回', b, 'current_tag');
+      if (secondTag === firstTag) throw failure('更新后读回的版本标签仍和更新前相同。', undefined, 'current_tag');
+      const stale = client.withProbe('stale_tag', 'put');
+      if (await stale.put(name, a, { match: firstTag })) throw failure('网盘允许用过期版本标签覆盖测试文件。', undefined, 'stale_tag');
+      if (await stale.delete(name, firstTag)) throw failure('网盘允许用过期版本标签删除测试文件。', undefined, 'stale_tag');
+      if (await readProbe('过期标签检查后读回', b, 'stale_tag') !== secondTag)
+        throw failure('网盘拒绝过期版本标签后，测试文件的版本仍发生了变化。', undefined, 'stale_tag');
       await removeAndVerify(secondTag);
     }
     created = false;
   } finally {
     if (created && canCleanUp()) {
       try {
-        const own = await client.get(name, 64);
+        const own = await client.withProbe('cleanup', 'put').get(name, 64);
         if (own && own !== 'unchanged' && own.etag && (sameBytes(own.bytes, a) || sameBytes(own.bytes, b))) {
           if (kind === 'txt' || inVault) await removeAndVerify(own.etag);
           else await client.delete(name, own.etag);
@@ -565,16 +654,19 @@ async function proveProbeObject(client: WebDavClient, kind: 'txt' | 'bin', canCl
 }
 
 export async function probeWebDav(config: WebDavConfig, context: DavContext, request = fetch, now = Date.now): Promise<DavProbe> {
-  const listed = await new WebDavClient(config, context, request, now).list();
+  const listed = await new WebDavClient(config, context, request, now).withProbe('connection').list();
   if (!listed) return { kind: 'missing', offsetSeconds: null, writeAllowed: false };
   const { offsetSeconds } = listed;
   const entries = listed.entries.filter(entry => entry.collection || !davPackProbeName.test(entry.name));
   if (entries.length === 3 && entries.some(entry => entry.name === DAV_PACK_ROOT && !entry.collection) &&
-    ['versions', 'packages'].every(name => entries.some(entry => entry.name === name && entry.collection)))
+    ['versions', 'packages'].every(name => entries.some(entry => entry.name === name && entry.collection))) {
+    context.diagnostic?.setProtocol('pack');
     return { kind: 'existing', format: 'pack', offsetSeconds, writeAllowed: false };
+  }
   const head = entries.some(entry => entry.name === 'head.bin' && !entry.collection);
   const snap = entries.some(entry => /^snap_[A-Za-z0-9_-]{1,128}\.bin$/.test(entry.name) && !entry.collection);
   const wal = entries.some(entry => entry.name === 'wal' && entry.collection);
   const kind = head && snap && wal ? 'existing' : entries.length ? 'incomplete' : 'empty';
+  if (kind === 'existing') context.diagnostic?.setProtocol('legacy');
   return { kind, offsetSeconds, writeAllowed: false };
 }

@@ -31,13 +31,13 @@ describe('WebDAV file download', () => {
     } }));
     await expect(client.get('head.bin', 64)).resolves.toEqual({ bytes: file, etag: '"compressed"' });
   });
-  it('identifies a Koofr short download with its support request ID', async () => {
+  it('classifies a Koofr short download without disclosing a valid support request ID', async () => {
     const requestId = '0a1bcdef-1234-4321-8899-0123456789ab';
     const request = async () => new Response(null, { headers: { 'Content-Length': '32', 'X-Request-ID': requestId } });
     const client = new WebDavClient(webDavConfig(input), {}, request);
-    await expect(client.get('head.bin', 64)).rejects.toThrow(
-      new RegExp(`32 字节.*0 字节.*Koofr.*文件类型.*${requestId}`),
-    );
+    const failure: unknown = await client.get('head.bin', 64).catch(error => error);
+    expect(failure).toMatchObject({ message: expect.stringMatching(/32 字节.*0 字节/), diagnosticCode: 'body_empty' });
+    expect((failure as Error).message).not.toContain(requestId);
   });
   it.each([
     ['https://other.example/dav/', 'x-private-diagnostic'],
@@ -49,7 +49,7 @@ describe('WebDAV file download', () => {
     const failure = await client.get('head.bin', 64).then(() => '', (error: Error) => error.message);
     expect(failure).toContain('实际收到 0 字节');
     expect(failure).not.toContain(identifier);
-    expect(failure.includes('Koofr')).toBe(url.startsWith('https://app.koofr.net/'));
+    expect(failure).not.toContain(url);
   });
 });
 

@@ -397,6 +397,79 @@ async function verifyEditDuringSync(dav, edge, helium) {
   return { running, waiting };
 }
 
+async function observeHistoryLock(view) {
+  const started = performance.now();
+  const timeline = [];
+  const mark = event => timeline.push({ event, ms: Math.round(performance.now() - started) });
+  const pageTrace = stop => view.evaluate(async stop => {
+    if (stop) {
+      const finish = globalThis.__vaultPackLockTrace;
+      delete globalThis.__vaultPackLockTrace;
+      return finish ? finish() : null;
+    }
+    const origin = performance.now(), wall = Date.now();
+    const elapsed = () => Math.round(performance.now() - origin);
+    const idleState = state => ['active', 'idle', 'locked'].includes(state) ? state : 'unknown';
+    const events = [];
+    let truncated = false;
+    const record = (event, details) => {
+      if (events.length === 32) { events.shift(); truncated = true; }
+      events.push({ event, ms: elapsed(), ...details });
+    };
+    const sample = async () => {
+      const [idle, alarm] = await Promise.allSettled([chrome.idle.queryState(60), chrome.alarms.get('vault-lock')]);
+      const now = Date.now(), ms = elapsed();
+      const scheduled = alarm.status === 'fulfilled' ? alarm.value?.scheduledTime : undefined;
+      return { ms, idle: idleState(idle.value), alarm: alarm.status === 'rejected' ? 'unknown' : scheduled ? 'scheduled' : 'absent',
+        ...(Number.isFinite(scheduled) ? { alarmDueInMs: Math.round(scheduled - now) } : {}), clockDriftMs: now - wall - ms };
+    };
+    const onIdle = state => record('idle-state', { state: idleState(state) });
+    const onAlarm = alarm => {
+      if (alarm.name === 'vault-lock') record('lock-alarm', { lateByMs: Math.round(Date.now() - alarm.scheduledTime) });
+    };
+    const onMessage = message => {
+      if (message?.target === 'vault-event' && message.type === 'locked') record('vault-locked');
+    };
+    chrome.idle.onStateChanged.addListener(onIdle);
+    chrome.alarms.onAlarm.addListener(onAlarm);
+    chrome.runtime.onMessage.addListener(onMessage);
+    const before = await sample();
+    globalThis.__vaultPackLockTrace = async () => {
+      chrome.idle.onStateChanged.removeListener(onIdle);
+      chrome.alarms.onAlarm.removeListener(onAlarm);
+      chrome.runtime.onMessage.removeListener(onMessage);
+      return { before, after: await sample(), events, truncated };
+    };
+    return true;
+  }, stop);
+
+  const scriptURL = new URL('/background.js', view.url()).href;
+  let cdp, workerState;
+  try {
+    cdp = await view.context().newCDPSession(view);
+    cdp.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
+      const state = versions.find(version => version.scriptURL === scriptURL)?.runningStatus;
+      if (state === workerState || !['starting', 'running', 'stopping', 'stopped'].includes(state)) return;
+      workerState = state;
+      mark(`worker-${state}`);
+    });
+    await cdp.send('ServiceWorker.enable');
+  } catch { /* A missing observer is visible in the trace. */ }
+
+  mark('page-observer-start');
+  const pageInstalled = await pageTrace(false).catch(() => false);
+  mark('page-observer-ready');
+  return { mark, async finish(outcome) {
+    mark('history-window-finished');
+    await cdp?.detach().catch(() => undefined);
+    const page = pageInstalled ? await pageTrace(true).catch(() => null) : null;
+    const output = path.resolve(process.env.VAULT_TEST_OUTPUT || 'test-results');
+    await fs.mkdir(output, { recursive: true });
+    const report = { outcome, workerObserved: workerState !== undefined, timeline, pageObserved: page !== null, ...(page && { page }) };
+    await fs.writeFile(path.join(output, 'pack-lock-history-trace.json'), JSON.stringify(report, null, 2) + '\n', 'utf8');
+  } };
+}
+
 async function verifyLockAndHistory(dav, edge, helium) {
   const beforeLock = records(dav).length;
   const lockedEdit = 'Saved in the queue before lock';
@@ -409,26 +482,46 @@ async function verifyLockAndHistory(dav, edge, helium) {
   assert.equal((await edge.send({ type: 'unlock', password: master })).unlocked, true);
   await expect.poll(() => records(dav).length, { timeout: 15000 }).toBe(beforeLock + 1);
   await sync(helium);
-  assert((await titles(helium)).includes(lockedEdit));
+  const trace = process.env.VAULT_PACK_LOCK_TRACE === '1' ? await observeHistoryLock(helium.view) : undefined;
+  let pulling = false, outcome = 'history-check-failed';
+  try {
+    trace?.mark('helium-list-start');
+    assert((await titles(helium)).includes(lockedEdit));
+    trace?.mark('helium-list-finished');
 
-  const id = (await items(edge)).find(item => item.title === hotpTitle).id;
-  const [older] = await edge.send({ type: 'webdav-history' });
-  assert.deepEqual(await edge.send({ type: 'next-hotp', id }), { kind: 'hotp', counter: '0', value: '755224' });
-  assert.equal((await sync(edge)).pending, false);
-  const history = await edge.send({ type: 'webdav-history' });
-  assert.equal(history.length, 5);
-  assert(history[0].current && history[0].id !== older.id);
-  const preview = await edge.send({ type: 'webdav-history-preview', id: older.id });
-  assert(!preview.blocked && !preview.readOnly);
-  const beforeRestore = records(dav).length;
-  await edge.send({ type: 'webdav-history-restore', id: older.id, stamp: preview.stamp, destination: 'remote',
-    proof: { method: 'master', secret: master } });
-  assert.equal(records(dav).length, beforeRestore + 1);
-  await sync(helium);
-  assert.deepEqual(await helium.send({ type: 'next-hotp', id }), { kind: 'hotp', counter: '1', value: '287082' });
-  assert.equal((await sync(helium)).pending, false);
-  assert.equal((await sync(edge)).pending, false);
-  return history.length;
+    const id = (await items(edge)).find(item => item.title === hotpTitle).id;
+    const [older] = await edge.send({ type: 'webdav-history' });
+    assert.deepEqual(await edge.send({ type: 'next-hotp', id }), { kind: 'hotp', counter: '0', value: '755224' });
+    assert.equal((await sync(edge)).pending, false);
+    const history = await edge.send({ type: 'webdav-history' });
+    assert.equal(history.length, 5);
+    assert(history[0].current && history[0].id !== older.id);
+    const preview = await edge.send({ type: 'webdav-history-preview', id: older.id });
+    assert(!preview.blocked && !preview.readOnly);
+    const beforeRestore = records(dav).length;
+    await edge.send({ type: 'webdav-history-restore', id: older.id, stamp: preview.stamp, destination: 'remote',
+      proof: { method: 'master', secret: master } });
+    assert.equal(records(dav).length, beforeRestore + 1);
+    trace?.mark('edge-restore-published');
+    trace?.mark('helium-pull-start');
+    pulling = true;
+    const pull = await sync(helium);
+    pulling = false;
+    trace?.mark(pull.kind === 'locked' ? 'helium-pull-replied-locked' : 'helium-pull-finished');
+    assert.deepEqual(await helium.send({ type: 'next-hotp', id }), { kind: 'hotp', counter: '1', value: '287082' });
+    assert.equal((await sync(helium)).pending, false);
+    assert.equal((await sync(edge)).pending, false);
+    outcome = 'passed';
+    return history.length;
+  } catch (error) {
+    if (pulling && error?.message?.includes('密码库已锁定，已停止 WebDAV 请求。')) outcome = 'helium-request-aborted-by-lock';
+    throw error;
+  } finally {
+    if (trace) await trace.finish(outcome).catch(() => {
+      console.error('Could not write the whole-pack history lock trace');
+      process.exitCode = 1;
+    });
+  }
 }
 
 async function verifySafety(dav, edge) {
@@ -514,7 +607,16 @@ async function run() {
     await edge.send({ type: 'set-equivalent-domains', groups: domainGroups });
     const helium = await openBrowser('helium', resources);
     dav.state.failRootPut = true;
-    await assert.rejects(helium.send({ type: 'webdav-create', input: dav.config, masterPassword: master }), /503/);
+    const rejectedRoot = await helium.view.evaluate(input => chrome.runtime.sendMessage({
+      target: 'vault', type: 'webdav-create', ...input,
+    }), { input: dav.config, masterPassword: master });
+    assert.equal(rejectedRoot?.ok, false);
+    assert.match(rejectedRoot.error, /查看技术详情后重试/);
+    assert.equal(rejectedRoot.davDiagnostic?.code, 'http_error');
+    assert(rejectedRoot.davDiagnostic.steps.some(step =>
+      step.phase === 'publish' && step.method === 'PUT' && step.writeMethod === 'put' && step.status === 503),
+    'The report identifies the failed publication request');
+    assert.equal(dav.state.rootAttempts.length, 1);
     assert(!dav.objects.has(`${root}pack-root.txt`));
     assert.equal((await helium.send({ type: 'status' })).configured, false);
     const beginCreate = dav.transfers.length;

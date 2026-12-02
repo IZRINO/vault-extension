@@ -9,13 +9,14 @@ import { SITE_FLAG_KEYS, validSiteFlags } from './autofill-settings';
 import type { CaptureTarget, FillCandidate, FillKind, FillPayload } from './autofill-messages';
 import { planMigration, type MigrationBatch } from './migration';
 import { AUTH_BACKUP_FORMATS, MAX_AUTH_BACKUP_BYTES, MAX_MIGRATION_BYTES, PORTABLE_FORMATS, STALE_EDIT, type AuthBackupPreview, type MigrationExport, type MigrationPreview } from './vault-messages';
-import type { QrScan } from './vault-messages';
+import type { QrScan, SyncRestoreResult } from './vault-messages';
 import { clearDavWriteProof, DavRequestGate, davClockOffset, davIndicator, davPauseRecovery, davStatus, observeDavClock, openSavedDav, readDavClock, readDavProgress,
   refreshDavBadge, requireDavHealthy, saveDavConnection, saveDavProgress, savedDavTarget, setDavCompensation,
   summarizeSavedDav, testDav, type DavProgressUpdate, type DavTarget } from './sync/connection';
 import { adoptDevice, nextJournalVersion, type JournalClock } from './sync/journal-device';
 import { endpointFingerprint, HEAD_LIMIT, packSyncFrames, readRemoteVault, type RemoteHeadInfo, type ReplayOutput } from './sync/bootstrap';
 import { proveLegacyWritesInVault, WebDavClient, webDavConfig, type DavContext, type DavProbe, type WebDavConfig } from './sync/webdav';
+import { DavProbeFailure, type DavDiagnosticTrace } from './sync/dav-diagnostics';
 import { requireRemoteHistory, runDavSync, type SyncResult } from './sync/run';
 import { deviceProfile } from './sync/device-profile';
 import { listHistory, prepareRestore, restoreHistory, restoreHistoryLocally } from './sync/history';
@@ -151,12 +152,12 @@ export class VaultController {
     return !!this.files && !this.files.remoteKeyUpdate && this.engine?.is_unlocked() === false;
   }
 
-  handle(message: VaultMessage): Promise<unknown> {
+  handle(message: VaultMessage, diagnostic?: DavDiagnosticTrace): Promise<unknown> {
     if (message.type === 'lock') return this.lock();
     if (message.type === 'webdav-indicator') return davIndicator(this.davRunning,
       this.locking ? false : this.session && this.settings ? !sessionExpired(this.session, this.settings) : undefined);
     if (message.type === 'webdav-sync' || message.type === 'webdav-scheduled') return this.handleDavSync(message);
-    return this.enqueue(check => this.dispatch(message, check));
+    return this.enqueue(check => this.dispatch(message, check, undefined, diagnostic));
   }
 
   commitCapturedLogin(message: Extract<VaultMessage, { type: 'autofill-save' }>, confirmSource: () => Promise<void>) {
@@ -612,7 +613,7 @@ export class VaultController {
     } finally { result?.free(); }
   }
 
-  private async createLinkedVault(message: Extract<VaultMessage, { type: 'webdav-create' }>, check: () => void) {
+  private async createLinkedVault(message: Extract<VaultMessage, { type: 'webdav-create' }>, check: () => void, diagnostic?: DavDiagnosticTrace) {
     if (message.deviceName != null && (typeof message.deviceName !== 'string' || new TextEncoder().encode(message.deviceName).length > 240))
       throw new Error('请填写有效的设备名称。');
     if (this.files) {
@@ -629,7 +630,7 @@ export class VaultController {
     let session: store.SessionState | undefined;
     let material: Uint8Array<ArrayBuffer> | undefined;
     try {
-      const transport = new PackTransport(config, this.davRequests.context(config, { check, signal: this.davAbort.signal }));
+      const transport = new PackTransport(config, this.davRequests.context(config, { check, signal: this.davAbort.signal, diagnostic }));
       const endpoint = await endpointFingerprint(config.url);
       const localRules = existing ? await this.readAutofillSettings(check) : emptySiteRules();
       const sourceStamp = existing && `${await digestHex(new Uint8Array(existing.head))}:${await digestHex(new Uint8Array(existing.snap))}`;
@@ -1261,6 +1262,7 @@ export class VaultController {
       if (anchor.pack) {
         const check = context.check;
         const material = await packMaterial(session);
+        let restoredLocally = false;
         try {
           const transport = new PackTransport(config, context);
           const prepared = await wholeHistory(transport, material, anchor, session, files, config.writeVerified === true, check,
@@ -1278,6 +1280,7 @@ export class VaultController {
           this.packRevision++;
           await this.markDavPending(files.vaultId, check);
           await this.commitWholePack(next, restored, check);
+          restoredLocally = true;
           if (!readOnly) {
             const target = await savedDavTarget(files.vaultId);
             const prior = target && await readDavProgress(target);
@@ -1286,7 +1289,7 @@ export class VaultController {
               commit: (updated, current, verified) => this.commitWholePack(updated, current, check, verified && { target, linked: true,
                 ...davResultProgress(verified, { writable: true, observedData: true, writableSyncAt: prior?.writableSyncAt }) }) });
             if (result.kind === 'confirm-deletion' || result.kind === 'deferred' || result.kind === 'key-update' || result.kind === 'empty')
-              throw new Error('历史已恢复到本机，待网盘同步。请在设置中查看同步状态。');
+              return { kind: 'local-saved-pending' } satisfies SyncRestoreResult;
           }
           return view.count;
         } catch (error) {
@@ -1294,6 +1297,7 @@ export class VaultController {
             await context.revokeWriting();
             notifyDavPending();
           }
+          if (restoredLocally) return { kind: 'local-saved-pending' } satisfies SyncRestoreResult;
           throw error;
         } finally { material.fill(0); }
       }
@@ -1366,18 +1370,19 @@ export class VaultController {
     return this.syncDevices({ type: 'webdav-devices' }, check);
   }
 
-  private async enableDavWriting(message: Extract<VaultMessage, { type: 'webdav-enable-write' }>, check: () => void) {
+  private async enableDavWriting(message: Extract<VaultMessage, { type: 'webdav-enable-write' }>, check: () => void, diagnostic?: DavDiagnosticTrace) {
     const { session, files } = this;
     if (!files || !session || !this.engine?.is_unlocked()) throw new Error('请先解锁密码库。');
     const anchor = await store.loadRemoteAnchor(files.vaultId);
     if (!anchor) throw new Error('先验证并连接远端密码库。');
+    diagnostic?.setProtocol(anchor.pack ? 'pack' : 'legacy');
     await this.verifyMaster({ method: 'master', secret: message.masterPassword }, check);
     await requireDavHealthy();
     check();
     const config = await openSavedDav(session, files.vaultId, anchor.pack ? 'pack' : 'legacy');
     try {
       if (anchor.endpoint !== await endpointFingerprint(config.url)) throw new Error('连接地址与已验证的库不同。');
-      const context = this.davRequests.context(config, { check, signal: this.davAbort.signal });
+      const context = this.davRequests.context(config, { check, signal: this.davAbort.signal, diagnostic });
       if (anchor.pack) this.packRevision++;
       clearDavWriteProof(config);
       await saveDavConnection(config, session, files.vaultId, undefined, check);
@@ -1402,8 +1407,11 @@ export class VaultController {
           return;
         } finally { material.fill(0); }
       }
-      const head = await new WebDavClient(config, context).get('head.bin', HEAD_LIMIT);
-      if (!head || head === 'unchanged' || !head.etag) throw new Error('网盘未提供可验证的版本。密码库仍只读。');
+      const head = await new WebDavClient(config, context).withProbe('readback', 'put').get('head.bin', HEAD_LIMIT);
+      if (!head || head === 'unchanged' || !head.etag) {
+        const code = !head || head === 'unchanged' ? 'write_unverified' : head.etagKind === 'weak' ? 'etag_weak' : 'etag_missing';
+        throw new DavProbeFailure(code, '网盘未提供可验证的版本。密码库仍只读。');
+      }
       const checked = await derive<RemoteHeadInfo>('sync:authenticate-head', [head.bytes, session.key, session.wrap]);
       if (checked.keyEpoch !== files.keyEpoch) throw new Error('请先用新主密码验证远端库。');
       await proveLegacyWritesInVault(config, context);
@@ -1418,7 +1426,8 @@ export class VaultController {
     } finally { config.password = ''; config.username = ''; }
   }
 
-  private async dispatch(message: VaultMessage, check: () => void, confirmPageSource?: () => Promise<void>): Promise<unknown> {
+  private async dispatch(message: VaultMessage, check: () => void, confirmPageSource?: () => Promise<void>,
+    diagnostic?: DavDiagnosticTrace): Promise<unknown> {
     const core = this.core!;
     const engine = this.engine!;
     const settings = this.settings!;
@@ -1430,7 +1439,7 @@ export class VaultController {
     }
     if (message.type === 'webdav-update-key') return this.remoteKeyUpdate(message.password, check);
     if (message.type === 'webdav-status') return this.davConnectionStatus(check);
-    if (message.type === 'webdav-create') return this.createLinkedVault(message, check);
+    if (message.type === 'webdav-create') return this.createLinkedVault(message, check, diagnostic);
     if (message.type === 'webdav-join' || message.type === 'webdav-merge') return this.joinRemoteVault(message, check);
     if (message.type === 'webdav-site-rules' || message.type === 'webdav-site-rules-choice') {
       if (!this.session || !this.files || !engine.is_unlocked()) throw new Error('请先解锁密码库。');
@@ -1480,7 +1489,7 @@ export class VaultController {
       this.packRevision++;
       return;
     }
-    if (message.type === 'webdav-enable-write') return this.enableDavWriting(message, check);
+    if (message.type === 'webdav-enable-write') return this.enableDavWriting(message, check, diagnostic);
     if (message.type === 'webdav-test') {
       if (this.files && (!engine.is_unlocked() || !this.session)) throw new Error('请先解锁密码库，再测试网盘连接。');
       const operation = this.davAbort.signal;
@@ -1527,7 +1536,7 @@ export class VaultController {
           return canResume;
         } : undefined;
         const { probe, resumed } = await testDav(message.input, message.remember === true, this.session, this.files?.vaultId,
-          { check, signal: operation }, this.davRequests, anchor ? anchor.endpoint : undefined, inspect);
+          { check, signal: operation, diagnostic }, this.davRequests, anchor ? anchor.endpoint : undefined, inspect);
         if (message.remember && (probe.kind === 'empty' || probe.kind === 'existing' || resumed)) {
           await this.reflectDavProgress(check, { ...(linked !== undefined && { linked }), writable: false });
           this.notifyDavIndicator();

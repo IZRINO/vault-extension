@@ -47,9 +47,10 @@ async function waitForBuiltInFilters(context, name) {
   } finally { await cdp.detach(); }
 }
 // Toolbar Popups and the built-in filter background page are not exposed as Playwright Pages.
-async function callBrowserTarget(cdp, targetId, method, params = {}) {
+async function callBrowserTarget(cdp, targetId, method, params = {}, timeoutMs = 4000) {
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: false });
-  let listener, timer;
+  let listener, detached, timer;
+  let acknowledged = false;
   try {
     const result = new Promise((resolve, reject) => {
       listener = event => {
@@ -60,19 +61,26 @@ async function callBrowserTarget(cdp, targetId, method, params = {}) {
         if (error) reject(new Error(`Could not call ${method} on the browser target: ${error}`));
         else resolve(message.result);
       };
+      detached = event => {
+        if (event.sessionId === sessionId)
+          reject(new Error(`Browser target session detached before ${method} returned (command acknowledged: ${acknowledged})`));
+      };
       cdp.on('Target.receivedMessageFromTarget', listener);
-      timer = setTimeout(() => reject(new BrowserTargetTimeout('Browser target did not respond')), 4000);
+      cdp.on('Target.detachedFromTarget', detached);
+      timer = setTimeout(() => reject(new BrowserTargetTimeout(
+        `Browser target did not respond to ${method} (command acknowledged: ${acknowledged})`)), timeoutMs);
     });
     const [, value] = await Promise.all([
       cdp.send('Target.sendMessageToTarget', {
         sessionId, message: JSON.stringify({ id: 1, method, params }),
-      }),
+      }).then(() => { acknowledged = true; }),
       result,
     ]);
     return value;
   } finally {
     clearTimeout(timer);
     if (listener) cdp.off('Target.receivedMessageFromTarget', listener);
+    if (detached) cdp.off('Target.detachedFromTarget', detached);
     await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => undefined);
   }
 }
@@ -82,4 +90,5 @@ async function evaluateBrowserTarget(cdp, targetId, expression) {
   return result.value;
 }
 
-module.exports = { extensionBuildHash, waitForBuiltInFilters, waitForSetupTab, callBrowserTarget, evaluateNativePopup: evaluateBrowserTarget };
+module.exports = { BrowserTargetTimeout, extensionBuildHash, waitForBuiltInFilters, waitForSetupTab,
+  callBrowserTarget, evaluateNativePopup: evaluateBrowserTarget };

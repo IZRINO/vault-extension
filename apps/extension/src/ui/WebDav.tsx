@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { ChevronRight, RotateCw } from 'lucide-react';
 import { SITE_FLAG_KEYS, type SiteFlags } from '../autofill-settings';
 import type { DavConnectionStatus } from '../sync/connection';
+import { davDiagnosticMessage, formatDavDiagnostic, type DavDiagnosticReport } from '../sync/dav-diagnostics';
 import { deviceProfile } from '../sync/device-profile';
 import type { SyncResult } from '../sync/run';
 import type { DavProbe, WebDavEditInput, WebDavInput } from '../sync/webdav';
@@ -14,9 +15,12 @@ import { SyncHistory } from './SyncHistory';
 import { SyncDevices } from './SyncDevices';
 
 type ConnectionProbe = DavProbe & { createPending?: true };
+type DavAction = 'test' | 'create' | 'verify' | 'sync' | 'other';
+type ReportDiagnostic = (report: DavDiagnosticReport) => void;
+
 const probeText: Record<DavProbe['kind'], string> = {
-  empty: '已连接，目标目录为空。只读测试未创建任何文件。',
-  existing: '找到已有密码库。连接测试没有下载或更改凭证。',
+  empty: '已连接，目标目录为空。建库前还需验证写入。',
+  existing: '找到已有密码库。连接测试已完成。',
   incomplete: '目录非空，但没有找到完整的密码库。请核对目录或检查远端文件。',
   missing: '目标目录还不存在。确认建库时会创建目录并在其中验证写入。',
 };
@@ -60,8 +64,10 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
   const [confirmHttp, setConfirmHttp] = useState(false);
   const [status, setStatus] = useState<DavConnectionStatus>();
   const [result, setResult] = useState<ConnectionProbe>();
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<DavAction>();
   const [error, setError] = useState('');
+  const [diagnostic, setDiagnostic] = useState<{ report: DavDiagnosticReport; revision: number }>();
+  const [copyState, setCopyState] = useState<'copying' | 'copied' | 'failed'>();
   const [method, setMethod] = useState<'master' | 'recovery'>('master');
   const [secret, setSecret] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -83,14 +89,30 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
   const editHeading = useRef<HTMLHeadingElement>(null);
   const writeTrigger = useRef<HTMLButtonElement>(null);
   const writeHeading = useRef<HTMLHeadingElement>(null);
+  const historyTrigger = useRef<HTMLButtonElement>(null);
+  const restoreHistoryFocus = useRef(false);
   const rulesHeading = useRef<HTMLHeadingElement>(null);
+  const probeFeedback = useRef<HTMLParagraphElement>(null);
   const deletionNotice = useRef<HTMLParagraphElement>(null);
+  const diagnosticFeedback = useRef<HTMLDivElement>(null);
+  const diagnosticRevision = useRef(0);
   const rulesHeadingId = useId();
   const editId = useId();
   const writeId = useId();
+  const busy = operation !== undefined;
+  const diagnosticText = diagnostic ? formatDavDiagnostic(diagnostic.report) : '';
   const input: WebDavInput = { provider, base, folder, username, password, confirmHttp };
   useEffect(() => { if (initialSyncResult) setSyncResult(initialSyncResult); }, [initialSyncResult]);
   useEffect(() => { if (syncResult?.kind === 'confirm-deletion') deletionNotice.current?.focus(); }, [syncResult]);
+  useEffect(() => { if (result) probeFeedback.current?.focus(); }, [result]);
+  useEffect(() => { if (!busy && diagnostic && error) diagnosticFeedback.current?.focus(); }, [busy, diagnostic, error]);
+  useEffect(() => {
+    if (readingHistory || !restoreHistoryFocus.current) return;
+    restoreHistoryFocus.current = false;
+    const trigger = historyTrigger.current;
+    if (trigger && !trigger.disabled) trigger.focus();
+    else summaryHeading.current?.focus();
+  }, [readingHistory]);
   useEffect(() => {
     let live = true, revision = 0;
     const update = () => {
@@ -145,7 +167,15 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
     void deviceProfile().then(({ suggestedName }) => { if (live) setDeviceName(value => value ?? suggestedName); }).catch(() => undefined);
     return () => { live = false; };
   }, [result?.kind, resumingGenesis]);
-  function clearResult() { setResult(undefined); setJoinReview(undefined); setLocalMaster(''); setError(''); setSecret(''); setConfirm(''); }
+  function clearDiagnostic() {
+    setDiagnostic(undefined);
+    setCopyState(undefined);
+    return ++diagnosticRevision.current;
+  }
+  function clearResult(resetDiagnostic = true) {
+    setResult(undefined); setJoinReview(undefined); setLocalMaster(''); setError(''); setSecret(''); setConfirm('');
+    if (resetDiagnostic) clearDiagnostic();
+  }
   const hasSaved = !onboarding && status?.saved === true;
   const editingSaved = hasSaved && editConnection;
   const recovery = status?.paused && status.saved && (status.pauseRecovery ?? 'credentials');
@@ -162,41 +192,63 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
     setEditConnection(false); setPassword(''); clearResult(); editTrigger.current?.focus();
   }
   function beginWriteVerification() {
-    setSecret(''); setVerifyWrites(true); setSyncResult(undefined);
+    setSecret(''); setError(''); clearDiagnostic(); setVerifyWrites(true); setSyncResult(undefined);
   }
   function cancelWriteVerification() {
-    setSecret(''); setError(''); setVerifyWrites(false); writeTrigger.current?.focus();
+    setSecret(''); setError(''); clearDiagnostic(); setVerifyWrites(false); writeTrigger.current?.focus();
   }
-  async function run(action: () => Promise<void>) {
-    setBusy(true); setError('');
-    try { await action(); }
-    catch (e) {
-      setError(errorText(e));
-      await request<DavConnectionStatus>({ type: 'webdav-status' }).then(setStatus).catch(() => undefined);
-    } finally { setBusy(false); }
-  }
-  const test = (mode: 'entered' | 'saved' | 'recover') => run(async () => {
-    clearResult();
-    const entered: WebDavEditInput = { ...input,
-      ...(editingSaved && !replaceDirectory && { retainDirectory: true }),
-      ...(editingSaved && !replaceUsername && { retainUsername: true }),
-    };
-    const candidate: WebDavEditInput | undefined = mode === 'saved' ? undefined : mode === 'entered' ? entered : {
-      provider: status?.connection?.provider ?? 'custom', base: '', folder: '', username: '', password: '',
-      retainDirectory: true, retainUsername: true,
-    };
-    const remember = mode !== 'saved' && !onboarding;
-    const value = await request<ConnectionProbe>({ type: 'webdav-test', input: candidate, remember });
-    setResult(value);
-    setFromSaved(!onboarding && (mode === 'saved' || value.kind !== 'incomplete'));
-    if (remember && value.kind !== 'incomplete') {
-      setEditConnection(false);
-      setPassword('');
+  async function run(action: (reportDiagnostic: ReportDiagnostic) => Promise<void>, kind: DavAction = 'other') {
+    const revision = clearDiagnostic();
+    let report: DavDiagnosticReport | undefined;
+    setOperation(kind); setError('');
+    try {
+      await action(value => {
+        if (diagnosticRevision.current !== revision) return;
+        report = value;
+        setDiagnostic({ report: value, revision });
+      });
     }
-    const current = await request<DavConnectionStatus>({ type: 'webdav-status' });
-    setStatus(current);
-    if (mode === 'recover' && !current.paused) summaryHeading.current?.focus();
-  });
+    catch (e) {
+      const message = report && diagnosticRevision.current === revision ? davDiagnosticMessage(report) : undefined;
+      setError(message ?? errorText(e));
+      await request<DavConnectionStatus>({ type: 'webdav-status' }).then(setStatus).catch(() => undefined);
+    } finally { setOperation(undefined); }
+  }
+  async function copyDiagnostic() {
+    if (!diagnosticText || copyState === 'copying') return;
+    const revision = diagnosticRevision.current;
+    setCopyState('copying');
+    try {
+      await navigator.clipboard.writeText(diagnosticText);
+      if (diagnosticRevision.current === revision) setCopyState('copied');
+    } catch {
+      if (diagnosticRevision.current === revision) setCopyState('failed');
+    }
+  }
+  function test(mode: 'entered' | 'saved' | 'recover') {
+    clearResult(false);
+    return run(async reportDiagnostic => {
+      const entered: WebDavEditInput = { ...input,
+        ...(editingSaved && !replaceDirectory && { retainDirectory: true }),
+        ...(editingSaved && !replaceUsername && { retainUsername: true }),
+      };
+      const candidate: WebDavEditInput | undefined = mode === 'saved' ? undefined : mode === 'entered' ? entered : {
+        provider: status?.connection?.provider ?? 'custom', base: '', folder: '', username: '', password: '',
+        retainDirectory: true, retainUsername: true,
+      };
+      const remember = mode !== 'saved' && !onboarding;
+      const value = await request<ConnectionProbe>({ type: 'webdav-test', input: candidate, remember }, reportDiagnostic);
+      setResult(value);
+      setFromSaved(!onboarding && (mode === 'saved' || value.kind !== 'incomplete'));
+      if (remember && value.kind !== 'incomplete') {
+        setEditConnection(false);
+        setPassword('');
+      }
+      const current = await request<DavConnectionStatus>({ type: 'webdav-status' });
+      setStatus(current);
+      if (mode === 'recover' && !current.paused) summaryHeading.current?.focus();
+    }, 'test');
+  }
   const restore = () => run(async () => {
     try {
       if (onboarding) await request({ type: 'webdav-join', input, method, secret });
@@ -248,15 +300,15 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
     }
     await loadRuleConflicts();
   });
-  const create = () => run(async () => {
+  const create = () => run(async reportDiagnostic => {
     if (onboarding && !resumingGenesis && secret !== confirm) throw new Error('两次主密码输入不一致。');
     const kit = await request<EmergencyKit | undefined>({ type: 'webdav-create', input: fromSaved ? undefined : input,
-      masterPassword: secret, deviceName });
+      masterPassword: secret, deviceName }, reportDiagnostic);
     setSecret(''); setPassword(''); setConfirm(''); setResult(undefined);
     if (kit) onCreated?.(kit);
     else await refresh?.();
     setStatus(await request<DavConnectionStatus>({ type: 'webdav-status' }));
-  });
+  }, 'create');
   const sync = (confirmed: boolean) => run(async () => {
     const stamp = syncResult?.kind === 'confirm-deletion' ? syncResult.stamp : undefined;
     try {
@@ -266,20 +318,21 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
       await refresh?.();
       setStatus(await request<DavConnectionStatus>({ type: 'webdav-status' }));
     } finally { setSecret(''); }
-  });
-  const enable = () => run(async () => {
+  }, 'sync');
+  const enable = () => run(async reportDiagnostic => {
     try {
-      await request({ type: 'webdav-enable-write', masterPassword: secret });
+      await request({ type: 'webdav-enable-write', masterPassword: secret }, reportDiagnostic);
       setStatus(await request<DavConnectionStatus>({ type: 'webdav-status' }));
       setVerifyWrites(false); setSyncResult(undefined);
+      summaryHeading.current?.focus();
     } finally { setSecret(''); }
-  });
+  }, 'verify');
   const offset = status?.saved ? status.offsetSeconds : result?.offsetSeconds;
   const latestResult = status?.pending === false && syncResult?.pending ? undefined : syncResult;
   const pending = status?.pending ?? latestResult?.pending;
   const syncDisplay = pending && (!latestResult || latestResult.kind === 'synced' || latestResult.kind === 'unchanged')
     ? 'deferred' : latestResult?.kind;
-  const running = status?.indicator?.kind === 'running';
+  const running = status?.indicator?.kind === 'running' || operation === 'sync';
   const readOnly = status?.linked === true && status.writeVerified === false && !status.paused;
   const canResolveSiteRules = status?.siteRulesApplied && !!status.siteRuleConflicts;
   const primaryWriteVerification = readOnly && !status.conflicts && !canResolveSiteRules;
@@ -350,7 +403,7 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
       <h2 ref={summaryHeading} tabIndex={-1}>已保存的连接</h2>
       <div className="actions">
         {recovery === 'retest' && <button type="button" className="btn btn-primary" disabled={busy || editingSaved}
-          onClick={() => void test('recover')}><Ico of={RotateCw} />重测并保存连接</button>}
+          onClick={() => void test('recover')}><Ico of={RotateCw} />{operation === 'test' ? '正在测试连接…' : '重测并保存连接'}</button>}
         {!status.paused && (status.conflicts ? <button className="btn btn-primary" type="button" disabled={busy || editingSaved}
           onClick={() => void openConflictReview().catch(e => setError(errorText(e)))}>处理 {status.conflicts} 项同步冲突</button>
           : canResolveSiteRules ? <button className="btn btn-primary" type="button" disabled={busy || editingSaved}
@@ -373,7 +426,8 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
         <div><dt>同步方式</dt><dd>{status.linked ? status.format === 'pack' ? '加密整包' : '旧版增量' : '尚未连接密码库'}</dd></div>
         <div><dt>上次同步成功</dt><dd>{status.indicator?.lastSuccessAt ? <time dateTime={new Date(status.indicator.lastSuccessAt).toISOString()}>
           {new Date(status.indicator.lastSuccessAt).toLocaleString('zh-CN')}</time> : '尚未完成'}</dd></div>
-        <div><dt>当前状态</dt><dd role="status">{status.indicator?.label ?? '正在读取连接状态…'}</dd></div>
+        <div><dt>当前状态</dt><dd role="status">{status.paused ? '已暂停' :
+          readOnly && status.indicator?.kind === 'waiting' ? '只读' : status.indicator?.label ?? '正在读取连接状态…'}</dd></div>
       </dl>
       {status.indicator?.reason && !status.paused && !status.checkFailed && status.writeVerified !== false &&
         <p className="hint">{status.indicator.reason}</p>}
@@ -415,31 +469,33 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
         hint={editingSaved && !updatingCredentials
           ? replaceDirectory || replaceUsername ? '修改同步目录或网盘账号时，请填写应用专用密码。' : '留空沿用已保存的密码。'
           : undefined} />
+      <p className="hint">测试连接只检查目录和密码库状态。</p>
       <div className="actions">
-        <button className="btn btn-primary" disabled={busy}>{busy ? '正在连接…' : onboarding ? '测试连接' : '测试并保存连接'}</button>
+        <button className="btn btn-primary" disabled={busy}>{operation === 'test' ? '正在测试连接…' : onboarding ? '测试连接' : '测试并保存连接'}</button>
         {editingSaved && <button type="button" className="btn" disabled={busy} onClick={cancelEditing}>取消修改</button>}
       </div>
     </form>}
     {hasSaved && status.linked && !status.paused && verifyWrites && <form className="form card" id={writeId}
       onSubmit={event => { event.preventDefault(); if (!busy) void enable(); }}>
       <h2 ref={writeHeading} tabIndex={-1}>验证网盘写入</h2>
+      <p className="hint">在所选目录中验证文件能否完整读回、同名文件能否保留，以及其他设备能否识别新版本。</p>
       <SecretField label="当前主密码" value={secret} onChange={setSecret} required maxLength={1024} disabled={busy} autoComplete="current-password" />
-      <div className="actions"><button className="btn btn-primary" disabled={busy}>验证并启用网盘写入</button>
+      <div className="actions"><button className="btn btn-primary" disabled={busy}>{operation === 'verify' ? '正在验证写入…' : '验证并启用网盘写入'}</button>
         <button type="button" className="btn" disabled={busy} onClick={cancelWriteVerification}>取消</button></div>
     </form>}
-    {error && <ErrorBanner text={error} />}
     {!!status?.drafts && <p className="banner banner-warn" role="status">有 {status.drafts} 份草稿仍保存在本机，尚未上传。</p>}
     {hasSaved && !editingSaved && <div className="actions">
       {readOnly && !verifyWrites && <button type="button" className="btn" disabled={busy || running} onClick={() => void sync(false)}>
-        仅检查网盘变化</button>}
+        {operation === 'sync' ? '正在检查网盘变化…' : '仅检查网盘变化'}</button>}
       {!status.paused && !verifyWrites && <button type="button" className="btn" disabled={busy} onClick={() => void test('saved')}>
-        <Ico of={RotateCw} />重测已保存的连接</button>}
+        <Ico of={RotateCw} />{operation === 'test' ? '正在测试连接…' : '重测已保存的连接'}</button>}
       {status.linked && <>
         {!primaryWriteVerification && !status.paused && <button type="button" className="btn" disabled={busy || running}
           ref={writeTrigger} aria-controls={verifyWrites ? writeId : undefined} aria-expanded={verifyWrites}
           onClick={verifyWrites ? cancelWriteVerification : beginWriteVerification}>验证写入能力</button>}
         {!verifyWrites && <>
-          <button type="button" className="btn" disabled={busy || !!status.paused} onClick={() => setReadingHistory(true)}>查看历史版本</button>
+          <button type="button" className="btn" ref={historyTrigger} disabled={busy || !!status.paused}
+            onClick={() => { setError(''); clearDiagnostic(); restoreHistoryFocus.current = true; setReadingHistory(true); }}>查看历史版本</button>
           <button type="button" className="btn" disabled={busy} onClick={() => setEditingDevices(true)}>管理设备</button>
         </>}
       </>}
@@ -456,7 +512,7 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
       <div className="actions"><button className="btn btn-primary" disabled={busy}>确认同步这批删除</button>
         <button type="button" className="btn" disabled={busy} onClick={() => { setSyncResult(undefined); setSecret(''); }}>取消</button></div>
     </form>}
-    {result && <p role="status" className={resumingGenesis || result.kind === 'incomplete' ? 'banner banner-warn' : 'banner banner-ok'}>
+    {result && <p role="status" ref={probeFeedback} tabIndex={-1} className={resumingGenesis || result.kind === 'incomplete' ? 'banner banner-warn' : 'banner banner-ok'}>
       {resumingGenesis ? '上次创建这个网盘库时中断了。' : probeText[result.kind]}</p>}
     {!resumingGenesis && (onboarding || (status && !status.linked && (fromSaved || !!password))) && result?.kind === 'existing' &&
       <form className="form" onSubmit={event => { event.preventDefault(); if (!busy) void restore(); }}>
@@ -483,8 +539,24 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
         minLength={onboarding ? 12 : undefined} maxLength={1024} disabled={busy} autoComplete={onboarding && !resumingGenesis ? 'new-password' : 'current-password'} />
       {onboarding && !resumingGenesis && <SecretField label="再次输入主密码" value={confirm} onChange={setConfirm} required disabled={busy}
         minLength={12} maxLength={1024} autoComplete="new-password" />}
-      <button className="btn btn-primary" disabled={busy}>{busy ? '正在验证并建库…' : resumingGenesis ? '继续创建网盘库' : '验证写入并在网盘建库'}</button>
+      <button className="btn btn-primary" disabled={busy}>{operation === 'create' ? '正在验证并建库…' : resumingGenesis ? '继续创建网盘库' : '验证写入并在网盘建库'}</button>
     </form>}
+    {(error || diagnosticText) && <div className="form" ref={diagnosticFeedback} tabIndex={-1}>
+      {error && <ErrorBanner text={error} />}
+      {diagnostic && diagnosticText && <details className="fold" key={diagnostic.revision}>
+        <summary>技术详情<Ico of={ChevronRight} /></summary>
+        <div className="fold-body">
+          <div className="actions">
+            <button className="btn" type="button" aria-disabled={copyState === 'copying'} onClick={() => void copyDiagnostic()}>
+              {copyState === 'copying' ? '正在复制…' : '复制脱敏诊断'}
+            </button>
+            <span className="hint" role="status">{copyState === 'copied' ? '已复制脱敏诊断。' :
+              copyState === 'failed' ? '复制失败，可以手动选中下方详情。' : ''}</span>
+          </div>
+          <pre className="dav-diagnostic">{diagnosticText}</pre>
+        </div>
+      </details>}
+    </div>}
     {offset != null && <p className="hint">网盘时间与本机相差 {Math.abs(offset)} 秒，本机时钟{offset > 0 ? '偏慢' : '偏快'}。</p>}
     {status?.saved && <SwitchRow label="补偿时间验证码偏差" checked={status.compensation} disabled={busy || (!status.compensation && (status.paused != null || status.offsetSeconds == null))}
       onChange={enabled => void run(async () => setStatus(await request<DavConnectionStatus>({ type: 'webdav-clock', enabled })))} />}

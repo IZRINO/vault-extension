@@ -1,3 +1,5 @@
+import { readDavDiagnostic, type DavDiagnosticReport } from './sync/dav-diagnostics';
+
 export type Proof = { method: 'master' | 'pin'; secret: string };
 export type DavScheduledReason = 'startup' | 'focus' | 'interval' | 'unlock' | 'legacy-interval';
 export interface DavSiteRulesPreview {
@@ -73,6 +75,7 @@ export interface ConflictRule {
 }
 export interface SyncHistoryEntry { id: string; time: number; epoch: number; count: number; current: boolean }
 export interface SyncRestorePreview { id: string; before: number; after: number; removed: number; blocked: boolean; bulk: boolean; stamp: string; readOnly?: boolean }
+export type SyncRestoreResult = number | { kind: 'local-saved-pending' };
 export interface VaultPackPreview { added: number; updated: number; skipped: number; stamp: string }
 export interface SyncDevice { id: string; name: string; system: string; browser: string; version: string; created: number; lastSeen: number; lastEditCount: number | null }
 export interface SyncDevices { active?: string; rows: SyncDevice[]; system: string; browser: string; suggestedName: string; registered: boolean }
@@ -186,9 +189,13 @@ export interface ItemDetailData extends VaultItem {
   otp?: { kind: 'hotp' } | { kind: 'time'; handle?: string };
 }
 export const STALE_EDIT = '条目已在其他窗口更新或同步。你的输入仍保留在当前表单，可载入最新版本后继续。';
-export type Reply<T = unknown> = { ok: true; value: T } | { ok: false; error: string };
-export async function request<T = unknown>(message: VaultMessage): Promise<T> {
+export type Reply<T = unknown> = ({ ok: true; value: T } | { ok: false; error: string }) & { davDiagnostic?: DavDiagnosticReport };
+export async function request<T = unknown>(message: VaultMessage, onDavDiagnostic?: (report: DavDiagnosticReport) => void): Promise<T> {
   const response: Reply<T> = await browser.runtime.sendMessage({ target: 'vault', ...message });
+  if (onDavDiagnostic) {
+    const report = readDavDiagnostic(response?.davDiagnostic);
+    if (report) onDavDiagnostic(report);
+  }
   if (!response?.ok) throw new Error(response?.error ?? '后台未响应，请重新打开扩展。');
   return response.value;
 }

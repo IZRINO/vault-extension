@@ -4,7 +4,10 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
-const { extensionBuildHash, evaluateNativePopup, waitForBuiltInFilters, waitForSetupTab } = require('./browser-fixtures.cjs');
+const { wakeBudgets, minimumWakeSamples, wakeStats, assessWakeBudgets } = require('./wake-budgets.cjs');
+const { BrowserTargetTimeout, callBrowserTarget, evaluateNativePopup, extensionBuildHash,
+  waitForBuiltInFilters, waitForSetupTab } = require('./browser-fixtures.cjs');
+const { checkColdSessionGuards } = require('./wake-session-checks.cjs');
 
 const root = path.resolve(__dirname, '..');
 const extension = path.resolve(root, process.env.VAULT_EXTENSION_PATH || 'apps/extension/.output/chrome-mv3');
@@ -17,7 +20,9 @@ const fixtureCount = Number(process.env.VAULT_WAKE_ITEMS ?? 1);
 const reportLabel = process.env.VAULT_WAKE_REPORT_LABEL ?? '';
 const traceFirstRender = process.env.VAULT_WAKE_TRACE === '1';
 const profileStages = process.env.VAULT_WAKE_PROFILE === '1';
+const diagnosticOnly = traceFirstRender || profileStages;
 const title = 'Vault Wake Fixture';
+const fixtureMaster = 'Wake-Fixture-Master#2026';
 const tabUrl = 'about:blank#vault-wakeup';
 const fixture = {
   id: '', title, data: { kind: 'login', username: 'fixture', password: 'Fixture-Only#2026', uris: [] },
@@ -28,13 +33,7 @@ const now = () => performance.timeOrigin + performance.now();
 const ms = value => Math.round(value * 100) / 100;
 
 function stats(values) {
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return {
-    min: ms(sorted[0]),
-    median: ms(sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2),
-    max: ms(sorted.at(-1)),
-  };
+  return Object.fromEntries(Object.entries(wakeStats(values)).map(([name, value]) => [name, ms(value)]));
 }
 
 function elapsed(start, end) {
@@ -109,13 +108,12 @@ function summarizeStages(samples) {
 }
 
 async function addFixture(page) {
-  await page.evaluate(async ({ item, count }) => {
+  await page.evaluate(async ({ item, count, masterPassword }) => {
     const send = async message => {
       const reply = await chrome.runtime.sendMessage({ target: 'vault', ...message });
       if (!reply?.ok) throw new Error(reply?.error || 'Vault did not reply');
       return reply.value;
     };
-    const masterPassword = 'Wake-Fixture-Master#2026';
     await send({ type: 'create', masterPassword });
     if (count > 1) {
       const csv = 'url,username,password,name\r\n' + Array.from({ length: count - 1 }, (_, i) =>
@@ -127,13 +125,37 @@ async function addFixture(page) {
     await send({ type: 'upsert', itemJson: JSON.stringify(item) });
     const opened = await send({ type: 'open' });
     if (opened.items.length !== count) throw new Error(`Fixture count mismatch: ${opened.items.length}`);
-  }, { item: fixture, count: fixtureCount });
+  }, { item: fixture, count: fixtureCount, masterPassword: fixtureMaster });
 }
 
-async function readPopup(cdp, targetId) {
-  const popup = await evaluateNativePopup(cdp, targetId, `(() => {
-      const ready = performance.getEntriesByName('vault:list-ready', 'mark')[0];
-      const presented = performance.getEntriesByName('vault:list-presented', 'mark')[0];
+async function observePopup(cdp, targetId, deadline) {
+  const { result } = await callBrowserTarget(cdp, targetId, 'Runtime.evaluate', {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      const remaining = () => Math.max(0, ${deadline} - performance.timeOrigin - performance.now());
+      const mark = name => performance.getEntriesByName(name, 'mark')[0];
+      const waitForMark = (name, timeout) => {
+        if (mark(name) || timeout <= 0) return;
+        return new Promise(resolve => {
+          const finish = () => {
+            observer.disconnect();
+            clearTimeout(timer);
+            resolve();
+          };
+          const observer = new PerformanceObserver(entries => {
+            if (entries.getEntries().some(entry => entry.name === name)) finish();
+          });
+          const timer = setTimeout(finish, timeout);
+          observer.observe({ type: 'mark', buffered: true });
+        });
+      };
+      await waitForMark('vault:list-ready', Math.min(550, remaining()));
+      const ready = mark('vault:list-ready');
+      if (!ready) return null;
+      // Give the existing double-frame mark a chance to arrive before reading layout.
+      await waitForMark('vault:list-presented', Math.min(100, remaining()));
+      const presented = mark('vault:list-presented');
       const row = [...document.querySelectorAll('.row-main')].find(button => button.textContent.includes(${JSON.stringify(title)}));
       const rect = row?.getBoundingClientRect();
       const hit = rect && document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
@@ -153,10 +175,74 @@ async function readPopup(cdp, targetId) {
         domContentLoadedMs: navigation?.domContentLoadedEventEnd,
         rowUsable, heading: document.querySelector('h1')?.textContent,
       };
-    })()`);
-  assert(popup?.rowUsable, `The native Popup must have a rendered, enabled fixture row: ${JSON.stringify(popup)}`);
-  assert(Number.isFinite(popup.readyAt), 'Missing first-list render mark');
-  return popup;
+    })()`,
+  }, Math.max(1, Math.min(850, deadline - now() + 100)));
+  return result.value;
+}
+
+async function readPopup(cdp, targetId, deadline) {
+  let lastObservationFailure;
+  do {
+    try {
+      const popup = await observePopup(cdp, targetId, deadline);
+      if (popup) {
+        assert(popup.rowUsable, `The native Popup must have a rendered, enabled fixture row: ${JSON.stringify(popup)}`);
+        assert(Number.isFinite(popup.readyAt) && popup.readyAt <= deadline, 'First-list render mark missing or outside the sampling window');
+        return popup;
+      }
+    } catch (error) {
+      // Chromium may replace the initial context or detach the CDP session before a reply.
+      if (!(error instanceof BrowserTargetTimeout) &&
+        !/Execution context|Cannot find context|Browser target session detached/i.test(error.message)) throw error;
+      lastObservationFailure = error;
+    }
+    const target = await cdp.send('Target.getTargetInfo', { targetId }).catch(() => undefined);
+    if (!target?.targetInfo) throw new Error('Original native Popup target closed before it could be measured',
+      { cause: lastObservationFailure });
+    if (now() < deadline) await delay(25);
+  } while (now() < deadline);
+  throw new Error('Original native Popup has no usable first-list mark in the sampling window', { cause: lastObservationFailure });
+}
+
+async function checkNativeList(cdp, targetId) {
+  const evaluate = expression => evaluateNativePopup(cdp, targetId, expression);
+  const focus = async expression => {
+    assert(await evaluate(`(() => {
+      const node = ${expression};
+      node?.focus();
+      const rect = node?.getBoundingClientRect();
+      return Boolean(node && document.activeElement === node && rect.bottom > 0 && rect.top < innerHeight);
+    })()`), 'Expected the focused native Popup control in the viewport');
+  };
+  const enter = async () => {
+    const event = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+    await callBrowserTarget(cdp, targetId, 'Input.dispatchKeyEvent', { ...event, type: 'keyDown', text: '\r', unmodifiedText: '\r' });
+    await callBrowserTarget(cdp, targetId, 'Input.dispatchKeyEvent', { ...event, type: 'keyUp' });
+  };
+  const rows = `document.querySelectorAll('.row-main')`;
+  if (fixtureCount === 1) {
+    await focus(`${rows}[0]`);
+    await enter();
+    await expect.poll(() => evaluate(`document.querySelector('dialog h2')?.textContent`),
+      { message: 'Native Popup opens the protected row verification' }).toBe('再次验证身份');
+    return { native: true, enterOpensProtectedRow: true };
+  }
+  assert.equal(await evaluate(`document.activeElement?.getAttribute('aria-label')`), '搜索凭证');
+  assert.equal(await evaluate(`${rows}.length`), 32);
+  await focus(`[...document.querySelectorAll('button')].find(button => button.textContent.includes('显示更多'))`);
+  await enter();
+  await expect.poll(() => evaluate(`${rows}.length`)).toBe(Math.min(fixtureCount, 64));
+  await focus(`[...${rows}].at(-1)`);
+  await focus(`document.querySelector('input[aria-label="搜索凭证"]')`);
+  await callBrowserTarget(cdp, targetId, 'Input.insertText', { text: `fixture${fixtureCount - 2}` });
+  await expect.poll(() => evaluate(`${rows}.length`)).toBe(1);
+  const expected = `Wake setup ${fixtureCount - 2}`;
+  assert((await evaluate(`${rows}[0].textContent`)).includes(expected));
+  await focus(`${rows}[0]`);
+  await enter();
+  await expect.poll(() => evaluate(`[...document.querySelectorAll('h1,h2,h3')].some(node => node.textContent === ${JSON.stringify(expected)})`),
+    { message: 'Native Popup search result opens on Enter' }).toBe(true);
+  return { native: true, pages: true, offscreenFocus: true, fullSearch: true, enterOpens: true };
 }
 
 async function renderTrace(cdp) {
@@ -195,7 +281,7 @@ async function renderTrace(cdp) {
   };
 }
 
-async function run(name, artifact) {
+async function run(name, artifact, samples) {
   const executablePath = process.env.VAULT_BROWSER_PATH || executables[name];
   await fs.access(executablePath);
   const temp = path.resolve(os.tmpdir());
@@ -217,6 +303,9 @@ async function run(name, artifact) {
     await monitorPage.goto(tabUrl);
     const browserCdp = await context.browser().newBrowserCDPSession();
     const popupUrl = `chrome-extension://${id}/popup.html`;
+    const destroyedTargets = new Set();
+    browserCdp.on('Target.targetDestroyed', ({ targetId }) => destroyedTargets.add(targetId));
+    await browserCdp.send('Target.setDiscoverTargets', { discover: true, filter: [{ type: 'page' }] });
     // A toolbar Popup may be listed without a matching page-only discovery event.
     const findNativePopup = async () => {
       const { targetInfos } = await browserCdp.send('Target.getTargets', { filter: [{ type: 'page' }] });
@@ -229,16 +318,21 @@ async function run(name, artifact) {
     });
     await cdp.send('ServiceWorker.enable');
     await expect.poll(() => version?.runningStatus).toBe('running');
+    const stopWorker = async () => {
+      await cdp.send('ServiceWorker.stopWorker', { versionId: version.versionId });
+      await expect.poll(() => version?.runningStatus).toBe('stopped');
+    };
 
-    const samples = [];
     const stages = [];
-    let trace;
+    let trace, listInteractions;
     for (let index = 0; index < sampleCount; index++) {
       const sample = `${name} cold sample ${index + 1}`;
       assert(!await findNativePopup(), `${sample}: previous Popup is still open`);
       // A fresh browser tab avoids reusing the previous toolbar action's UI state.
       const actionPage = await context.newPage();
       await actionPage.goto(`${tabUrl}-${index + 1}`);
+      // Settle the previous toolbar bubble before checking focus and stopping the worker.
+      await delay(300);
       await actionPage.bringToFront();
       const { targetInfos } = await browserCdp.send('Target.getTargets', { filter: [{ type: 'tab' }] });
       const actionTab = targetInfos.find(target => target.url === actionPage.url());
@@ -246,11 +340,7 @@ async function run(name, artifact) {
       await expect.poll(() => actionPage.evaluate(() => document.hasFocus()), {
         message: `${sample}: action tab needs focus on the active desktop`,
       }).toBe(true);
-      // The native toolbar can ignore the next action while its bubble is closing.
-      // Let the window settle before stopping the worker, outside the timed sample.
-      await delay(300);
-      await cdp.send('ServiceWorker.stopWorker', { versionId: version.versionId });
-      await expect.poll(() => version?.runningStatus).toBe('stopped');
+      await stopWorker();
       if (traceFirstRender && index === 0) await browserCdp.send('Tracing.start', {
         categories: 'devtools.timeline,blink.user_timing,loading,toplevel,disabled-by-default-devtools.timeline',
         transferMode: 'ReturnAsStream',
@@ -258,14 +348,25 @@ async function run(name, artifact) {
       assert.equal(version.runningStatus, 'stopped', `${sample}: worker must still be stopped at the toolbar action`);
       const startedAt = now();
       await browserCdp.send('Extensions.triggerAction', { id, targetId: actionTab.targetId });
-      // Read marks after the deadline; hidden Popup timers may be throttled by Chromium.
-      await delay(1000);
+      const deadline = now() + 3500;
       let popup;
-      await expect.poll(async () => {
-        popup = await findNativePopup();
-        return Boolean(popup);
-      }, { timeout: 2500, message: `${sample}: expected a fresh native toolbar Popup` }).toBe(true);
-      const popupTiming = await readPopup(browserCdp, popup.targetId);
+      let popupTiming;
+      try {
+        await expect.poll(async () => {
+          popup = await findNativePopup();
+          return Boolean(popup);
+        }, { timeout: 3500, intervals: [25, 50, 100], message: `${sample}: expected a fresh native toolbar Popup` }).toBe(true);
+        popupTiming = await readPopup(browserCdp, popup.targetId, deadline);
+      } catch (cause) {
+        const sameTarget = popup && await browserCdp.send('Target.getTargetInfo', { targetId: popup.targetId }).catch(() => undefined);
+        const popupState = !popup ? 'not discovered' : sameTarget ? 'present'
+          : destroyedTargets.has(popup.targetId) ? 'destroyed' : 'unavailable';
+        const tabState = await actionPage.evaluate(() => ({
+          focused: document.hasFocus(), visibility: document.visibilityState,
+        })).catch(() => null);
+        throw new Error(`${sample}: original native Popup is ${popupState}, `
+          + `action tab ${JSON.stringify(tabState)}, worker ${version?.runningStatus}`, { cause });
+      }
       const { readyAt, presentedAt, navigationAt, requestMs, replyMs, popupModuleMs, documentResponseFromNavigationMs,
         popupListenMs, popupApplyMs, domInteractiveMs, domContentLoadedMs } = popupTiming;
       if (traceFirstRender && index === 0) {
@@ -280,6 +381,7 @@ async function run(name, artifact) {
           workerAt: performance.timeOrigin, restoreMs: mark('vault:session-restored'),
           restoreComputeStartMs: mark('vault:restore-compute-start'), openResponseMs: mark('vault:open-response-ready'),
           backgroundEntryMs: mark('vault:background-entry'), prepareMs: mark('vault:prepare'), wasmLoadedMs: mark('vault:wasm-loaded'),
+          instrumented: performance.getEntriesByName('vault:wake:storage-access-start', 'mark').length > 0,
         };
         if (!profile) return timing;
         const wake = name => mark(`vault:wake:${name}`);
@@ -299,7 +401,11 @@ async function run(name, artifact) {
           wasmResponseEnd: wake('wasm-response-end'), wasmCompiled: wake('wasm-compiled'),
         } };
       }, profileStages);
+      if (!diagnosticOnly) assert(!restored.instrumented, `${sample}: instrumented build cannot qualify for ADR-0006`);
       assert(Number.isFinite(restored.restoreMs), 'Missing WASM session restore mark');
+      assert(Number.isFinite(restored.restoreComputeStartMs) &&
+        restored.restoreComputeStartMs >= 0 && restored.restoreComputeStartMs <= restored.restoreMs,
+      `${sample}: missing or invalid WASM restore computation start`);
       assert(restored.workerAt >= startedAt && readyAt >= restored.workerAt + restored.restoreMs,
         'Expected cold worker start and authenticated restore after the toolbar action and before the list');
       samples.push({ restoreMs: restored.restoreMs, popupMs: readyAt - startedAt,
@@ -309,6 +415,7 @@ async function run(name, artifact) {
         restoreComputeMs: restored.restoreMs - restored.restoreComputeStartMs, workerOpenResponseMs: restored.openResponseMs,
         backgroundEntryMs: restored.backgroundEntryMs, prepareMs: restored.prepareMs, wasmLoadedMs: restored.wasmLoadedMs });
       if (profileStages) stages.push(diagnoseStages(restored, popupTiming, startedAt));
+      if (!diagnosticOnly && index === sampleCount - 1) listInteractions = await checkNativeList(browserCdp, popup.targetId);
       await browserCdp.send('Target.closeTarget', { targetId: popup.targetId }).catch(error => {
         // Chromium already dismisses the toolbar Popup when it loses focus.
         if (!error.message.includes('No target with given id found')) throw error;
@@ -318,37 +425,23 @@ async function run(name, artifact) {
       }).toBe(true);
       await actionPage.close();
     }
-    if (fixtureCount > 32) {
-      const list = await context.newPage();
-      try {
-        await list.goto(`chrome-extension://${id}/popup.html`);
-        const search = list.getByRole('searchbox', { name: '搜索凭证' });
-        await expect(search).toBeFocused();
-        const rows = list.locator('.row-main');
-        await expect(rows).toHaveCount(32);
-        await list.getByRole('button', { name: /^显示更多/ }).click();
-        await expect(rows).toHaveCount(Math.min(fixtureCount, 64));
-        await rows.last().focus();
-        await expect(rows.last()).toBeInViewport();
-        await search.fill(`fixture${fixtureCount - 2}`);
-        await expect(rows).toHaveCount(1);
-        await expect(rows.first()).toContainText(`Wake setup ${fixtureCount - 2}`);
-        await rows.first().focus();
-        await rows.first().press('Enter');
-        await expect(list.getByRole('heading', { name: `Wake setup ${fixtureCount - 2}`, exact: true })).toBeVisible();
-      } finally { await list.close(); }
-    }
-    const restorePassed = samples.every(sample => sample.restoreMs < 5);
+    const budget = diagnosticOnly ? null : assessWakeBudgets(fixtureCount, samples);
+    const sessionGuards = !diagnosticOnly && fixtureCount === 1
+      ? await checkColdSessionGuards({ context, workerUrl: worker.url(), stopWorker, fixtureMaster })
+      : undefined;
     const result = {
       browser: name, version: context.browser().version(), extension: path.relative(root, extension), artifact, fixtureCount,
       diagnosticTrace: trace,
       stageProfile: profileStages ? summarizeStages(stages) : undefined,
-      listInteractions: fixtureCount > 32 ? { pages: true, offscreenFocus: true, fullSearch: true, enterOpens: true } : undefined,
+      listInteractions,
+      sessionGuards,
       samples: samples.map(sample => Object.fromEntries(Object.entries(sample)
         .filter(([, value]) => Number.isFinite(value)).map(([key, value]) => [key, ms(value)]))),
-      restoreMs: stats(samples.map(sample => sample.restoreMs)), popupMs: stats(samples.map(sample => sample.popupMs)),
+      restoreMs: stats(samples.map(sample => sample.restoreMs)),
+      restoreComputeMs: stats(samples.map(sample => sample.restoreComputeMs)),
+      popupMs: stats(samples.map(sample => sample.popupMs)),
       presentationMs: samples.every(sample => Number.isFinite(sample.presentationMs)) ? stats(samples.map(sample => sample.presentationMs)) : null,
-      restorePassed, passed: traceFirstRender ? null : restorePassed,
+      budget, passed: budget?.passed ?? null,
     };
     console.log(JSON.stringify(result));
     return result;
@@ -362,18 +455,37 @@ async function run(name, artifact) {
 (async () => {
   assert(Number.isInteger(sampleCount) && sampleCount >= 2, 'At least two cold samples are required');
   assert(Number.isInteger(fixtureCount) && fixtureCount >= 1 && fixtureCount <= 5000, 'Fixture count must be 1–5000');
+  if (!diagnosticOnly) {
+    assert(wakeBudgets[fixtureCount], 'Cold-wake gate requires a fixture size of 1 or 1000');
+    assert(sampleCount >= minimumWakeSamples, `Cold-wake gate needs at least ${minimumWakeSamples} samples per browser`);
+  }
   assert(!reportLabel || /^[a-z0-9-]{1,36}$/.test(reportLabel), 'Report label must be 1–36 lowercase ASCII letters, digits or hyphens');
   assert(!traceFirstRender || reportLabel, 'A diagnostic trace requires a separate report label');
   assert(!profileStages || reportLabel, 'Stage profiling requires a separate report label');
   const names = process.argv.slice(2).length ? process.argv.slice(2) : ['edge', 'helium'];
-  const artifact = await extensionBuildHash(extension);
-  const results = [];
-  for (const name of names) results.push(await run(name, artifact));
-  assert.equal(await extensionBuildHash(extension), artifact, 'The production build changed during measurement');
   const output = path.join(root, 'test-results');
   await fs.mkdir(output, { recursive: true });
   const filename = `wakeup${fixtureCount === 1 ? '' : '-' + fixtureCount}${reportLabel ? '.' + reportLabel : ''}.json`;
+  const artifact = await extensionBuildHash(extension);
+  const results = [];
+  for (const name of names) {
+    const samples = [];
+    try {
+      results.push(await run(name, artifact, samples));
+    } catch (error) {
+      const failures = [];
+      for (let reason = error; reason && failures.length < 5; reason = reason.cause)
+        failures.push(reason.message ?? String(reason));
+      const incomplete = { artifact, fixtureCount, browser: name, samples, failures, completedBrowsers: results };
+      await fs.writeFile(path.join(output, filename.replace(/\.json$/, '.incomplete.json')), JSON.stringify(incomplete, null, 2) + '\n');
+      throw error;
+    }
+  }
+  assert.equal(await extensionBuildHash(extension), artifact, 'The production build changed during measurement');
   await fs.writeFile(path.join(output, filename), JSON.stringify(results, null, 2) + '\n');
-  if (!traceFirstRender) assert(results.every(result => result.passed),
-    'Cold-wake limits: WASM restore < 5 ms on every sample');
+  if (!diagnosticOnly) {
+    const failures = results.filter(result => !result.passed)
+      .map(result => `${result.browser} (${result.budget.failures.join(', ')})`);
+    assert(!failures.length, `ADR-0006 cold-wake budgets failed: ${failures.join('; ')}`);
+  }
 })().catch(error => { console.error(error); process.exitCode = 1; });

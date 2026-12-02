@@ -76,6 +76,18 @@
   overflow-wrap: anywhere;
 }
 
+.dav-diagnostic {
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--r-s);
+  background: var(--well);
+  color: var(--ink);
+  font: var(--t-s)/1.5 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .backup-coverage summary {
   flex-wrap: wrap;
 }
@@ -539,6 +551,11 @@ details.site-options > summary {
   margin: 0;
 }
 
+.sync-conflicts form > h4 {
+  margin: 0;
+  font-size: var(--t-l);
+}
+
 .sync-review-page {
   width: min(100%, 1040px);
   min-height: 0;
@@ -551,18 +568,30 @@ details.site-options > summary {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
 .sync-diff-row > * {
   display: grid;
   align-content: start;
+  min-width: 0;
   overflow-wrap: anywhere;
   padding: 4px;
+}
+
+.sync-diff-cell > :last-child {
   white-space: pre-wrap;
 }
 
-.sync-diff-row > [role='cell'] {
-  display: block;
+.sync-diff-cell-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .sync-diff + .sync-diff {
@@ -572,8 +601,39 @@ details.site-options > summary {
 
 .sync-diff-row time,
 .sync-diff-field {
-  display: block;
-  font-size: 0.8rem;
+  font-size: var(--t-s);
+}
+
+.sync-diff-field {
+  margin-block: 8px 0;
+  color: var(--ink-2);
+}
+
+.sync-conflicts summary > span {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 380px) {
+  .sync-diff-row:not(.sync-diff-versions) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+
+  .sync-diff-row > .sync-diff-cell {
+    grid-template-columns: 6em minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .sync-diff-cell-label {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
+    white-space: normal;
+    color: var(--ink-2);
+    font-size: var(--t-s);
+  }
 }
 
 .sync-result {
@@ -604,8 +664,32 @@ details.site-options > summary {
 }
 
 .sync-diff-row mark {
-  background-color: #f3d97e;
-  color: #24210d;
+  background-color: var(--warn-soft);
+  color: var(--on-warn-soft);
+}
+
+.sync-history-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sync-history-version {
+  display: grid;
+  justify-items: start;
+  justify-content: start;
+  gap: 4px;
+  width: 100%;
+  min-height: 50px;
+  padding-block: 8px;
+  text-align: start;
+}
+
+.sync-history-version[aria-pressed='true'] {
+  border-color: var(--focus-base);
+  background-color: var(--well);
 }
 
 .form legend {

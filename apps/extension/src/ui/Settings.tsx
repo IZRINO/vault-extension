@@ -163,7 +163,7 @@ function Backup({ refresh, initialMode }: { refresh(): Promise<void>; initialMod
     <details className="fold">
       <summary>备份文件与应急恢复码<Ico of={ChevronRight} /></summary>
       <div className="fold-body">
-        <p>云端密文副本在所选网盘。另存的加密备份是本地 `.vaultpack` 文件。</p>
+        <p>云端密文副本在所选网盘。导出的加密备份另存为本地文件。</p>
         <p>应急恢复码用于找回已有库的访问权，请离线保管。恢复凭证还需可用的密码库或加密备份。</p>
       </div>
     </details>
@@ -209,7 +209,7 @@ function Backup({ refresh, initialMode }: { refresh(): Promise<void>; initialMod
     </form>}
     {receipt && <section className="section">
       <h2 ref={confirmHeading} tabIndex={-1}>确认备份已保存</h2>
-      <p className="hint">请检查浏览器的下载记录，确认 .vaultpack 文件已经保存。如果取消了下载，备份提醒会保留。</p>
+      <p className="hint">请检查浏览器的下载记录，确认加密备份已保存。如果取消了下载，备份提醒会保留。</p>
       <div className="actions">
         <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void work(async () => {
           await request({ type: 'backup-saved', receipt });

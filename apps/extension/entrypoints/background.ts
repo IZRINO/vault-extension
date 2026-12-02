@@ -7,6 +7,7 @@ import { AutofillController } from '../src/autofill-controller';
 import { LOCKED_FILL_PORT, type AutofillMessage } from '../src/autofill-messages';
 import type { SiteFlags } from '../src/autofill-settings';
 import { restoreDavBadge } from '../src/sync/connection';
+import { DavDiagnosticTrace, davDiagnosticMessage } from '../src/sync/dav-diagnostics';
 import { PasskeyController } from '../src/passkeys/controller';
 import { PASSKEY_PORT } from '../src/passkeys/protocol';
 import { connectQrScan, QR_SCAN_PORT } from '../src/qr-scan';
@@ -126,7 +127,9 @@ export default defineBackground(() => {
       if (import.meta.env.WXT_WAKE_PROFILE === '1') performance.mark('vault:wake:open-received');
       void loadVaultCore().catch(() => undefined);
     }
-    const handle = ready.then(() => vault.handle(message as VaultMessage));
+    const diagnostic = message.type === 'webdav-create' ? new DavDiagnosticTrace('pack')
+      : message.type === 'webdav-test' || message.type === 'webdav-enable-write' ? new DavDiagnosticTrace('unknown') : undefined;
+    const handle = ready.then(() => vault.handle(message as VaultMessage, diagnostic));
     const isMigrationInput = message.type === 'preview-migration' || message.type === 'import-migration' || message.type === 'csv-headers'
       || message.type === 'preview-auth-backup' || message.type === 'import-auth-backup';
     // Chrome delivers an independent JSON copy to this listener.
@@ -151,9 +154,15 @@ export default defineBackground(() => {
           notifyAutofill('settings-changed');
         }
         if (import.meta.env.WXT_WAKE_PROFILE === '1' && message.type === 'open') performance.mark('vault:wake:open-respond');
-        respond({ ok: true, value });
+        const report = diagnostic?.report();
+        respond({ ok: true, value, ...(report && { davDiagnostic: report }) });
       },
-      error => respond({ ok: false, error: typeof error === 'string' ? error : error.message || '操作失败。' }),
+      error => {
+        const report = diagnostic?.report(error);
+        const message = typeof error === 'string' ? error : (error as { message?: string } | null)?.message;
+        respond({ ok: false, error: (report && davDiagnosticMessage(report)) || message || '操作失败。',
+          ...(report && { davDiagnostic: report }) });
+      },
     );
     return true;
   });

@@ -839,6 +839,33 @@ describe('real WASM + background session integration', () => {
     } finally { await controller.lock(); await dav.close(); }
   });
 
+  it('reports that an entire-pack history restore was saved locally when publishing it is refused', async () => {
+    const dav = await webdavFixture();
+    const controller = await unlocked();
+    const request = globalThis.fetch;
+    try {
+      await controller.handle({ type: 'upsert', itemJson: JSON.stringify(record('Historical title')) });
+      await controller.handle({ type: 'webdav-create', input: dav.config, masterPassword: password });
+      const historyId = state.packAnchor!.pack!.base;
+      const [summary] = await controller.handle({ type: 'list' }) as ItemSummary[];
+      const item = await controller.handle({ type: 'get-edit', id: summary!.id }) as VaultItem;
+      await controller.handle({ type: 'upsert', itemJson: JSON.stringify({ ...item, title: 'Current title' }) });
+      await expect(controller.handle({ type: 'webdav-sync' })).resolves.toMatchObject({ kind: 'synced' });
+      const preview = await controller.handle({ type: 'webdav-history-preview', id: historyId }) as SyncRestorePreview;
+      const versions = [...dav.objects.keys()].filter(path => path.includes('/versions/'));
+      const blocked = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) =>
+        init?.method === 'PUT' && new URL(String(url)).pathname.includes('/versions/')
+          ? Promise.resolve(new Response(null, { status: 403 })) : request(url, init));
+      try {
+        await expect(controller.handle({ type: 'webdav-history-restore', id: historyId, stamp: preview.stamp, proof,
+          destination: 'remote' })).resolves.toEqual({ kind: 'local-saved-pending' });
+        await expect(controller.handle({ type: 'list' })).resolves.toMatchObject([{ title: 'Historical title' }]);
+        await expect(controller.handle({ type: 'webdav-status' })).resolves.toMatchObject({ paused: 403 });
+        expect([...dav.objects.keys()].filter(path => path.includes('/versions/'))).toEqual(versions);
+      } finally { blocked.mockRestore(); }
+    } finally { await controller.lock(); await dav.close(); }
+  });
+
   it('records a read-back whole pack before a queued local edit without covering that edit', async () => {
     const dav = await webdavFixture();
     const controller = await unlocked();
@@ -1068,6 +1095,62 @@ describe('real WASM + background session integration', () => {
         });
       } finally { await controller.lock(); request.mockRestore(); }
     });
+
+  it.each([
+    ['finishes whole-pack sync when a late lock alarm follows a session refresh', true],
+    ['stops whole-pack sync and preserves the anchor when the session actually expires', false],
+  ] as const)('%s', async (_name, refresh) => {
+    state.settings.autoLockMinutes = 1;
+    const controller = await linkedPack();
+    const before = structuredClone({ files: state.files, anchor: state.packAnchor });
+    const deadline = state.session!.lastActivityMs + 60_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(deadline - 1_000);
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const rootPath = '/pack/pack-root.txt';
+    const packagePath = `/pack/packages/p_${before.anchor!.pack!.base}.bin`;
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (path === '/pack/versions/' && init?.method === 'PROPFIND') return davListing(path);
+      if (path === packagePath && init?.method === 'GET') return new Response(Uint8Array.of(1));
+      throw new Error(`Unexpected WebDAV request: ${init?.method} ${path}`);
+    }).mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return new Response(null, { status: 304 });
+    });
+    const paths = () => request.mock.calls.map(([url]) => new URL(String(url)).pathname);
+    const syncing = controller.handle({ type: 'webdav-sync' }).catch((error: unknown) => error);
+    try {
+      await Promise.race([started.promise, syncing]);
+      expect(paths()).toEqual([rootPath]);
+      expect(request.mock.calls[0]?.[1]?.method).toBe('GET');
+      if (refresh) await controller.handle({ type: 'list' });
+      clock.mockReturnValue(deadline);
+      await expect(controller.lockExpiredSession()).resolves.toBe(!refresh);
+      release.resolve();
+      if (refresh) {
+        expect(await syncing).toEqual({ kind: 'unchanged', pending: false });
+        expect(paths()).toEqual([rootPath, '/pack/versions/', packagePath]);
+      } else {
+        const error = await syncing;
+        expect(error).toBeInstanceOf(Error);
+        expect(error).toHaveProperty('message', '密码库已锁定，已停止 WebDAV 请求。');
+        expect(paths()).toEqual([rootPath]);
+        expect(state.session).toBeUndefined();
+        expect({ files: state.files, anchor: state.packAnchor }).toEqual(before);
+      }
+      await expect(controller.handle({ type: 'status' })).resolves.toMatchObject({ unlocked: refresh });
+    } finally {
+      release.resolve();
+      try {
+        await controller.lock();
+        await syncing;
+      } finally {
+        request.mockRestore();
+        clock.mockRestore();
+      }
+    }
+  });
 
   it.each(['switch', 'lock'] as const)('ignores a late stop from a retired connection after %s', async action => {
     const controller = await linkedPack();

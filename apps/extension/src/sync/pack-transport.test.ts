@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createHmac, hkdfSync } from 'node:crypto';
+import { DavDiagnosticTrace } from './dav-diagnostics';
 import { PackIntegrityError, PackTransport, preparePackVersion } from './pack-transport';
 import { webDavConfig } from './webdav';
 
@@ -155,14 +156,82 @@ describe('WebDAV encrypted packs', () => {
     const dav = replacingPutServer();
     dav.behavior.ignoreIfMatchDelete = true;
     const genesis = await preparePackVersion({ ...genesisInput, packageEncoding: 'json' }, payload);
-    const writer = new PackTransport(koofr, {}, dav.request);
+    const diagnostic = new DavDiagnosticTrace('pack');
+    const writer = new PackTransport(koofr, { diagnostic }, dav.request);
     await writer.create(material, genesis, payload);
     expect(writer.verifiedWriteMode).toBe('move');
+    expect(diagnostic.report()).not.toHaveProperty('code');
+    expect(diagnostic.report()?.steps).toEqual(expect.arrayContaining([expect.objectContaining({
+      phase: 'exclusive_create', writeMethod: 'put', method: 'PUT', status: 201, code: 'exclusive_create_ignored',
+    })]));
     const names = [...dav.files.keys()];
     expect(names.some(name => name.includes('pack_verify_'))).toBe(false);
     expect(names).toContain(`${koofrFolder}pack-root.txt`);
     expect(dav.moves.some(move => move.destination === `${koofrFolder}pack-root.txt` && move.status === 201)).toBe(true);
     expect(dav.requests.some(row => row.method === 'PUT' && row.path === `${koofrFolder}pack-root.txt`)).toBe(false);
+  });
+
+  it.each(['etag_missing', 'etag_weak'] as const)('reports %s on a MOVE temporary source before moving it', async code => {
+    const dav = replacingPutServer(), genesis = await genesisVersion();
+    const diagnostic = new DavDiagnosticTrace('pack');
+    const request: typeof fetch = async (input, init) => {
+      const response = await dav.request(input, init);
+      if (init?.method !== 'GET' || !response.ok || !new URL(String(input)).pathname.startsWith(`${koofrFolder}pack_verify_`))
+        return response;
+      const headers = new Headers(response.headers);
+      if (code === 'etag_missing') headers.delete('ETag');
+      else headers.set('ETag', `W/${headers.get('ETag')}`);
+      return new Response(response.body, { headers });
+    };
+    const writer = new PackTransport({ ...koofr, writeVerified: true, packWriteMode: 'move' }, { diagnostic }, request);
+    const failure = writer.create(material, genesis, payload);
+    await expect(failure).rejects.toMatchObject({ code });
+    expect(diagnostic.report(await failure.catch(error => error))?.steps).toEqual(expect.arrayContaining([expect.objectContaining({
+      phase: 'move_source', writeMethod: 'move', method: 'GET', status: 200, etag: code === 'etag_weak' ? 'weak' : 'missing',
+    })]));
+    expect(dav.moves).toHaveLength(0);
+    expect(dav.files.has(`${koofrFolder}pack-root.txt`)).toBe(false);
+  });
+
+  it.each([
+    ['noMove', 'atomic_write_unsupported', 405],
+    ['replaceOnMove', 'exclusive_create_ignored', 204],
+  ] as const)('keeps writing unverified after %s', async (fault, code, status) => {
+    const dav = replacingPutServer(), genesis = await genesisVersion();
+    dav.behavior[fault] = true;
+    const diagnostic = new DavDiagnosticTrace('pack');
+    const writer = new PackTransport(koofr, { diagnostic }, dav.request);
+    const failure = writer.create(material, genesis, payload);
+    await expect(failure).rejects.toMatchObject({ code });
+    expect(diagnostic.report(await failure.catch(error => error))?.steps).toEqual(expect.arrayContaining([expect.objectContaining({
+      phase: 'exclusive_create', writeMethod: 'move', method: 'MOVE', status, code,
+    })]));
+    expect(writer.verifiedWriteMode).toBeUndefined();
+    expect(dav.files.has(`${koofrFolder}pack-root.txt`)).toBe(false);
+  });
+
+  it('records that a rejected same-name PUT still changed the original probe', async () => {
+    const dav = replacingPutServer(), genesis = await genesisVersion();
+    const diagnostic = new DavDiagnosticTrace('pack');
+    let changed = false;
+    const request: typeof fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const previous = dav.files.get(path);
+      if (!changed && init?.method === 'PUT' && previous && path.startsWith(`${koofrFolder}pack_verify_`) &&
+          new Headers(init.headers).get('If-None-Match') === '*') {
+        changed = true;
+        dav.files.set(path, { ...previous, etag: '"changed-despite-rejection"' });
+        return new Response(null, { status: 412 });
+      }
+      return init?.method === 'MOVE' ? dav.request(input, init) : dav.fetcher(input, init);
+    };
+    const writer = new PackTransport(koofr, { diagnostic }, request);
+    await writer.create(material, genesis, payload);
+    expect(changed).toBe(true);
+    expect(writer.verifiedWriteMode).toBe('move');
+    expect(diagnostic.report()?.steps).toEqual(expect.arrayContaining([expect.objectContaining({
+      phase: 'unchanged', writeMethod: 'put', method: 'GET', status: 200, code: 'exclusive_create_ignored',
+    })]));
   });
 
   it('publishes a Koofr package and probes as JSON and reads back the original ciphertext', async () => {
@@ -197,9 +266,9 @@ describe('WebDAV encrypted packs', () => {
   });
 
   it.each([
-    { symptom: 'empty response with a nonzero declared length', body: null, error: /25 字节.*0 字节/ },
-    { symptom: 'same-size JSON carrying different ciphertext', body: '{"ciphertext":"/wCMQg=="}', error: /密文哈希不符/ },
-  ])('publishes no root after $symptom and resumes without overwriting the staged JSON', async ({ body, error }) => {
+    { symptom: 'empty response with a nonzero declared length', body: null, code: 'body_empty', error: /25 字节.*0 字节/ },
+    { symptom: 'same-size JSON carrying different ciphertext', body: '{"ciphertext":"/wCMQg=="}', code: 'body_mismatch', error: /密文哈希不符/ },
+  ])('publishes no root after $symptom and resumes without overwriting the staged JSON', async ({ body, code, error }) => {
     const dav = server('/dav/Koofr/');
     const genesis = await preparePackVersion({ ...genesisInput, packageEncoding: 'json' }, payload);
     const packagePath = `${koofrFolder}packages/p_${genesis.id}.json`;
@@ -210,9 +279,13 @@ describe('WebDAV encrypted packs', () => {
         return new Response(body, { headers: response.headers });
       return response;
     };
-    const failed = new PackTransport(koofr, {}, badRead).create(material, genesis, payload);
+    const diagnostic = new DavDiagnosticTrace('pack');
+    const failed = new PackTransport(koofr, { diagnostic }, badRead).create(material, genesis, payload);
     await expect(failed).rejects.toBeInstanceOf(PackIntegrityError);
-    await expect(failed).rejects.toThrow(error);
+    await expect(failed).rejects.toMatchObject({ code, message: expect.stringMatching(error) });
+    expect(diagnostic.report(await failed.catch(reason => reason))?.steps).toEqual(expect.arrayContaining([expect.objectContaining({
+      phase: 'readback', writeMethod: 'put', method: 'GET', status: 200, code, declaredBytes: 25, receivedBytes: body === null ? 0 : 25,
+    })]));
     expect(dav.requests.filter(row => row.path === packagePath && row.method === 'PUT')).toHaveLength(1);
     expect(dav.requests.some(row => row.path === `${koofrFolder}pack-root.txt` && row.method === 'PUT')).toBe(false);
     await expect(reader.joinCandidates()).resolves.toEqual([]);
@@ -405,7 +478,9 @@ describe('WebDAV encrypted packs', () => {
       if (init?.method === 'GET' && new URL(String(input)).pathname === packagePath && response.ok) return new Response(null);
       return response;
     };
-    await expect(new PackTransport(cfg, {}, request).create(material, genesis, payload)).rejects.toThrow(/4 字节.*0 字节/);
+    await expect(new PackTransport(cfg, {}, request).create(material, genesis, payload)).rejects.toMatchObject({
+      code: 'body_empty', message: expect.stringMatching(/4 字节.*0 字节/),
+    });
     expect(dav.requests.filter(row => row.path === packagePath && row.method === 'PUT')).toHaveLength(1);
     expect(dav.requests.some(row => row.path === '/dav/vault/pack-root.txt' && row.method === 'PUT')).toBe(false);
     expect([...dav.files.keys()]).toEqual([packagePath]);
@@ -429,6 +504,36 @@ describe('WebDAV encrypted packs', () => {
     expect(dav.requests.filter(row => row.path === occupiedProbe).map(row => row.method)).toEqual(['GET']);
     expect(dav.files.has('/dav/vault/pack-root.txt')).toBe(false);
   });
+
+  it.each(['body_empty', 'body_mismatch', 'etag_missing', 'etag_weak'] as const)(
+    'reports %s on probe read-back and leaves the unverifiable file alone', async code => {
+      const dav = server(), genesis = await genesisVersion();
+      let failedProbe: string | undefined;
+      const request: typeof fetch = async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        const response = await dav.fetcher(input, init);
+        if (init?.method !== 'GET' || !response.ok || !path.startsWith('/dav/vault/pack_verify_')) return response;
+        failedProbe = path;
+        const headers = new Headers(response.headers);
+        if (code === 'body_empty') {
+          headers.delete('Content-Length');
+          return new Response(null, { headers });
+        }
+        if (code === 'body_mismatch') {
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          bytes[0] = bytes[0]! ^ 1;
+          return new Response(bytes, { headers });
+        }
+        if (code === 'etag_missing') headers.delete('ETag');
+        else headers.set('ETag', `W/${headers.get('ETag')}`);
+        return new Response(response.body, { headers });
+      };
+      await expect(new PackTransport(cfg, {}, request).create(material, genesis, payload)).rejects.toMatchObject({ code });
+      expect(failedProbe).toBeDefined();
+      expect(dav.files.has(failedProbe!)).toBe(true);
+      expect(dav.requests.filter(row => row.path === failedProbe).map(row => row.method)).toEqual(['GET', 'PUT', 'GET', 'GET']);
+      expect(dav.files.has('/dav/vault/pack-root.txt')).toBe(false);
+    });
 
   it.each(['', 'versions/', 'packages/'])('leaves a probe under %s with a lost reply out of future vault listings', async directory => {
     const dav = server(), genesis = await genesisVersion();
@@ -496,9 +601,14 @@ describe('WebDAV encrypted packs', () => {
         return new Response(null, { headers: response.headers });
       return response;
     };
-    const reader = new PackTransport(cfg, {}, request);
+    const diagnostic = new DavDiagnosticTrace('pack');
+    const reader = new PackTransport(cfg, { diagnostic }, request);
     const start = dav.requests.length;
-    await expect(reader.verifyWrites(material, genesis)).rejects.toThrow(/4 字节.*0 字节/);
+    const failure = reader.verifyWrites(material, genesis);
+    await expect(failure).rejects.toMatchObject({ code: 'body_empty', message: expect.stringMatching(/4 字节.*0 字节/) });
+    expect(diagnostic.report(await failure.catch(error => error))?.steps).toEqual(expect.arrayContaining([expect.objectContaining({
+      phase: 'readback', method: 'GET', status: 200, code: 'body_empty', declaredBytes: 4, receivedBytes: 0,
+    })]));
     const update = await preparePackVersion({ id: 'b'.repeat(32), vaultId, parents: [genesis.id],
       keyEpoch: 1, createdAt: 20 }, payload);
     await expect(reader.publish(material, update, payload)).rejects.toThrow(/仍只读/);
@@ -527,7 +637,8 @@ describe('WebDAV encrypted packs', () => {
       return dav.fetcher(input, init);
     };
     const writer = new PackTransport(cfg, {}, request);
-    await expect(writer.create(material, genesis, payload)).rejects.toThrow(/HTTP 405/);
+    const failure: unknown = await writer.create(material, genesis, payload).catch(error => error);
+    expect(failure).toMatchObject({ diagnosticCode: 'atomic_write_unsupported', message: expect.stringContaining('HTTP 405') });
     expect(dav.requests.some(row => row.method === 'PUT' && /^\/dav\/vault\/pack_verify_.*\.txt$/.test(row.path))).toBe(true);
     expect(dav.requests.some(row => row.method === 'PUT' && row.path === '/dav/vault/pack-root.txt')).toBe(false);
     expect([...dav.files.keys()]).toEqual([]);
@@ -546,8 +657,9 @@ describe('WebDAV encrypted packs', () => {
       }
       return response;
     };
-    await expect(new PackTransport(cfg, {}, request).create(material, genesis, payload))
-      .rejects.toThrow(/独立版本记录/);
+    await expect(new PackTransport(cfg, {}, request).create(material, genesis, payload)).rejects.toMatchObject({
+      code: 'write_unverified', message: expect.stringContaining('独立版本记录'),
+    });
     expect(dav.requests.some(row => row.path === '/dav/vault/pack-root.txt' && row.method === 'PUT')).toBe(false);
     expect([...dav.files.keys()]).toEqual([]);
   });

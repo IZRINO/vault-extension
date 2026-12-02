@@ -133,7 +133,10 @@ describe('first WebDAV vault', () => {
       return response;
     };
     await expect(createRemoteVault(koofr, 'scratch', {}, createFixture, request))
-      .rejects.toThrow(/允许重复创建.*可能覆盖其他设备.*请使用支持条件写入的 WebDAV/);
+      .rejects.toMatchObject({
+        code: 'exclusive_create_ignored',
+        message: expect.stringMatching(/同名测试文件受到保护.*请使用支持条件写入的 WebDAV.*仍只读/),
+      });
     expect(textWrites).toHaveLength(2);
     expect(textWrites[0]).not.toBe(textWrites[1]);
     expect(dav.requests.filter(row => row.method === 'DELETE')).toHaveLength(1);
@@ -176,7 +179,10 @@ describe('first WebDAV vault', () => {
       return response;
     };
     await expect(createRemoteVault(koofr, 'scratch', {}, createFixture, request))
-      .rejects.toThrow(/允许重复创建.*请使用支持条件写入的 WebDAV/);
+      .rejects.toMatchObject({
+        code: 'exclusive_create_ignored',
+        message: expect.stringMatching(/同名测试文件受到保护.*请使用支持条件写入的 WebDAV.*仍只读/),
+      });
     expect(dav.objects.size).toBe(0);
     expect(dav.requests.some(row => row.path.endsWith('.bin') || row.method === 'MKCOL')).toBe(false);
   });
@@ -217,7 +223,10 @@ describe('first WebDAV vault', () => {
 
   it('explains when the server accepts a duplicate create and keeps the vault directory untouched', async () => {
     const dav = server(false);
-    await expect(createRemoteVault(config, 'scratch', {}, createFixture, dav.fetcher)).rejects.toThrow(/条件写.*重复创建/);
+    await expect(createRemoteVault(config, 'scratch', {}, createFixture, dav.fetcher)).rejects.toMatchObject({
+      code: 'exclusive_create_ignored',
+      message: expect.stringMatching(/未通过条件写验证.*同名测试文件受到保护.*仍只读/),
+    });
     expect(dav.requests.filter(row => row.path.startsWith('/dav/vault/') && row.method !== 'PROPFIND')).toEqual([]);
     expect(dav.folders.has('/dav/vault/')).toBe(false);
   });
