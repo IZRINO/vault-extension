@@ -3,10 +3,21 @@ export type MarkRole = typeof markRoles[number];
 export type MarkAnchor = { id?: string; name?: string };
 export type FieldMark = MarkAnchor & { type: string };
 export type MarkDraft = { form: MarkAnchor; fields: Partial<Record<MarkRole, FieldMark>> };
-export type LoginMark = MarkDraft & { version: 1; id: string; revision: number; origin: string; route: string; enabled: boolean };
-export type MarkChange = { action: 'replace'; key?: string; draft: MarkDraft } | { action: 'enable'; key: string; enabled: boolean } | { action: 'delete'; key: string };
-export const markKey = (mark: LoginMark) => `${mark.id}:${mark.revision}`;
-export const markSetKey = (enabled: LoginMark[]) => enabled.length ? enabled.map(markKey).join(',') : undefined;
+export type PortableLoginMark = MarkDraft & { origin: string; route: string };
+export type LoginMark = PortableLoginMark & { version: 1; id: string; revision: number; enabled: boolean; pending?: true; contentId?: string };
+export type MarkChange =
+  | { action: 'replace'; key?: string; draft: MarkDraft }
+  | { action: 'enable'; key: string; enabled: boolean }
+  | { action: 'delete'; key: string };
+export interface LoginMarkRow { id: string; revision: number; versions: (PortableLoginMark | null)[] }
+export interface LoginMarkConflict { ids: string[]; token: string }
+export interface LoginMarkState { supported: boolean; rows: LoginMarkRow[]; conflicts: LoginMarkConflict[] }
+export type BlockedLoginForm = MarkDraft & { conflict: string };
+export interface LoginMarkPolicy { enabled: LoginMark[]; blocked: BlockedLoginForm[]; stamp?: string }
+export const emptyLoginMarkPolicy = (): LoginMarkPolicy => ({ enabled: [], blocked: [] });
+export const markKey = (mark: LoginMark) =>
+  `${mark.id}:${mark.revision}:${mark.contentId ?? ''}:${mark.pending ? 'pending' : mark.enabled ? 'enabled' : 'disabled'}`;
+export const loginFillKind = (kind: string) => kind === 'login' || kind === 'username' || kind === 'otp';
 
 const textTypes = new Set(['text', 'email', 'tel', 'search', 'url']);
 export function compatibleMark(role: MarkRole, type: string): boolean {
@@ -52,6 +63,13 @@ export async function markScope(url: URL) {
   if (!/^(?:\/[A-Za-z][A-Za-z_-]{0,23}){0,6}\/?$/.test(url.pathname)) return null;
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(url.pathname)));
   return { origin: url.origin, route: Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('') };
+}
+
+// Fixed field order makes content identity independent of JSON key order and revision.
+export function loginMarkContent(mark: PortableLoginMark): string {
+  const field = ({ id, name, type }: FieldMark) => [id ?? null, name ?? null, type];
+  return JSON.stringify([mark.origin, mark.route, mark.form.id ?? null, mark.form.name ?? null,
+    ...markRoles.map(role => mark.fields[role] ? field(mark.fields[role]!) : null)]);
 }
 
 export function validLoginMark(value: unknown): value is LoginMark {

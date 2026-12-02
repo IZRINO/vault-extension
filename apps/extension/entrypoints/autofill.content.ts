@@ -2,9 +2,9 @@ import { autofillRequest, STAGED_LOGIN_MS, type FillKind, type FillOpening, type
 import { controls, fieldKey, fillControls, fillKind, formValue, safeAction, setValue, visible, type Control } from '../src/autofill-dom';
 import { defaultFlags, type SiteFlags } from '../src/autofill-settings';
 import type { FillDiagnosisProbe } from '../src/autofill-messages';
-import { canSaveMark, fillMarked, markedForm, markForTarget } from '../src/login-mark-dom';
+import { canSaveMark, disputedForm, fillMarked, markedForm, markForTarget } from '../src/login-mark-dom';
 import { openMarkPicker } from '../src/login-mark-picker';
-import { markKey, markSetKey, type LoginMark, type MarkDraft } from '../src/login-marks';
+import { emptyLoginMarkPolicy, loginFillKind, markKey, type LoginMark, type LoginMarkPolicy, type MarkDraft } from '../src/login-marks';
 import { originalAccountIsReady, sameStagedForm, stagedForm, stagedPassword, type StagedForm } from '../src/staged-login-dom';
 
 type OriginalForm = {
@@ -39,6 +39,7 @@ export default defineContentScript({
     let menuTarget: Control | undefined;
     let menuKind: FillKind | undefined;
     let menuMark: LoginMark | undefined;
+    let menuMarkSet: string | undefined;
     let menuOrigin: OriginalForm | undefined;
     let menuStage: StagedForm | undefined;
     let locked: PendingFill | undefined;
@@ -51,6 +52,7 @@ export default defineContentScript({
     let recentUsername = '';
     let stopHandshake: (() => void) | undefined;
     let marks: LoginMark[] = [];
+    let markPolicy: LoginMarkPolicy | undefined;
     let markFetch = 0;
     let picker: ReturnType<typeof openMarkPicker> | undefined;
     let openingMark: string | undefined;
@@ -71,7 +73,7 @@ export default defineContentScript({
     const remove = () => {
       stopHandshake?.(); stopHandshake = undefined;
       host?.remove(); host = undefined; token = undefined; menuTarget = undefined; menuKind = undefined; manualMenu = false;
-      menuMark = undefined; menuOrigin = undefined; menuStage = undefined;
+      menuMark = undefined; menuMarkSet = undefined; menuOrigin = undefined; menuStage = undefined;
     };
     const clearLocked = (cancel: boolean) => {
       const current = locked;
@@ -96,20 +98,36 @@ export default defineContentScript({
     };
     const activeStage = (current: StagedFill) =>
       staged === current && !ctx.isInvalid && document.visibilityState === 'visible' && !picker &&
-      Date.now() < current.expires && (current.manual || !flags.inlineDisabled) && !marks.length && sameStagedForm(current.form);
+      Date.now() < current.expires && (current.manual || !flags.inlineDisabled) &&
+      loginPolicyReady(current.form.target) && !markedForm(marks, current.form.target) && sameStagedForm(current.form);
     const closePicker = () => { openingMark = undefined; picker?.close(); picker = undefined; };
+    const setMarkPolicy = (next?: LoginMarkPolicy) => {
+      markPolicy = next;
+      marks = next?.enabled ?? [];
+    };
     const getMarks = async () => {
       if (window !== window.top) return;
       const epoch = ++markFetch;
       const url = location.href;
-      const current = await autofillRequest<LoginMark[]>({ type: 'mark-get' }).catch(() => []);
-      if (epoch === markFetch && url === location.href) marks = current;
+      const current = await autofillRequest<LoginMarkPolicy>({ type: 'mark-policy' }).catch(() => undefined);
+      if (epoch !== markFetch || url !== location.href) return;
+      if (!markPolicy || !current || markPolicy.stamp !== current.stamp) setMarkPolicy(current);
+      return markPolicy;
     };
+    const conflictOn = (target: Control) => markPolicy && disputedForm(markPolicy.blocked, target);
+    const loginPolicyReady = (target: Control) => window !== window.top || !!markPolicy && !conflictOn(target);
     const choiceFor = (target: Control): { kind: FillKind; mark?: LoginMark } | undefined => {
+      const detected = fillKind(target);
+      if ((!detected || loginFillKind(detected)) && !loginPolicyReady(target)) return;
       const marked = markForTarget(marks, target);
       if (marked) return marked;
-      const detected = fillKind(target);
-      if (detected && (!marks.length || (detected === 'card' || detected === 'identity') && !markedForm(marks, target))) return { kind: detected };
+      if (detected && !markedForm(marks, target)) return { kind: detected };
+    };
+    const menuPolicyMatches = () => {
+      if (!menuKind || !loginFillKind(menuKind) || window !== window.top) return true;
+      if (!menuTarget || !markPolicy || menuMarkSet !== markPolicy.stamp) return false;
+      const choice = choiceFor(menuTarget);
+      return choice?.kind === menuKind && choice.mark === menuMark;
     };
     const originalForm = (target: Control, kind: FillKind, manual?: true): OriginalForm => {
       const fields = relatedFields(target);
@@ -202,6 +220,7 @@ export default defineContentScript({
       original?: OriginalForm, originalStage?: StagedForm) => {
       remove();
       token = value; menuTarget = target; menuKind = kind; manualMenu = manual; menuMark = marked;
+      menuMarkSet = markPolicy?.stamp;
       menuOrigin = original;
       menuStage = originalStage;
       host = document.createElement('div');
@@ -228,6 +247,9 @@ export default defineContentScript({
       if (!field || !visible(field) || !safeAction(field)) { note('请先选择可见的输入框。跨域提交的表单需要在原网站手动填写。'); return; }
       opening = true;
       try {
+        await getMarks();
+        if (active !== field || location.href !== url || ctx.isInvalid || picker) return;
+        if (conflictOn(field)) { note('存在待裁决的登录框标记。请在 Vault 的填充诊断中处理。', true); return; }
         const choice = choiceFor(field);
         if (!choice) { if (marks.length) note('已标记的输入框找不到或不唯一，请重新标记。', true); return; }
         const { kind, mark } = choice;
@@ -236,7 +258,8 @@ export default defineContentScript({
         clearLocked(true);
         clearStage();
         const result = await autofillRequest<FillOpening>({ type: 'begin', kind, manual,
-          markId: mark && markKey(mark), markSet: mark && markSetKey(marks),
+          ...(loginFillKind(kind) && { markId: mark && markKey(mark), markSet: markPolicy?.stamp,
+            ...(!mark && { generic: true as const }) }),
           ...(originalStage && { staged: true as const }) });
         if ('unlockToken' in result) {
           if (!ctx.isInvalid && active === field && !picker && validForm(original)) {
@@ -388,7 +411,7 @@ export default defineContentScript({
     });
     ctx.setInterval(() => {
       if (location.href !== lastUrl) {
-        lastUrl = location.href; remove(); closePicker(); clearLocked(true); marks = [];
+        lastUrl = location.href; remove(); closePicker(); clearLocked(true); setMarkPolicy();
         clearStage();
         void refreshPageSettings().then(pending);
       }
@@ -410,23 +433,47 @@ export default defineContentScript({
     const onMessage = (message: Record<string, unknown>, sender: { id?: string }, respond: (value: unknown) => void) => {
       if (sender.id !== browser.runtime.id || message?.target !== 'vault-fill') return;
       if (message.type === 'diagnose' && window === window.top) {
-        let fields: FillDiagnosisProbe['fields'] = 'none';
-        for (const field of controls()) {
-          if (!visible(field) || !safeAction(field)) continue;
-          const choice = choiceFor(field);
-          if (choice?.kind === 'login' && field instanceof HTMLInputElement && (field.type === 'password' || choice.mark)) {
-            fields = 'password';
-            break;
+        void getMarks().then(() => {
+          if (!markPolicy) { respond(null); return; }
+          let fields: FillDiagnosisProbe['fields'] = 'none';
+          let conflict: string | undefined;
+          for (const field of controls()) {
+            if (!visible(field) || !safeAction(field)) continue;
+            const detected = fillKind(field);
+            if (!detected || loginFillKind(detected)) {
+              const reference = conflictOn(field);
+              if (reference && (!conflict || field === active)) conflict = reference;
+            }
+            const choice = choiceFor(field);
+            if (choice?.kind === 'login' && field instanceof HTMLInputElement && (field.type === 'password' || choice.mark)) fields = 'password';
+            if (choice?.kind === 'username' && fields === 'none') fields = 'username';
           }
-          if (choice?.kind === 'username') fields = 'username';
-        }
-        // Inspect only the embedding elements, not the documents inside them.
-        respond({ fields, embedded: hasVisibleEmbeddedPage(document) } satisfies FillDiagnosisProbe);
+          // Inspect only the embedding elements, not the documents inside them.
+          respond({ fields, conflict, embedded: hasVisibleEmbeddedPage(document) } satisfies FillDiagnosisProbe);
+        }).catch(() => respond(null));
+        return true;
+      }
+      if (message.type === 'settings-changed') { remove(); closePicker(); clearStage(); setMarkPolicy(); void refreshPageSettings(); return; }
+      if (message.type === 'vault-locked') {
+        remove(); closePicker(); clearLocked(false); clearStage(); ++markFetch;
+        setMarkPolicy(emptyLoginMarkPolicy());
         return;
       }
-      if (message.type === 'settings-changed') { remove(); closePicker(); clearStage(); void refreshPageSettings(); return; }
       if (message.type === 'mark-changed') {
-        remove(); clearLocked(true); clearStage(); void getMarks().then(() => { if (active?.matches(':focus')) icon(active); }); return;
+        const previous = markPolicy;
+        const url = location.href;
+        void getMarks().then(current => {
+          if (url !== location.href || current !== markPolicy) return;
+          if (menuKind && !menuPolicyMatches()) {
+            if (token) void autofillRequest({ type: 'close', token }).catch(() => undefined);
+            remove();
+          }
+          if (previous === markPolicy) return;
+          if (locked && loginFillKind(locked.kind)) clearLocked(true);
+          clearStage();
+          if (active?.matches(':focus')) icon(active);
+        });
+        return;
       }
       if (message.type === 'locked-end') { if (locked?.token === message.token) clearLocked(false); return; }
       if (message.type === 'locked-probe' || message.type === 'locked-menu' || message.type === 'locked-fill') {
@@ -439,7 +486,7 @@ export default defineContentScript({
             const choice = choiceFor(current.target);
             const ready = locked === current && !!current.notice?.isConnected && Date.now() < current.expires && validForm(current, choice);
             respond({ ready, url: location.href, markId: choice?.mark && markKey(choice.mark),
-              markSet: window === window.top && ['login', 'username', 'otp'].includes(current.kind) ? markSetKey(marks) : undefined,
+              markSet: loginFillKind(current.kind) ? markPolicy?.stamp : undefined,
               fields: [] });
           }, () => respond({ ready: false }));
           return true;
@@ -477,10 +524,10 @@ export default defineContentScript({
           if (token) void autofillRequest({ type: 'close', token }).catch(() => undefined);
           remove(); clearStage(); pendingSubmit = 0;
           picker = openMarkPicker(secret, async (draft: MarkDraft) => {
-            const saved = await autofillRequest<LoginMark[]>({ type: 'mark-save', token: secret, draft });
+            await autofillRequest({ type: 'mark-save', token: secret, draft });
             if (location.href === url && !ctx.isInvalid) {
               if (picker?.token === secret) closePicker();
-              marks = saved; ++markFetch;
+              await getMarks();
               note('已保存登录框标记。');
             }
           }, () => {
@@ -537,7 +584,7 @@ export default defineContentScript({
         host?.style.setProperty('visibility', 'hidden', 'important');
         try {
           const ready = !!menuTarget && visible(menuTarget) && safeAction(menuTarget) &&
-            (!menuMark || markForTarget(marks, menuTarget)?.mark === menuMark) && (!menuOrigin || validForm(menuOrigin));
+            menuPolicyMatches() && (!menuOrigin || validForm(menuOrigin));
           const fields = ready && !menuMark ? controls(menuTarget!.form ?? menuTarget!.getRootNode() as Document | ShadowRoot)
             .filter(field => field.form === menuTarget!.form && !fieldKey(field) && visible(field) && safeAction(field))
             .flatMap(field => [field.name, field.id]).filter(name => !!name && name.length <= 256).slice(0, 64) : [];
@@ -587,7 +634,8 @@ export default defineContentScript({
         host?.style.setProperty('visibility', 'hidden', 'important');
         const original = menuOrigin;
         const valid = original ? () => validForm(original) : undefined;
-        const result = message.url === location.href && message.kind === menuKind && menuTarget && (!valid || valid())
+        const result = message.url === location.href && message.kind === menuKind && menuTarget &&
+          menuPolicyMatches() && (!valid || valid())
           ? (menuMark ? fillMarked(marks, menuMark, menuTarget, menuKind!, message.payload as FillPayload, valid) :
             { filled: fillControls(menuTarget, menuKind!, message.payload as FillPayload, valid) })
           : { filled: false };

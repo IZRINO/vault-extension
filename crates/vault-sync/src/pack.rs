@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use crate::{batch, conflict::{self, Conflict, Draft, Staged}, device, merge, remote::{self, Replayed}};
+use crate::{batch, conflict::{self, Conflict, Draft, Staged}, device, login_marks, merge, remote::{self, Replayed}};
 use vault_core::crypto::VaultKeyHierarchy;
 use vault_core::error::VaultError;
 use vault_core::model::{VaultItem, VaultSnapshot};
@@ -198,6 +198,7 @@ fn merge_packs(
     output.items.clear();
     output.included_wal_ids.clear();
     output.hlc_timestamp = output.hlc_timestamp.max(theirs.0.hlc_timestamp);
+    output.login_marks = login_marks::merge_states(base.0.login_marks.as_ref(), ours.0.login_marks.as_ref(), theirs.0.login_marks.as_ref())?;
     output.device_registry = device::merge(&base.0.device_registry, &ours.0.device_registry, &theirs.0.device_registry)?;
     let mut staged = Staged::default();
     let label = |id: &str, local: bool| if local { our_authors.source(&ours.0.device_registry, id, sources.0) }
@@ -285,9 +286,8 @@ fn merge_packs(
 }
 
 fn read_snapshot(keys: &VaultKeyHierarchy, vault: &str, epoch: u64, head: &[u8], bytes: &[u8]) -> Result<VaultSnapshot, VaultError> {
-    let snapshot = crate::verified_snapshot(keys, vault, epoch, head, bytes)?;
     // This format cannot safely reserialize a snapshot containing fields it cannot read.
-    batch::check_snapshot(keys, &snapshot)?;
+    let snapshot = login_marks::read_verified(keys, vault, epoch, head, bytes)?;
     device::Provenance::read(&snapshot.sync_provenance)?;
     Ok(snapshot)
 }
@@ -297,6 +297,8 @@ pub struct PackInspection {
     count: u32,
     conflict_count: u32,
     draft_count: u32,
+    login_mark_conflicts: u32,
+    login_marks_supported: bool,
 }
 
 #[wasm_bindgen]
@@ -307,6 +309,10 @@ impl PackInspection {
     pub fn conflict_count(&self) -> u32 { self.conflict_count }
     #[wasm_bindgen(getter)]
     pub fn draft_count(&self) -> u32 { self.draft_count }
+    #[wasm_bindgen(getter)]
+    pub fn login_mark_conflicts(&self) -> u32 { self.login_mark_conflicts }
+    #[wasm_bindgen(getter)]
+    pub fn login_marks_supported(&self) -> bool { self.login_marks_supported }
 }
 
 #[wasm_bindgen]
@@ -317,7 +323,9 @@ pub fn wasm_sync_pack_inspect(key: Vec<u8>, wrap: Vec<u8>, head: &[u8], snap: &[
     let staged = Staged::open(&keys, &vault, staged)?;
     PackState::new((&snapshot, &staged))?;
     Ok(PackInspection { count: snapshot.items.iter().filter(|item| !item.trashed).count() as u32,
-        conflict_count: staged.rows.len() as u32, draft_count: staged.draft_count() as u32 })
+        conflict_count: staged.rows.len() as u32, draft_count: staged.draft_count() as u32,
+        login_mark_conflicts: login_marks::conflict_count(snapshot.login_marks.as_ref()),
+        login_marks_supported: snapshot.login_marks.is_some() })
 }
 
 fn materialize(keys: &VaultKeyHierarchy, vault: &str, template: &[u8], snapshot: VaultSnapshot, staged: &Staged) -> Result<Replayed, VaultError> {
@@ -340,8 +348,8 @@ pub fn wasm_sync_pack_adopt(
     let mut source = read_snapshot(&source_keys, &source_id, source_epoch, source_head, source)?;
     let target = read_snapshot(&target_keys, &target_id, target_epoch, target_head, target)?;
     let target_stage = Staged::open(&target_keys, &target_id, staged)?;
-    // Cross-vault adoption shares no credential ancestor. Carry only source credentials
-    // into the target's namespace, retaining the target's identity, registry and review state.
+    // Cross-vault adoption shares no ancestor. Keep the target identity, registry and
+    // review state and treat source marks as an independent import.
     let mut base = target.clone();
     base.items.clear();
     base.sync_provenance.clear();
@@ -349,8 +357,9 @@ pub fn wasm_sync_pack_adopt(
     incoming.items = std::mem::take(&mut source.items);
     incoming.hlc_timestamp = source.hlc_timestamp;
     let empty = Staged::default();
-    let (after, pending) = merge_packs((&base, &empty), (&incoming, &empty), (&target, &target_stage),
+    let (mut after, pending) = merge_packs((&base, &empty), (&incoming, &empty), (&target, &target_stage),
         ("本机", "网盘快照（来源未知）"))?;
+    after.login_marks = login_marks::import_marks(&target_keys, target.login_marks.as_ref(), source.login_marks.as_ref(), false)?.0;
     Ok(materialize(&target_keys, &target_id, target_head, after, &pending)?)
 }
 
@@ -413,16 +422,37 @@ fn restore_pack(
 }
 
 #[wasm_bindgen]
-pub fn wasm_sync_pack_restore(
+pub fn wasm_sync_pack_marks_preview(
     key: Vec<u8>, wrap: Vec<u8>, current_head: &[u8], current: &[u8], history_head: &[u8], history: &[u8],
-    current_staged: &[u8], history_staged: &[u8],
-) -> Result<Replayed, JsValue> {
+) -> Result<String, JsValue> {
     let (key, wrap) = (Zeroizing::new(key), Zeroizing::new(wrap));
     let (vault, epoch, keys) = crate::keys(&key, &wrap)?;
     let current = read_snapshot(&keys, &vault, epoch, current_head, current)?;
     let history = read_snapshot(&keys, &vault, epoch, history_head, history)?;
+    let summary = match login_marks::restore_marks(current.login_marks.as_ref(), history.login_marks.as_ref()) {
+        Err(error) if login_marks::is_limit(&error) => login_marks::RestoreSummary {
+            present: true, unavailable: true, ..login_marks::RestoreSummary::default()
+        },
+        result => result?.1,
+    };
+    Ok(summary.to_json())
+}
+
+#[wasm_bindgen]
+pub fn wasm_sync_pack_restore(
+    key: Vec<u8>, wrap: Vec<u8>, current_head: &[u8], current: &[u8], history_head: &[u8], history: &[u8],
+    current_staged: &[u8], history_staged: &[u8], include_marks: Option<bool>,
+) -> Result<Replayed, JsValue> {
+    let (key, wrap) = (Zeroizing::new(key), Zeroizing::new(wrap));
+    let (vault, epoch, keys) = crate::keys(&key, &wrap)?;
+    let current = read_snapshot(&keys, &vault, epoch, current_head, current)?;
+    let mut history = read_snapshot(&keys, &vault, epoch, history_head, history)?;
+    let historical_marks = history.login_marks.take();
     let (staged, history_staged) = (Staged::open(&keys, &vault, current_staged)?, Staged::open(&keys, &vault, history_staged)?);
-    let (snapshot, staged) = restore_pack(current, history, staged, &history_staged)?;
+    let (mut snapshot, staged) = restore_pack(current, history, staged, &history_staged)?;
+    if include_marks.unwrap_or(false) {
+        snapshot.login_marks = login_marks::restore_marks(snapshot.login_marks.as_ref(), historical_marks.as_ref())?.0;
+    }
     Ok(materialize(&keys, &vault, current_head, snapshot, &staged)?)
 }
 

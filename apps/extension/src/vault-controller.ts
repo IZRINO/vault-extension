@@ -20,7 +20,7 @@ import { DavProbeFailure, type DavDiagnosticTrace } from './sync/dav-diagnostics
 import { requireRemoteHistory, runDavSync, type SyncResult } from './sync/run';
 import { deviceProfile } from './sync/device-profile';
 import { listHistory, prepareRestore, restoreHistory, restoreHistoryLocally } from './sync/history';
-import { newPackVersionId, PackIntegrityError, PackTransport, preparePackVersion, type PackVersion } from './sync/pack-transport';
+import { LOGIN_MARKS_CAPABILITY, newPackVersionId, PackIntegrityError, PackTransport, preparePackVersion, type PackVersion } from './sync/pack-transport';
 import { openPackContent, openSetupRecovery, sealPackContent, sealSetupRecovery } from './sync/pack-content';
 import { applyPackFiles, applyPackView, combinePacks, equalPackBytes, fromPackMerge, hasPendingPackWork, inspectPack, latestPackWrap, loadPackContent, newPackAnchor,
   packGraph, packMaterial, runWholeSync, type PackView } from './sync/pack-sync';
@@ -28,7 +28,8 @@ import { emptySiteRules, openPackRules, preservePackRuleConflicts, resolvePackRu
 import { wholeHistory } from './sync/pack-history';
 import type { PasskeyCandidate, PasskeyPerformResult, PasskeyReply, PasskeyResolution, PasskeySelection, TrustedRequest } from './passkeys/protocol';
 import { checkScanSource, type ScanSource, type ScanTicket } from './qr-scan';
-import { markKey, markScope, markSetKey, sameMarkDraft, validLoginMark, validMarkDraft, type LoginMark } from './login-marks';
+import { emptyLoginMarkPolicy } from './login-marks';
+import { LoginMarks, readLoginMarkState, recordLoginMarkChange } from './login-mark-state';
 
 export const LOCK_ALARM = 'vault-lock';
 export const DAV_LEGACY_ALARM = 'vault-webdav-legacy';
@@ -137,6 +138,23 @@ export class VaultController {
   private generation = 0;
   private lastCaptureMs = -Infinity;
   private autofill?: AutofillSettings;
+  private readonly loginMarks = new LoginMarks(
+    () => ({ files: this.files!, session: this.session!, snapshot: () => this.engine!.login_marks_json() }),
+    async (files, check, loginMarkConflicts) => {
+      if (loginMarkConflicts === undefined) {
+        await store.saveVaultFiles(files, undefined, undefined, true);
+        this.files = files;
+        this.packRevision++;
+        check();
+      } else {
+        const saved = await this.persistMutation(files, check, { markOnly: true, loginMarkConflicts });
+        this.engine!.restore_from_session(this.session!.key, this.session!.wrap, saved.head, saved.snap);
+        await this.reflectDavProgress(check).catch(() => undefined);
+      }
+      this.loginMarks.clear();
+      this.onLoginMarksChanged();
+    },
+  );
   private auditAbort = new AbortController();
   private davAbort = new AbortController();
   private readonly davRequests = new DavRequestGate(() => { this.davClock = undefined; });
@@ -146,7 +164,8 @@ export class VaultController {
   private davRunning?: DavTarget;
   private packRevision = 0;
 
-  constructor(private readonly onSiteRulesChanged: () => void = () => {}, private readonly onLock: () => void = () => {}) {}
+  constructor(private readonly onSiteRulesChanged: () => void = () => {}, private readonly onLock: () => void = () => {},
+    private readonly onLoginMarksChanged: () => void = () => {}) {}
 
   get lockedForContinuation(): boolean {
     return !!this.files && !this.files.remoteKeyUpdate && this.engine?.is_unlocked() === false;
@@ -179,8 +198,8 @@ export class VaultController {
       const settings = await this.readAutofillSettings(check);
       if (!request.manual && resolveSiteFlags(settings.sites, url).inlineDisabled) throw new Error('此网站已停用填充。');
       if (request.frameId === 0) {
-        const marks = await this.dispatch({ type: 'login-mark', url: request.url }, check) as LoginMark[];
-        if (markSetKey(marks.filter(mark => mark.enabled)) !== request.markSet) throw new Error('登录框标记已变化，请重新点击。');
+        const { policy } = await this.loginMarks.page(url, check);
+        if (policy.stamp !== request.markSet) throw new Error('登录框标记已变化，请重新点击。');
       }
       const candidates = this.fillCandidates(url, request.kind, settings.equivalentDomains, 2);
       if (candidates.length !== 1 || candidates[0]!.id !== request.id || candidates[0]!.requireReprompt) {
@@ -206,8 +225,8 @@ export class VaultController {
       const settings = await this.readAutofillSettings(check);
       if (!request.manual && resolveSiteFlags(settings.sites, url).inlineDisabled) throw new Error('此网站已停用填充。');
       if (request.frameId === 0) {
-        const marks = await this.dispatch({ type: 'login-mark', url: request.url }, check) as LoginMark[];
-        if (markSetKey(marks.filter(mark => mark.enabled)) !== request.markSet) throw new Error('登录框标记已变化。');
+        const { policy } = await this.loginMarks.page(url, check);
+        if (policy.stamp !== request.markSet) throw new Error('登录框标记已变化。');
       }
       const account = this.loginFillData(request.id, false);
       if (!account || account.requireReprompt || account.username !== request.account ||
@@ -346,6 +365,7 @@ export class VaultController {
     this.session?.wrap.fill(0);
     this.session = undefined;
     this.autofill = undefined;
+    this.loginMarks.clear();
     this.auditAbort.abort(new Error('密码库已锁定，请重新解锁。'));
     this.auditAbort = new AbortController();
     this.davAbort.abort();
@@ -547,10 +567,20 @@ export class VaultController {
   }
 
   private async persistMutation(files: store.VaultFiles, check: () => void,
-    { resolvedAnchor, replacementClock, restoredConflicts }: { resolvedAnchor?: store.RemoteAnchor; replacementClock?: JournalClock; restoredConflicts?: Uint8Array } = {}) {
+    { resolvedAnchor, replacementClock, restoredConflicts, loginMarkConflicts, markOnly }: {
+      resolvedAnchor?: store.RemoteAnchor; replacementClock?: JournalClock; restoredConflicts?: Uint8Array;
+      loginMarkConflicts?: number; markOnly?: boolean;
+    } = {}) {
     const current = this.files!;
     const { key, wrap } = this.session!;
     const anchor = resolvedAnchor ?? await store.loadRemoteAnchor(files.vaultId);
+    check();
+    if (markOnly && !anchor?.pack) {
+      await store.saveVaultFiles(files, undefined, undefined, true);
+      this.files = files;
+      check();
+      return files;
+    }
     const { clock, legacy } = await store.loadJournal(current.vaultId);
     check();
     // Mark pending before a durable edit. If the worker stops between writes,
@@ -564,7 +594,7 @@ export class VaultController {
       const saved = marked ? { ...files, head: new Uint8Array(marked.head), snap: new Uint8Array(marked.snap) } : files;
       check();
       await store.saveRemoteAnchor({ ...anchor, conflicts: restoredConflicts ?? anchor.conflicts,
-        pack: { ...anchor.pack, dirty: true } }, saved, identity, false, false);
+        pack: { ...anchor.pack, dirty: true, ...(loginMarkConflicts !== undefined && { loginMarkConflicts }) } }, saved, identity, false, false);
       this.packRevision++;
       this.files = saved;
       check();
@@ -596,7 +626,8 @@ export class VaultController {
       const snap = result.snap_bytes;
       if (!snap.length) return 0; // An explicit no-op has no new encrypted snapshot.
       const files = { ...this.files!, head: result.head_bytes, snap, updatedAtMs: Date.now(),
-        changesSinceBackup: (this.files!.changesSinceBackup ?? 0) + result.count };
+        changesSinceBackup: (this.files!.changesSinceBackup ?? 0) + result.count,
+        everHadRecords: this.files!.everHadRecords || result.count > 0 };
       const saved = await this.persistMutation(files, check);
       if (saved !== files) this.engine!.restore_from_session(this.session!.key, this.session!.wrap, saved.head, saved.snap);
       return result.count;
@@ -620,6 +651,7 @@ export class VaultController {
       if (!this.session || !this.engine?.is_unlocked()) throw new Error('请先解锁本机密码库。');
       await this.verifyMaster({ method: 'master', secret: message.masterPassword }, check);
       if (await store.loadRemoteAnchor(this.files.vaultId)) throw new Error('此密码库已连接网盘。未创建新库。');
+      await this.loginMarks.migrate(check);
     } else this.validatePassword(message.masterPassword);
     if (!message.input && !this.session) throw new Error('请填写网盘连接信息。');
     await requireDavHealthy();
@@ -652,7 +684,7 @@ export class VaultController {
         if (version.keyEpoch !== keyEpoch) initial.head = new Uint8Array(await derive<number[]>('sync:rebase-wrap', [
           session.key, session.wrap, existing!.head, initial.head, initial.snap,
         ]));
-        const view = await inspectPack(session, initial);
+        const view = await inspectPack(session, initial, version);
         const rulesUnchanged = JSON.stringify(await openPackRules(session, view.rules)) === JSON.stringify(validatePackRules(localRules));
         const recoveryCode = recovery && await openSetupRecovery(material, version, recovery);
         check();
@@ -696,7 +728,7 @@ export class VaultController {
         action: 'track', id: journal.state.deviceId, tag: journal.state.tag, name: message.deviceName?.trim() || profile.suggestedName,
         system: profile.system, browser: profile.browserLabel, version: browser.runtime.getManifest().version, time: Date.now(),
       })]);
-      if (tracked.count === 0 && existing && (existing.everHadRecords || (existing.backedUpChangeCount ?? 0) + existing.changesSinceBackup > 0))
+      if (tracked.count === 0 && existing && (existing.everHadRecords ?? localChangeCount(existing) > 0))
         throw new Error('曾包含凭证的库目前为空，未向网盘发布。请先恢复本地数据。');
       const rules = await sealPackRules(session, localRules);
       const initial = fromPackMerge(tracked, rules);
@@ -705,13 +737,14 @@ export class VaultController {
       const head = new Uint8Array(genesis.head);
       check();
       const authenticated = await derive<RemoteHeadInfo>('sync:authenticate-head', [head, key, wrap]);
-      const view = { ...initial, head: new Uint8Array(authenticated.localHead), snap: new Uint8Array(genesis.snap) };
+      const view = await inspectPack(session, { ...initial, head: new Uint8Array(authenticated.localHead), snap: new Uint8Array(genesis.snap) });
       material = await packMaterial(session);
       check();
       const identity = { id: newPackVersionId(), vaultId };
       const cipher = await sealPackContent(material, identity, view);
       const version = await preparePackVersion({ ...identity, packageEncoding: transport.newPackageEncoding,
-        head, keyEpoch, parents: [], createdAt: Date.now() }, cipher);
+        head, keyEpoch, parents: [], createdAt: Date.now(),
+        requiredCapability: view.loginMarksSupported ? LOGIN_MARKS_CAPABILITY : undefined }, cipher);
       const recovery = output && await sealSetupRecovery(material, version, output.recoveryCode);
       check();
       await store.savePackSetup(endpoint, { version, ciphertext: cipher, source: sourceStamp, clock: journal.state, recovery });
@@ -741,7 +774,8 @@ export class VaultController {
   }
 
   private async joinRemoteVault(message: Extract<VaultMessage, { type: 'webdav-join' | 'webdav-merge' }>, check: () => void) {
-    const source = this.files, sourceSession = this.session;
+    const source = this.files;
+    const sourceSession = this.session;
     if (message.type === 'webdav-merge') {
       if (!source || !sourceSession || !this.engine?.is_unlocked()) throw new Error('请先解锁本机源库。');
       if (await store.loadRemoteAnchor(source.vaultId)) throw new Error('此库已连接网盘。请使用加密备份迁移到另一密码库。');
@@ -930,17 +964,22 @@ export class VaultController {
     if (!files || !target || target.vaultId !== files.vaultId) return;
     const anchor = await store.loadRemoteAnchor(files.vaultId);
     const itemConflicts = anchor?.conflictCount ?? 0;
+    const loginMarkConflicts = anchor?.pack?.loginMarkConflicts ?? 0;
     const siteConflicts = anchor?.pack?.ruleConflicts ?? 0;
     const pending = !!anchor && (anchor.pack ? hasPendingPackWork({ ...anchor, pack: { ...anchor.pack, checkFailed: false } }) :
       !!(anchor.draftCount || anchor.outbox || anchor.rotationFrom != null || anchor.localRestoreHeld || await store.hasPendingWal(files.vaultId)));
     check();
     // Only the verified, settled snapshot covers this local revision, not an earlier receipt or directory check.
-    const covered = anchor && !pending && !itemConflicts && !siteConflicts && update.writable && update.writableSyncAt !== undefined;
+    const localMarksNeedBackup = !anchor?.pack && (files.loginMarkLastChangeCount ?? 0) > (files.backedUpChangeCount ?? 0);
+    const covered = anchor && !pending && !itemConflicts && !siteConflicts && !loginMarkConflicts && !localMarksNeedBackup &&
+      update.writable && update.writableSyncAt !== undefined;
     const changed = await saveDavProgress(target, {
-      conflicts: update.linked === false ? 0 : itemConflicts + siteConflicts,
+      conflicts: update.linked === false ? 0 : itemConflicts + siteConflicts + loginMarkConflicts,
       itemConflicts: update.linked === false ? 0 : itemConflicts,
+      loginMarkConflicts: update.linked === false ? 0 : loginMarkConflicts,
       pending: update.linked === false ? false : pending, ...update,
       ...(covered && { writableSyncChangeCount: localChangeCount(files) }),
+      ...(localMarksNeedBackup && { writableSyncChangeCount: undefined }),
     }, check);
     if (changed) this.notifyDavIndicator();
   }
@@ -969,6 +1008,7 @@ export class VaultController {
     return { ...state, indicator, linked: true, writeVerified, conflicts: anchor.conflictCount ?? 0, drafts: anchor.draftCount ?? 0,
       localRestoreHeld: !!anchor.localRestoreHeld, ...(anchor.pack && { format: 'pack' as const, siteRulesPending: anchor.pack.siteRules === 'pending',
         siteRulesApplied: anchor.pack.siteRules === 'applied', siteRuleConflicts: anchor.pack.ruleConflicts ?? 0,
+        loginMarkConflicts: anchor.pack.loginMarkConflicts ?? 0,
         pending: hasPendingPackWork(anchor), checkFailed: anchor.pack.checkFailed === true }) };
   }
 
@@ -1021,6 +1061,7 @@ export class VaultController {
 
   private async prepareDavSync(message: DavSyncMessage, check: () => void): Promise<SyncResult | { run(): Promise<SyncResult> }> {
     if (!this.session || !this.files || !this.engine?.is_unlocked()) return { kind: 'locked', pending: false };
+    await this.loginMarks.migrate(check);
     const { files, session } = this;
     const anchor = await store.loadRemoteAnchor(files.vaultId);
     check();
@@ -1167,6 +1208,7 @@ export class VaultController {
         observeData: () => { observedData = true; },
         commit: async (next, current, consume, clock) => {
           check();
+          if (current !== files) current = await this.keepLegacyLoginMarks(this.files!, current, check);
           await store.saveRemoteAnchor(next, current, clock, false, consume);
           check();
           if (current !== files) {
@@ -1192,11 +1234,27 @@ export class VaultController {
     progress?: DavProgressUpdate & { target?: DavTarget }) {
     check();
     const previous = this.files;
+    const oldMarks = this.engine!.login_marks_json();
+    const applyingMigration = files.loginMarksMigrated && !previous?.loginMarksMigrated;
+    if (!applyingMigration && previous?.vaultId === files.vaultId &&
+        (files.loginMarkChoices !== previous.loginMarkChoices || files.loginMarksMigrated !== previous.loginMarksMigrated)) {
+      files = { ...files, loginMarkChoices: previous.loginMarkChoices, loginMarksMigrated: previous.loginMarksMigrated };
+    }
+    if (previous?.snap !== files.snap && files.loginMarkChoices && !next.observedHead) {
+      const state = await readLoginMarkState(this.session!, files, check);
+      const loginMarkChoices = await this.loginMarks.keepAdoption(files, state, check);
+      if (loginMarkChoices !== files.loginMarkChoices) files = { ...files, loginMarkChoices };
+    }
+    check();
     await store.saveRemoteAnchor(next, files, undefined, false, false);
     check();
     if (previous !== files) {
       this.files = files;
       this.engine!.restore_from_session(this.session!.key, this.session!.wrap, files.head, files.snap);
+      if (oldMarks !== this.engine!.login_marks_json()) {
+        this.loginMarks.clear();
+        this.onLoginMarksChanged();
+      }
       if (next.pack?.siteRules === 'applied' && files.packRules && (!previous?.packRules || !equalPackBytes(files.packRules, previous.packRules))) {
         this.autofill = undefined;
         this.onSiteRulesChanged();
@@ -1206,6 +1264,15 @@ export class VaultController {
     await this.reflectDavProgress(check, progress).catch(() => undefined);
     this.notifyDavIndicator();
     notifyDavPending();
+  }
+
+  private async keepLegacyLoginMarks(before: store.VaultFiles, after: store.VaultFiles, check: () => void) {
+    if (this.engine!.login_marks_json() === 'null') return after;
+    const { key, wrap } = this.session!;
+    const kept = await derive<ReplayOutput | null>('sync:keep-local-login-marks',
+      [key, wrap, before.head, before.snap, after.head, after.snap]);
+    check();
+    return kept ? { ...after, head: new Uint8Array(kept.head), snap: new Uint8Array(kept.snap) } : after;
   }
 
   private async reviewConflicts(message: Extract<VaultMessage, { type: 'webdav-conflicts' | 'webdav-resolve-preview' | 'webdav-resolve' }>, check: () => void) {
@@ -1265,8 +1332,11 @@ export class VaultController {
         let restoredLocally = false;
         try {
           const transport = new PackTransport(config, context);
-          const prepared = await wholeHistory(transport, material, anchor, session, files, config.writeVerified === true, check,
-            message.type === 'webdav-history' ? undefined : message.id);
+          const migration = message.type === 'webdav-history' ? { files, stamp: undefined } : await this.loginMarks.previewMigration(check);
+          const binding = migration.stamp === undefined ? undefined : { snap: files.snap, stamp: migration.stamp };
+          const prepared = await wholeHistory(transport, material, anchor, session, migration.files, config.writeVerified === true, check,
+            message.type === 'webdav-history' ? undefined : message.id,
+            message.type !== 'webdav-history' && message.includeMarks === true, binding);
           if (message.type === 'webdav-history') return await prepared.list();
           const { view, guard, preview } = await prepared.preview();
           if (message.type === 'webdav-history-preview') return preview;
@@ -1276,11 +1346,14 @@ export class VaultController {
           const readOnly = message.destination === 'local';
           if (!readOnly && guard.blocked) throw new Error('恢复结果为空库，已拦截向网盘发布。');
           const next = applyPackView({ ...anchor, localRestoreHeld: readOnly, pack: { ...anchor.pack, dirty: true } }, view);
-          const restored = { ...applyPackFiles(files, view), changesSinceBackup: files.changesSinceBackup + 1 };
+          const restored = { ...applyPackFiles(migration.files, view),
+            ...(message.includeMarks && preview.loginMarks?.present ? recordLoginMarkChange(migration.files) :
+              { changesSinceBackup: migration.files.changesSinceBackup + 1 }) };
           this.packRevision++;
           await this.markDavPending(files.vaultId, check);
           await this.commitWholePack(next, restored, check);
           restoredLocally = true;
+          if (binding) await this.loginMarks.dropMigratedBlob();
           if (!readOnly) {
             const target = await savedDavTarget(files.vaultId);
             const prior = target && await readDavProgress(target);
@@ -1304,6 +1377,7 @@ export class VaultController {
       const client = new WebDavClient(config, context);
       // Keep the connection credentials until the last request in the operation finishes.
       if (message.type === 'webdav-history') return await listHistory(client, anchor, session, files);
+      if (message.includeMarks === true) throw new Error('增量同步的历史版本不含登录框标记。');
       if (await store.hasPendingWal(files.vaultId)) throw new Error('本机仍有待上传的编辑，请先同步再恢复历史。');
       const prepared = await prepareRestore(client, anchor, session, files, message.id);
       check();
@@ -1327,9 +1401,10 @@ export class VaultController {
       const count = await restoreHistory(client, anchor, session, files, prepared, clock, message.stamp, check,
         (version, pendingCompaction) => store.saveRemoteAnchor({ ...anchor, pendingCompaction }, files, version, false, false), async (next, committed) => {
           check();
-          await store.saveRemoteAnchor(next, committed, undefined, false, false);
+          const locallyKept = await this.keepLegacyLoginMarks(files, committed, check);
+          await store.saveRemoteAnchor(next, locallyKept, undefined, false, false);
           check();
-          reload(committed);
+          reload(locallyKept);
         });
       await this.reflectDavProgress(check, { target, linked: true, ...davResultProgress({ kind: 'synced', pending: false },
         { writable: true, observedData: true, writableSyncAt: prior?.writableSyncAt }) });
@@ -1570,6 +1645,10 @@ export class VaultController {
       if (!engine.is_unlocked() || !this.session) return { sites: {}, equivalentDomains: [] };
       return this.readAutofillSettings(check);
     }
+    if (message.type === 'login-mark-policy') {
+      if (!engine.is_unlocked() || !this.session || !this.files) return emptyLoginMarkPolicy();
+      return (await this.loginMarks.page(webUrl(message.url), check)).policy;
+    }
     if (message.type === 'strength') return JSON.parse(core.wasm_evaluate_password_strength(message.password, JSON.stringify(message.hints)));
     if (message.type === 'create') {
       if (this.files) throw new Error('本机已有密码库，不能覆盖。');
@@ -1582,7 +1661,7 @@ export class VaultController {
         const output = await derive<Created>('wasm_create_new_vault', [message.masterPassword, params.mCostKib, params.tCost, params.pCost, key, Date.now()]);
         check();
         this.files = { head: new Uint8Array(output.head), snap: new Uint8Array(output.snap), vaultId: output.vaultId,
-          keyEpoch: output.keyEpoch, updatedAtMs: Date.now(), changesSinceBackup: 0, remoteKeyUpdate: false };
+          keyEpoch: output.keyEpoch, updatedAtMs: Date.now(), changesSinceBackup: 0, remoteKeyUpdate: false, everHadRecords: false };
         await store.saveVaultFiles(this.files);
         await this.activate(key, output.wrap, check);
         return { recoveryCode: output.recoveryCode, vaultId: output.vaultId };
@@ -1642,7 +1721,8 @@ export class VaultController {
       if (code.kind === 'hotp' || code.validTo === null) throw invalid();
       return { kind: code.kind, value: code.value, validTo: code.validTo, nextValue: code.nextValue } satisfies TimedOtpCode;
     }
-    if (message.type !== 'autofill-has-login' && (message.type !== 'login-mark' || message.change)) await this.touch();
+    if (message.type !== 'autofill-has-login' && message.type !== 'login-mark-conflicts' &&
+        (message.type !== 'login-mark' || message.change)) await this.touch();
     check();
     const session = this.session;
     switch (message.type) {
@@ -1799,52 +1879,14 @@ export class VaultController {
             return item.data.username === message.username && item.data.password === message.password && this.autofillMatches(item, 'login', url, message.groups);
           });
       }
-      case 'login-mark': {
-        const scope = await markScope(webUrl(message.url));
-        if (!scope && message.change) throw new Error('此页面的地址不适合保存长期标记。');
-        if (!scope) return [];
-        const { loginMarksSealed } = await browser.storage.local.get('loginMarksSealed') as {
-          loginMarksSealed?: { vaultId: string; bytes: number[] };
-        };
-        let marks: LoginMark[] = [];
-        if (loginMarksSealed?.vaultId === this.files!.vaultId) {
-          const result = JSON.parse(await derive<string>('open-preferences', [session.key, session.wrap,
-            new Uint8Array(loginMarksSealed.bytes)])) as unknown;
-          if (!Array.isArray(result) || result.length > 128 || !result.every(validLoginMark)) {
-            throw new Error('无法读取登录框标记。');
-          }
-          marks = result;
-        }
-        check();
-        const inScope = (mark: LoginMark) => mark.origin === scope.origin && mark.route === scope.route;
-        const change = message.change;
-        if (!change) return marks.filter(inScope);
+      case 'login-mark':
+        if (!message.change) return (await this.loginMarks.page(webUrl(message.url), check, true)).marks;
         if (!confirmPageSource) throw new Error('仅可通过标记界面管理登录框规则。');
-        const index = marks.findIndex(mark => inScope(mark) && markKey(mark) === change.key);
-        const current = marks[index];
-        if (change.key !== undefined && !current) throw new Error('此标记已经变化，请重新打开网站设置。');
-        if (change.action !== 'delete' && current?.revision === 0xffff_ffff) throw new Error('标记修改次数已达上限。');
-        if (change.action === 'replace') {
-          if (!validMarkDraft(change.draft) || index < 0 && marks.length >= 128) throw new Error('登录框标记无效，或已达到 128 条上限。');
-          if (marks.some(mark => mark !== current && inScope(mark) && sameMarkDraft(mark, change.draft))) {
-            throw new Error('这一组登录框已有标记，请选择原标记后修改。');
-          }
-          const updated: LoginMark = { ...change.draft, ...scope, version: 1, id: current?.id ?? crypto.randomUUID(),
-            revision: (current?.revision ?? 0) + 1, enabled: true };
-          if (index < 0) marks.push(updated); else marks[index] = updated;
-        } else {
-          if (!current) throw new Error('此标记已经变化，请重新打开网站设置。');
-          if (change.action === 'enable' && typeof change.enabled === 'boolean') {
-            marks[index] = { ...current, enabled: change.enabled, revision: current.revision + 1 };
-          } else if (change.action === 'delete') marks.splice(index, 1);
-          else throw new Error('无效的标记操作。');
-        }
-        const bytes = await derive<number[]>('seal-preferences', [session.key, session.wrap, JSON.stringify(marks)]);
-        await confirmPageSource();
-        check();
-        await browser.storage.local.set({ loginMarksSealed: { vaultId: this.files!.vaultId, bytes } });
-        return marks.filter(inScope);
-      }
+        return this.loginMarks.edit(webUrl(message.url), message.change, check, confirmPageSource);
+      case 'login-mark-conflicts':
+        return this.loginMarks.review(check);
+      case 'login-mark-resolve':
+        return this.loginMarks.resolve(message.token, message.keep, message.adopt === true, check);
       case 'autofill-save-target':
       case 'autofill-save': {
         const url = webUrl(message.url);
@@ -2017,6 +2059,7 @@ export class VaultController {
       case 'export': {
         await this.verifyMaster(message.proof, check);
         this.validatePassword(message.password);
+        await this.loginMarks.migrate(check);
         const bytes = await derive<number[]>('wasm_export_vaultpack', [session.key, session.wrap, this.files.head, this.files.snap, message.password, Date.now()]);
         check();
         const { vaultId, keyEpoch } = this.files;
@@ -2051,7 +2094,7 @@ export class VaultController {
             !Array.isArray(message.bytes) || !message.bytes.length || message.bytes.length > MAX_VAULTPACK_BYTES ||
             !message.bytes.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255))
           throw new Error('请选择不超过 16 MiB 的备份，并输入文件密码。');
-        const files = this.files;
+        const files = this.files!;
         const anchor = await store.loadRemoteAnchor(files.vaultId);
         check();
         if (message.proof?.method === 'recovery') {
@@ -2064,25 +2107,41 @@ export class VaultController {
         } else await this.verifyMaster(message.proof, check);
         const bytes = new Uint8Array(message.bytes), now = Date.now();
         try {
+          const includeMarks = message.includeMarks === true;
           const staged = anchor?.pack ? new Uint8Array(anchor.conflicts ?? []) : undefined;
-          const stamp = (await Promise.all([digestHex(bytes), digestHex(new Uint8Array(files.head)), digestHex(new Uint8Array(files.snap)),
-            ...(staged ? [digestHex(staged)] : [])])).join(':');
+          const migration = await this.loginMarks.previewMigration(check);
+          const binding = (await Promise.all([digestHex(bytes), digestHex(new Uint8Array(files.head)), digestHex(new Uint8Array(files.snap)),
+            ...(staged ? [digestHex(staged)] : []), ...(migration.stamp ? [migration.stamp] : [])])).join(':');
+          const stamp = `${binding}:${includeMarks ? 'marks' : 'keep'}`;
           const confirm = message.type === 'import';
           if (confirm && message.stamp !== stamp) throw new Error('备份文件或目标库已变化，请重新预览。');
           check();
-          const { added, updated, skipped, head: nextHead, snap: nextSnap, conflicts } =
+          const { added, updated, skipped, loginMarks, head: nextHead, snap: nextSnap, conflicts } =
             await derive<Omit<VaultPackPreview, 'stamp'> & { head: number[]; snap: number[]; conflicts: number[] }>('sync:import-pack',
-              [session.key, session.wrap, files.head, files.snap, bytes, message.password, now, confirm, staged]);
+              [session.key, session.wrap, migration.files.head, migration.files.snap, bytes, message.password, now, confirm, staged, includeMarks]);
           check();
-          if (!confirm) return { added, updated, skipped, stamp } satisfies VaultPackPreview;
+          if (!confirm) return { added, updated, skipped, stamp,
+            ...(loginMarks?.present && { loginMarks, ...(!loginMarks.unavailable && { marksStamp: `${binding}:marks` }) }) } satisfies VaultPackPreview;
           const count = added + updated;
-          if (!count) return 0;
+          const markChanged = includeMarks && loginMarks?.changed === true;
+          const reply = includeMarks && loginMarks ? { count, loginMarks } : count;
+          if (!count && !markChanged) return reply;
           const head = new Uint8Array(nextHead), snap = new Uint8Array(nextSnap);
-          const saved = await this.persistMutation({ ...files, head, snap, updatedAtMs: now,
-            changesSinceBackup: files.changesSinceBackup + count, everHadRecords: files.everHadRecords || added > 0 }, check,
-            { restoredConflicts: staged && new Uint8Array(conflicts) });
+          const next = { ...migration.files, head, snap, updatedAtMs: now,
+            ...(markChanged ? recordLoginMarkChange(migration.files, count) : { changesSinceBackup: migration.files.changesSinceBackup + count }),
+            everHadRecords: added > 0 || (files.everHadRecords ?? localChangeCount(files) > 0) };
+          const marks = markChanged ? await readLoginMarkState(session, next, check) : undefined;
+          if (marks) next.loginMarkChoices = await this.loginMarks.keepAdoption(next, marks, check);
+          const saved = await this.persistMutation(next, check, { restoredConflicts: staged && new Uint8Array(conflicts),
+            loginMarkConflicts: marks?.conflicts.length ?? migration.conflicts, markOnly: !count });
           engine.restore_from_session(session.key, session.wrap, saved.head, saved.snap);
-          return count;
+          if (migration.stamp) await this.loginMarks.dropMigratedBlob();
+          if (marks || migration.stamp) {
+            this.loginMarks.clear();
+            this.onLoginMarksChanged();
+            await this.reflectDavProgress(check).catch(() => undefined);
+          }
+          return reply;
         } finally { bytes.fill(0); }
       }
       case 'preview-browser-csv':

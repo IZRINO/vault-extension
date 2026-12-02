@@ -14,7 +14,7 @@ export interface DavConnectionStatus {
   linked?: boolean; writeVerified?: boolean; conflicts?: number; drafts?: number; localRestoreHeld?: boolean; format?: 'pack'; pending?: boolean;
   connection?: SavedDavSummary;
   indicator?: DavIndicator;
-  siteRulesPending?: boolean; siteRulesApplied?: boolean; siteRuleConflicts?: number; checkFailed?: boolean;
+  siteRulesPending?: boolean; siteRulesApplied?: boolean; siteRuleConflicts?: number; loginMarkConflicts?: number; checkFailed?: boolean;
 }
 interface SavedDavSummary { provider: WebDavInput['provider']; directory: string; username: string }
 type TestedProbe = DavProbe & { createPending?: true };
@@ -39,6 +39,7 @@ export interface DavTarget { vaultId: string; targetId: string }
 export type DavOutcome = 'failed' | 'empty' | 'confirm-deletion' | 'key-update' | 'waiting' | 'settled';
 interface DavProgress extends DavTarget {
   linked: boolean; writable: boolean; conflicts: number; pending: boolean; outcome?: DavOutcome; itemConflicts?: number;
+  loginMarkConflicts?: number;
   lastSuccessAt?: number; cloudCopyAt?: number; writableSyncAt?: number; writableSyncChangeCount?: number;
 }
 type DavState = 'off' | 'blocked' | 'conflicts' | 'running' | 'failed' | 'waiting' | 'synced';
@@ -49,6 +50,7 @@ export interface DavIndicator {
   action?: 'sync' | 'retry' | 'merge' | 'verify-writes' | 'settings';
   conflicts?: number;
   itemConflicts?: number;
+  loginMarkConflicts?: number;
   pending?: boolean;
   lastSuccessAt?: number;
   cloudCopyAt?: number;
@@ -118,7 +120,7 @@ export async function davIndicator(running?: DavTarget, unlocked?: boolean): Pro
   if (paused) return result('blocked', 'settings', pauseReasons[paused]);
   if (progress?.outcome === 'key-update') return result('blocked', 'settings', '请先验证网盘密码库的新主密码。');
   if (progress?.conflicts) return { ...result('conflicts', 'merge', `${progress.conflicts} 项变更等待合并。`),
-    conflicts: progress.conflicts, itemConflicts: progress.itemConflicts };
+    conflicts: progress.conflicts, itemConflicts: progress.itemConflicts, loginMarkConflicts: progress.loginMarkConflicts };
   if (unlocked && matchesTarget(target, running)) return result('running');
   if (progress?.outcome === 'failed') return result('failed', 'retry', '上次同步检查失败，本机修改已保留。');
   if (progress?.outcome === 'empty') return result('failed', 'settings', '本机没有有效凭证，未上传到网盘。');

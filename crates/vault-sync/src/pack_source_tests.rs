@@ -27,7 +27,7 @@ fn reconfirming_an_older_clients_unpublished_restore_repairs_only_that_backup_an
     let saved = staged.seal(&keys, &vault).unwrap();
     let stamp = |wire: &[u8]| crate::wasm_sync_conflicts(key.clone(), wrap.clone(), wire, false).unwrap();
     let import = |head: &[u8], snap: &[u8], staged: &[u8], confirm| crate::wasm_sync_import_pack(key.clone(), wrap.clone(), head, snap,
-        backup.clone(), "fixture-file-secret".into(), 200., confirm, Some(staged.to_vec())).unwrap();
+        backup.clone(), "fixture-file-secret".into(), 200., confirm, Some(staged.to_vec()), None).unwrap();
     let preview = import(&local.head(), &local.snap(), &saved, false);
     assert_eq!((preview.added(), preview.updated(), preview.skipped()), (0, 1, 0));
     assert!(preview.head().is_empty() && preview.snap().is_empty() && preview.conflicts().is_empty());
@@ -94,6 +94,6 @@ fn two_remote_authors_in_one_pack_appear_in_review_and_in_the_displaced_password
     assert_eq!(review_source(merge(&base, &laptop, &marked), "first"), "Work phone");
     // An explicit historical restore takes the author of the restored value.
     let historical = crate::wasm_sync_pack_restore(key.clone(), wrap.clone(), &laptop.head(), &laptop.snap(),
-        &phone.head(), &phone.snap(), &[], &[]).unwrap();
+        &phone.head(), &phone.snap(), &[], &[], None).unwrap();
     assert_eq!(review_source(merge(&base, &local, &historical), "second"), "Work phone");
 }

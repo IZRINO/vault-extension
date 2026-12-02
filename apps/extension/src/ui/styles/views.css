@@ -544,7 +544,8 @@ details.site-options > summary {
   border: 0;
 }
 
-.sync-conflicts h3 {
+.sync-conflicts h3,
+.sync-review-title {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -613,7 +614,91 @@ details.site-options > summary {
   overflow-wrap: anywhere;
 }
 
+.mark-review,
+.mark-restore {
+  gap: 8px;
+  min-width: 0;
+  padding-block-start: 12px;
+  border-block-start: 1px solid var(--line);
+}
+
+.sync-review-title {
+  font-size: var(--t-l);
+}
+
+.mark-review h2,
+.mark-restore h2,
+.mark-restore h3,
+.mark-restore h4 {
+  margin-block: 0;
+}
+
+.mark-details,
+.mark-comparison {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.mark-details > div,
+.mark-comparison > div {
+  border-block-end: 1px solid var(--line);
+  padding-block-end: 8px;
+}
+
+.mark-details dt,
+.mark-comparison dt {
+  font-weight: 600;
+}
+
+.mark-details dd,
+.mark-comparison dd {
+  margin: 2px 0 0;
+}
+
+.mark-comparison-values {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  gap: 4px 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mark-comparison-values li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
+.mark-comparison-values b {
+  color: var(--ink-2);
+  font-size: var(--t-s);
+}
+
+.mark-review .check,
+.mark-restore .check {
+  min-height: 28px;
+  align-items: center;
+}
+
+.mark-review .check input,
+.mark-restore .check input {
+  margin-block-start: 0;
+}
+
+.mark-pending summary > span {
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 380px) {
+  .mark-comparison-values {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .sync-diff-row:not(.sync-diff-versions) {
     grid-template-columns: minmax(0, 1fr);
     gap: 0;

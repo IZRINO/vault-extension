@@ -39,9 +39,9 @@ async function observeOtpMessages(pages) {
     const shapes = {
       vault: { open: [], status: [], list: [], get: ['id', 'proof'], 'read-otp': ['id', 'handle'],
         'next-hotp': ['id', 'proof'], 'copy-sensitive': ['value'], 'webdav-status': [], 'webdav-indicator': [], 'autofill-settings': [] },
-      'vault-autofill': { flags: [], pending: [], 'mark-get': [], 'mark-manage': ['page'], 'mark-match': ['page'], 'site-rules': ['origin'],
-        begin: ['kind', 'manual'], menu: ['token'], close: ['token'], fill: ['token', 'id', 'confirmCrossOrigin', 'copyOtp', 'proof'] },
-      'vault-event': { locked: [], 'sync-changed': [], 'webdav-indicator': [] },
+      'vault-autofill': { flags: [], pending: [], 'mark-get': [], 'mark-policy': [], 'mark-manage': ['page'], 'mark-match': ['page'], 'site-rules': ['origin'],
+        begin: ['kind', 'manual', 'generic'], menu: ['token'], close: ['token'], fill: ['token', 'id', 'confirmCrossOrigin', 'copyOtp', 'proof'] },
+      'vault-event': { locked: [], 'sync-changed': [], 'webdav-indicator': [], 'login-marks-changed': [] },
     };
     const field = (name, value) => {
       if (name === 'id') return typeof value === 'string' && uuid.test(value);
@@ -50,6 +50,7 @@ async function observeOtpMessages(pages) {
       if (name === 'proof') return value == null || Object.keys(value).sort().join(',') === 'method,secret' &&
         ['master', 'pin'].includes(value.method) && typeof value.secret === 'string' && !/otpauth(?:-migration)?:|^[A-Z2-7]{16,}=*$/i.test(value.secret);
       if (name === 'kind') return value === 'otp';
+      if (name === 'generic') return value === true;
       if (name === 'origin') { try { return new URL(value).origin === value && /^https?:\/\//.test(value); } catch { return false; } }
       if (name === 'page') {
         if (!value || Object.keys(value).sort().join(',') !== 'tabId,url,windowId' ||

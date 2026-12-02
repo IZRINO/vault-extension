@@ -25,6 +25,11 @@ export default defineBackground(() => {
   }, () => {
     autofill.clear();
     passkeys.stop();
+    notifyAutofill('vault-locked');
+  }, () => {
+    autofill.loginMarksChanged();
+    notifyAutofill('mark-changed');
+    void browser.runtime.sendMessage({ target: 'vault-event', type: 'login-marks-changed' }).catch(() => undefined);
   });
   const autofill = new AutofillController(vault);
   const passkeys = new PasskeyController(vault);
@@ -74,9 +79,10 @@ export default defineBackground(() => {
   });
   // The browser can discard its alarms while the service worker is away.
   updateDavSchedule();
-  const notifyAutofill = (type: 'settings-changed' | 'site-settings-changed') =>
+  const notifyAutofill = (type: 'settings-changed' | 'site-settings-changed' | 'mark-changed' | 'vault-locked') =>
     browser.tabs.query({}).then(tabs => Promise.allSettled(tabs.filter(tab => tab.id != null)
-      .map(tab => browser.tabs.sendMessage(tab.id!, { target: 'vault-fill', type })))).catch(() => undefined);
+      .map(tab => browser.tabs.sendMessage(tab.id!, { target: 'vault-fill', type },
+        type === 'mark-changed' ? { frameId: 0 } : undefined)))).catch(() => undefined);
   const siteChanged = (rule: string, flags: Partial<SiteFlags>) => {
     if (flags.passkeyDisabled === true) passkeys.stop(undefined, rule);
     autofill.siteChanged(rule, flags);
@@ -113,7 +119,7 @@ export default defineBackground(() => {
       return true;
     }
     if (message?.target !== 'vault') return;
-    if (['webdav-scheduled', 'autofill-save', 'autofill-save-target', 'autofill-has-login', 'login-mark'].includes(message.type)) {
+    if (['webdav-scheduled', 'autofill-save', 'autofill-save-target', 'autofill-has-login', 'login-mark', 'login-mark-policy'].includes(message.type)) {
       respond({ ok: false, error: '无效的内部消息。' });
       return;
     }

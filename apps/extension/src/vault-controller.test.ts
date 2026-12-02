@@ -15,6 +15,7 @@ import { wasm_sync_authenticate_head, wasm_sync_compact, wasm_sync_create_genesi
   wasm_sync_replay, wasm_sync_restore_content, wasm_sync_verify_snapshot, wasm_sync_write_guard,
   type Replayed } from '../../../crates/vault-sync/pkg/vault_sync.js';
 import initSync, { wasm_make_local_wal, wasm_sync_conflicts, wasm_sync_devices, wasm_sync_device_change, wasm_sync_guard_staged, wasm_sync_import_pack,
+  wasm_sync_keep_local_login_marks, wasm_sync_login_marks_change, wasm_sync_login_marks_read, wasm_sync_pack_marks_preview,
   wasm_sync_pack_edit, wasm_sync_pack_merge, wasm_sync_verify_recovery, wasm_verify_local_wal } from '../../../crates/vault-sync/pkg/vault_sync.js';
 import { prepareBrowserCsv } from './browser-csv';
 import { isVaultPage } from './sender-policy';
@@ -26,11 +27,12 @@ import { savePackSetup } from './vault-storage';
 import { webDavConfig, type WebDavInput } from './sync/webdav';
 import { VaultController } from './vault-controller';
 import { AutofillController } from './autofill-controller';
-import { markKey, markSetKey, type LoginMark, type MarkDraft } from './login-marks';
+import { markKey, markScope, type LoginMark, type LoginMarkPolicy, type MarkDraft } from './login-marks';
+import { readLoginMarkChoices, sealLoginMarkChoices, type LoginMarkChoices } from './login-mark-state';
 import { offscreen } from './bridge';
 import { zip } from './test-fixtures/zip';
 import type { AuthBackupPreview, BackupExport, BrowserCsvPreview, EntePreview, HotpCode, ItemDetailData, MigrationPreview,
-  SyncRestorePreview, VaultPackPreview, VaultStatus, VaultItem, ItemSummary, VaultMessage } from './vault-messages';
+  SyncRestorePreview, VaultPackImportResult, VaultPackPreview, VaultStatus, VaultItem, ItemSummary, VaultMessage } from './vault-messages';
 import type { JournalCommit, LocalSettings, RemoteAnchor, SessionState, VaultFiles } from './vault-storage';
 
 const state = vi.hoisted(() => ({ files: undefined as VaultFiles | undefined, session: undefined as SessionState | undefined,
@@ -104,9 +106,21 @@ vi.mock('./bridge', () => ({
     if (operation === 'sync:restore-content') return syncReplay(wasm_sync_restore_content(...args as Parameters<typeof wasm_sync_restore_content>));
     if (operation === 'sync:pack-merge') return syncReplay(wasm_sync_pack_merge(...args as Parameters<typeof wasm_sync_pack_merge>));
     if (operation === 'sync:pack-restore') return syncReplay(wasm_sync_pack_restore(...args as Parameters<typeof wasm_sync_pack_restore>));
+    if (operation === 'sync:pack-marks-preview') return wasm_sync_pack_marks_preview(...args as Parameters<typeof wasm_sync_pack_marks_preview>);
+    if (operation === 'sync:login-marks-read') return wasm_sync_login_marks_read(...args as Parameters<typeof wasm_sync_login_marks_read>);
+    if (operation === 'sync:login-marks-change') {
+      const result = wasm_sync_login_marks_change(...args as Parameters<typeof wasm_sync_login_marks_change>);
+      return result ? syncReplay(result) : null;
+    }
+    if (operation === 'sync:keep-local-login-marks') {
+      const result = wasm_sync_keep_local_login_marks(...args as Parameters<typeof wasm_sync_keep_local_login_marks>);
+      return result ? syncReplay(result) : null;
+    }
     if (operation === 'sync:pack-inspect') {
       const result = wasm_sync_pack_inspect(...args as Parameters<typeof wasm_sync_pack_inspect>);
-      try { return { count: result.count, conflictCount: result.conflict_count, draftCount: result.draft_count }; } finally { result.free(); }
+      try { return { count: result.count, conflictCount: result.conflict_count, draftCount: result.draft_count,
+        loginMarksSupported: result.login_marks_supported, loginMarkConflicts: result.login_mark_conflicts }; }
+      finally { result.free(); }
     }
     if (operation === 'sync:write-guard') {
       const guard = wasm_sync_write_guard(...args as Parameters<typeof wasm_sync_write_guard>);
@@ -129,7 +143,10 @@ vi.mock('./bridge', () => ({
     if (operation === 'sync:import-pack') {
       const result = wasm_sync_import_pack(...args as Parameters<typeof wasm_sync_import_pack>);
       try { return { head: Array.from(result.head), snap: Array.from(result.snap), conflicts: Array.from(result.conflicts),
-        added: result.added, updated: result.updated, skipped: result.skipped }; }
+        added: result.added, updated: result.updated, skipped: result.skipped,
+        loginMarks: { present: result.login_marks_present, added: result.login_marks_added, identical: result.login_marks_identical,
+          conflicts: result.login_marks_conflicts, removed: result.login_marks_removed, changed: result.login_marks_changed,
+          unavailable: result.login_marks_unavailable } }; }
       finally { result.free(); }
     }
     if (operation === 'sign-authorization') return Array.from(wasm_sign_authorization(...args as Parameters<typeof wasm_sign_authorization>));
@@ -185,7 +202,8 @@ function syncReplay(result: Replayed) {
   try {
     return { head: Array.from(result.head), snap: Array.from(result.snap), count: result.count, hlc: result.hlc,
       included: ids(result.included), conflicts: Array.from(result.conflicts), conflictCount: result.conflict_count,
-      draftCount: result.draft_count, receipts: Array.from(result.receipts), compacted: ids(result.compacted) };
+      draftCount: result.draft_count, loginMarksSupported: result.login_marks_supported, loginMarkConflicts: result.login_mark_conflicts,
+      receipts: Array.from(result.receipts), compacted: ids(result.compacted) };
   } finally { result.free(); }
 }
 const password = 'Correct-Master-Password#2026';
@@ -451,38 +469,123 @@ describe('webpage password capture with the encrypted vault', () => {
     await expect(autofill.handle({ type: 'mark-save', token: selection, draft }, { ...page, documentId: 'new-document' })).rejects.toThrow('标记会话');
     const [saved] = await autofill.handle({ type: 'mark-save', token: selection, draft }, page) as [LoginMark];
     expect(saved).toMatchObject({ origin: new URL(url).origin, version: 1, enabled: true, ...draft });
-    expect(state.local.loginMarksSealed).toBeDefined();
+    expect(state.local.loginMarksSealed).toBeUndefined();
+    expect(state.files!.loginMarkChoices).toBeInstanceOf(Uint8Array);
     for (const privateText of ['fixture_private_field', 'fixture_private_query', 'example-bank.com']) {
-      expect(JSON.stringify(state.local.loginMarksSealed)).not.toContain(privateText);
+      expect(Buffer.from(state.files!.snap).includes(privateText)).toBe(false);
+      expect(Buffer.from(state.files!.loginMarkChoices!).includes(privateText)).toBe(false);
     }
     activeUrl = url;
     page = { ...source, documentId: 'refreshed-document' };
     const restarted = new AutofillController(new VaultController());
     expect(await restarted.handle({ type: 'mark-get' }, page)).toEqual([saved]);
+    const oldPolicy = await restarted.handle({ type: 'mark-policy' }, page) as LoginMarkPolicy;
     expect(await restarted.marking.read(url.replace('/login', '/other'))).toEqual([]);
     expect(await restarted.marking.read(url.replace('.com', '.com:7443'))).toEqual([]);
     await expect(restarted.handle({ type: 'begin', kind: 'login' }, page)).rejects.toThrow('标记已变化');
     const nextStep: MarkDraft = { form: draft.form, fields: { username: { type: 'text', id: 'account_step' } } };
     await autofill.handle({ type: 'mark-start', page: current() }, vaultPage);
-    const [first, second] = await autofill.handle({ type: 'mark-save', token: selection, draft: nextStep }, page) as [LoginMark, LoginMark];
+    const rows = await autofill.handle({ type: 'mark-save', token: selection, draft: nextStep }, page) as LoginMark[];
+    const first = rows.find(mark => mark.id === saved.id)!;
+    const second = rows.find(mark => mark.id !== saved.id)!;
     expect(first).toEqual(saved);
     expect(second).toMatchObject({ ...nextStep, revision: 1 });
     expect(second.id).not.toBe(first.id);
-    await expect(restarted.handle({ type: 'begin', kind: 'login', markId: markKey(first), markSet: markSetKey([first]) }, page))
+    // Recreate the worker from the newly persisted snapshot before checking the mark stamp.
+    const latest = new AutofillController(new VaultController());
+    await expect(latest.handle({ type: 'begin', kind: 'login', markId: markKey(first), markSet: oldPolicy.stamp }, page))
       .rejects.toThrow('标记已变化');
-    await expect(restarted.handle({ type: 'begin', kind: 'username', markId: markKey(second), markSet: markSetKey([first, second]) }, page))
+    const policy = await latest.handle({ type: 'mark-policy' }, page) as LoginMarkPolicy;
+    await expect(latest.handle({ type: 'begin', kind: 'username', markId: markKey(second), markSet: policy.stamp }, page))
       .resolves.toMatchObject({ token: expect.any(String) });
     const edited: MarkDraft = { form: { id: 'replacement' }, fields: draft.fields };
     await autofill.handle({ type: 'mark-start', page: current(), key: markKey(saved) }, vaultPage);
-    const [replacement, unchanged] = await autofill.handle({ type: 'mark-save', token: selection, draft: edited }, page) as [LoginMark, LoginMark];
+    const replacements = await autofill.handle({ type: 'mark-save', token: selection, draft: edited }, page) as LoginMark[];
+    const replacement = replacements.find(mark => mark.id === saved.id)!;
+    const unchanged = replacements.find(mark => mark.id === second.id)!;
     expect(replacement).toMatchObject({ ...edited, id: saved.id, revision: saved.revision + 1 });
     expect(unchanged).toEqual(second);
     await autofill.handle({ type: 'mark-start', page: current(), key: markKey(replacement) }, vaultPage);
-    const updated = await restarted.handle({ type: 'mark-enable', page: current(), key: markKey(replacement), enabled: false }, vaultPage) as { marks: [LoginMark, LoginMark] };
-    expect(updated.marks[0]).toMatchObject({ id: saved.id, revision: replacement.revision + 1, enabled: false });
+    const updated = await autofill.handle({ type: 'mark-enable', page: current(), key: markKey(replacement), enabled: false }, vaultPage) as { marks: LoginMark[] };
+    const disabled = updated.marks.find(mark => mark.id === saved.id)!;
+    expect(disabled).toMatchObject({ id: saved.id, revision: replacement.revision, enabled: false });
     await expect(autofill.handle({ type: 'mark-save', token: selection, draft }, page)).rejects.toThrow('已经变化');
-    await restarted.handle({ type: 'mark-delete', page: current(), key: markKey(updated.marks[0]) }, vaultPage);
-    expect(await restarted.handle({ type: 'mark-get' }, page)).toEqual([second]);
+    await autofill.handle({ type: 'mark-delete', page: current(), key: markKey(disabled) }, vaultPage);
+    expect(await new AutofillController(new VaultController()).handle({ type: 'mark-get' }, page)).toEqual([second]);
+  });
+
+  it('keeps the legacy encrypted blob on a failed migration and preserves local choices after restart', async () => {
+    const controller = await unlocked();
+    const { key, wrap } = state.session!;
+    const { vaultId } = state.files!;
+    const scope = (await markScope(new URL(url)))!;
+    const legacyMarks = [true, false].map((enabled, index): LoginMark => ({ ...scope,
+      version: 1, revision: 1, id: crypto.randomUUID(), enabled,
+      form: { id: `previous-login-${index}` }, fields: { password: { id: `previous-password-${index}`, type: 'password' } } }));
+    const blob = { vaultId, bytes: Array.from(wasm_seal_preferences(key, wrap, JSON.stringify(legacyMarks))) };
+    state.local.loginMarksSealed = blob;
+    const before = structuredClone(state.files);
+    const backupPassword = 'Old-fixture-file-password#2026';
+    const bytes = Array.from(wasm.wasm_export_vaultpack(key, wrap, before!.head, before!.snap, backupPassword, Date.now()));
+    await expect(controller.handle({ type: 'preview-vaultpack', bytes, password: 'incorrect', proof })).rejects.toBeDefined();
+    await expect(controller.handle({ type: 'preview-vaultpack', bytes, password: backupPassword, proof }))
+      .resolves.toMatchObject({ added: 0, updated: 0 });
+    expect(state.files).toEqual(before);
+    expect(state.local.loginMarksSealed).toEqual(blob);
+    state.failSave = true;
+    await expect(controller.handle({ type: 'login-mark-policy', url })).rejects.toThrow('disk write failed');
+    expect(state.local.loginMarksSealed).toEqual(blob);
+    expect(state.files).toEqual(before);
+    state.failSave = false;
+    const policy = await controller.handle({ type: 'login-mark-policy', url }) as LoginMarkPolicy;
+    expect(policy.enabled).toMatchObject([legacyMarks[0]!]);
+    expect(state.files?.loginMarksMigrated).toBe(true);
+    expect(state.local.loginMarksSealed).toBeUndefined();
+    state.local.loginMarksSealed = blob; // Interrupted cleanup after the durable commit.
+    const restarted = new VaultController();
+    const marks = await restarted.handle({ type: 'login-mark', url }) as LoginMark[];
+    expect(marks).toHaveLength(2);
+    for (const mark of legacyMarks) expect(marks.find(row => row.id === mark.id)).toMatchObject(mark);
+    expect(state.pendingWal).toHaveLength(0);
+  });
+
+  it('binds a mark-only backup restore to opt-in and requires explicit local adoption', async () => {
+    const writer = await unlocked();
+    const draft: MarkDraft = { form: { id: 'backup-login' }, fields: { password: { type: 'password', id: 'portable-fixture' } } };
+    const [original] = await writer.changeLoginMark({ type: 'login-mark', url, change: { action: 'replace', draft } }, async () => {}) as LoginMark[];
+    const filePassword = 'Backup-only-password#2026';
+    const { bytes } = await writer.handle({ type: 'export', password: filePassword, proof }) as BackupExport;
+    expect(Buffer.from(bytes).includes('portable-fixture')).toBe(false);
+    await writer.lock();
+    state.files = undefined;
+    const recipient = new VaultController();
+    await recipient.handle({ type: 'create', masterPassword: password });
+    const vaultId = state.files!.vaultId;
+    const preview = await recipient.handle({ type: 'preview-vaultpack', bytes, password: filePassword, proof }) as VaultPackPreview;
+    expect(preview).toMatchObject({ added: 0, updated: 0, loginMarks: { present: true, added: 1, changed: true } });
+    const importPack = { type: 'import', bytes, password: filePassword, proof, stamp: preview.stamp } as const;
+    expect(await recipient.handle(importPack)).toBe(0);
+    expect(await recipient.handle({ type: 'login-mark', url })).toEqual([]);
+    await expect(recipient.handle({ ...importPack, includeMarks: true })).rejects.toThrow('重新预览');
+    const imported = await recipient.handle({ ...importPack, includeMarks: true, stamp: preview.marksStamp! }) as VaultPackImportResult;
+    expect(imported).toMatchObject({ count: 0, loginMarks: { changed: true } });
+    expect(state.files!.vaultId).toBe(vaultId);
+    const [pending] = await recipient.handle({ type: 'login-mark', url }) as LoginMark[];
+    expect(pending).toMatchObject({ id: original!.id, form: draft.form, enabled: false, pending: true });
+    expect(await recipient.handle({ type: 'login-mark-policy', url })).toMatchObject({ enabled: [], blocked: [] });
+    await recipient.changeLoginMark({ type: 'login-mark', url,
+      change: { action: 'enable', key: markKey(pending!), enabled: true } }, async () => {});
+    expect(await new VaultController().handle({ type: 'login-mark-policy', url })).toMatchObject({ enabled: [{ id: original!.id }] });
+  });
+
+  it('round-trips device choices past the former 128-entry read limit', async () => {
+    await unlocked();
+    const session = state.session!;
+    const files = state.files!;
+    const choices: LoginMarkChoices = new Map(Array.from({ length: 129 }, (_, index) =>
+      [crypto.randomUUID(), { contentId: index.toString(16).padStart(64, '0'), enabled: index % 2 === 0 }]));
+    const loginMarkChoices = await sealLoginMarkChoices(session, files.vaultId, choices, () => {});
+    expect(await readLoginMarkChoices(session, { ...files, loginMarkChoices }, () => {})).toEqual(choices);
   });
 });
 
@@ -781,9 +884,10 @@ describe('real WASM + background session integration', () => {
     } finally { await controller.lock(); request.mockRestore(); }
   });
 
-  it.each(['whole pack', 'legacy WAL'] as const)('records actual cloud coverage for a writable %s history restore', async protocol => {
+  it.each(['whole pack', 'legacy WAL', 'legacy WAL with local marks'] as const)('records actual cloud coverage for a writable %s history restore', async protocol => {
     const dav = await webdavFixture();
-    const controller = await unlocked();
+    const url = 'https://legacy-history.example.test/login';
+    let controller = await unlocked();
     try {
       await controller.handle({ type: 'upsert', itemJson: JSON.stringify(record('Historical title')) });
       const [item] = await controller.handle({ type: 'list' }) as ItemSummary[];
@@ -827,6 +931,13 @@ describe('real WASM + background session integration', () => {
           writableSyncAt: 1, writableSyncChangeCount: 2 }, () => {});
       }
       await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({ writableSyncChangeCount: 2 });
+      const marked = protocol === 'legacy WAL with local marks';
+      if (marked) {
+        controller = new VaultController();
+        const draft: MarkDraft = { form: { id: 'history-login' }, fields: { password: { id: 'legacy-local-field', type: 'password' } } };
+        await controller.changeLoginMark({ type: 'login-mark', url, change: { action: 'replace', draft } }, async () => {});
+        expect(state.pendingWal).toHaveLength(0);
+      }
       const preview = await controller.handle({ type: 'webdav-history-preview', id: historyId }) as SyncRestorePreview;
       expect(preview).toMatchObject({ readOnly: false, blocked: false });
       const beforeObjects = dav.objects.size;
@@ -834,8 +945,18 @@ describe('real WASM + background session integration', () => {
         destination: 'remote' })).resolves.toBe(1);
       expect(dav.objects.size).toBeGreaterThan(beforeObjects);
       await expect(controller.handle({ type: 'list' })).resolves.toMatchObject([{ title: 'Historical title' }]);
-      await expect(controller.handle({ type: 'status' })).resolves.toMatchObject({ localChangeCount: 3 });
-      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({ writableSyncChangeCount: 3, pending: false });
+      await expect(controller.handle({ type: 'status' })).resolves.toMatchObject({ localChangeCount: marked ? 4 : 3 });
+      await expect(controller.handle({ type: 'webdav-indicator' })).resolves.toMatchObject({
+        writableSyncChangeCount: marked ? undefined : 3, pending: false,
+      });
+      if (marked) {
+        const { key, wrap } = state.session!;
+        const latest = state.packAnchor!;
+        expect(JSON.parse(wasm_sync_login_marks_read(key, wrap, latest.appliedHead!, latest.appliedSnap!)))
+          .toMatchObject({ supported: false, rows: [] });
+        await expect(new VaultController().handle({ type: 'login-mark-policy', url })).resolves
+          .toMatchObject({ enabled: [{ fields: { password: { id: 'legacy-local-field' } } }] });
+      }
     } finally { await controller.lock(); await dav.close(); }
   });
 
@@ -2456,7 +2577,7 @@ describe('phase two migration transactions and autofill reads', () => {
     const [saved] = await controller.handle({ type: 'list' }) as ItemSummary[];
     const { vaultId, keyEpoch } = state.files!;
     const request = { id: saved!.id, url: 'https://example-bank.com', account: 'tester', manual: false,
-      vaultId, keyEpoch, frameId: 0, markSet: markSetKey([]) };
+      vaultId, keyEpoch, frameId: 0 };
     const confirmSource = vi.fn(async () => {});
     const deliver = vi.fn(async (_password: string) => {});
     const unrestricted = vi.spyOn(wasm.WasmVaultEngine.prototype, 'get_item_json').mockImplementation(() => {

@@ -1,6 +1,6 @@
 import { safeAction, setValue, visible, type Control } from './autofill-dom';
 import type { FillKind, FillPayload } from './autofill-messages';
-import { compatibleMark, markAttribute, markRoles, sameFieldMark, type FieldMark, type LoginMark, type MarkAnchor, type MarkDraft, type MarkRole } from './login-marks';
+import { compatibleMark, markAttribute, markRoles, sameFieldMark, type BlockedLoginForm, type FieldMark, type LoginMark, type MarkAnchor, type MarkDraft, type MarkRole } from './login-marks';
 
 const anchor = (element: HTMLInputElement | HTMLFormElement): MarkAnchor => ({
   ...(markAttribute(element.id) ? { id: element.id } : {}),
@@ -76,9 +76,39 @@ export function markForTarget(marks: LoginMark[], target: Control) {
   return match;
 }
 
+/** Resolve only enough to exclude a candidate. A duplicate or partially moved locator stays blocked. */
+function associatedForm<T extends MarkDraft>(candidates: T[], target: Control): T | undefined {
+  if (!candidates.length || !target.form) return;
+  const form = anchor(target.form);
+  for (const candidate of candidates) {
+    if (candidate.form.id && form.id === candidate.form.id) return candidate;
+    const sameName = !!candidate.form.name && form.name === candidate.form.name;
+    const differentIds = !!form.id && !!candidate.form.id && form.id !== candidate.form.id;
+    if (sameName && !differentIds) return candidate;
+    const namedSeparately = !!(form.id && candidate.form.id || form.name && candidate.form.name);
+    if (target.form.elements?.length > 500) return candidate;
+    if (markRoles.some(role => {
+      const field = candidate.fields[role];
+      // A shared field name like "password" does not link two separately named forms.
+      return field && (!namedSeparately || field.id) && target.form!.elements && matchesFor(target.form!, field).length > 0;
+    })) return candidate;
+    if (sameName || !form.id && !form.name && !candidate.form.id && !candidate.form.name) {
+      const identifiedElsewhere = document.forms?.length <= 100 && Array.from(document.forms).some(other =>
+        other !== target.form && matching(anchor(other), candidate.form) && markRoles.some(role => {
+          const field = candidate.fields[role];
+          return field && matchesFor(other, field).length > 0;
+        }));
+      if (!identifiedElsewhere) return candidate;
+    }
+  }
+}
+
 export function markedForm(marks: LoginMark[], target: Control): boolean {
-  const form = target.form && anchor(target.form);
-  return !!form && marks.some(mark => matching(form, mark.form));
+  return !!associatedForm(marks, target);
+}
+
+export function disputedForm(blocked: BlockedLoginForm[], target: Control): string | undefined {
+  return associatedForm(blocked, target)?.conflict;
 }
 
 export function fillMarked(marks: LoginMark[], mark: LoginMark, target: Control, kind: FillKind, payload: FillPayload,

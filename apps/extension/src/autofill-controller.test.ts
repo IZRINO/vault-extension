@@ -33,7 +33,7 @@ beforeEach(() => {
     if (!unlocked) throw new Error('请先解锁密码库。');
     if (message.type === 'autofill-candidates') return [{ id: 'credential-a', title: 'Fixture account', account: 'user' }];
     if (message.type === 'autofill-save-target') return { kind: 'new' };
-    if (message.type === 'login-mark') return [];
+    if (message.type === 'login-mark-policy') return { enabled: [], blocked: [] };
     if (message.type === 'autofill-read') return { values: { username: 'user', password: 'fixture-secret' } };
   });
   sendMessage = vi.fn(async (_tab, message, options) => {
@@ -67,7 +67,7 @@ async function openStagedForm(options: { crossOrigin?: boolean; reprompt?: boole
   handle.mockImplementation(async message => {
     if (message.type === 'status') return unlockedStatus;
     if (message.type === 'autofill-settings') return settings;
-    if (message.type === 'login-mark') return [];
+    if (message.type === 'login-mark-policy') return { enabled: [], blocked: [] };
     if (message.type === 'autofill-candidates') return [{ ...firstCandidate, requireReprompt: options.reprompt === true }];
     if (message.type === 'autofill-read') return { values: { username: 'test' } };
   });
@@ -106,6 +106,13 @@ describe('same-form staged login authorization', () => {
     expect(sendMessage.mock.calls.filter(([, message]) => message.type.startsWith('stage-'))).toHaveLength(0);
   });
 
+  it('keeps a staged authorization when a change leaves the current page mark policy unchanged', async () => {
+    const { inline, select } = await openStagedForm();
+    controller.loginMarksChanged();
+    await controller.handle({ ...select, continueLogin: true }, inline);
+    expect(deliverStagedPassword).toHaveBeenCalledOnce();
+  });
+
   it.each([{ ready: false }, { selected: false }, { crossOrigin: true }, { reprompt: true }])(
     'does not release passwords without a valid same-form authorization (%j)', async options => {
       const { inline, select } = await openStagedForm(options);
@@ -133,7 +140,7 @@ async function requestLocked(options: { crossOrigin?: boolean; candidates?: type
     if (message.type === 'status') return { ...unlockedStatus, unlocked };
     if (message.type === 'autofill-settings') return settings;
     if (!unlocked) throw new Error('请先解锁密码库。');
-    if (message.type === 'login-mark') return [];
+    if (message.type === 'login-mark-policy') return { enabled: [], blocked: [] };
     if (message.type === 'autofill-candidates') return options.candidates ?? [firstCandidate];
     if (message.type === 'autofill-read') return { values: { password: 'fixture-secret' } };
   });

@@ -166,8 +166,22 @@ async function checkEmbeddedNativeMenu(context, worker, page, cdp, vault, profil
   await page.goto(`${primary.origin}/embedded-mark`);
   await expect.poll(() => Boolean(page.frame({ url: childUrl }))).toBe(true);
   const child = page.frame({ url: childUrl });
-  const hasStoredMark = () => vault.evaluate(async () =>
-    Object.hasOwn(await chrome.storage.local.get('loginMarksSealed'), 'loginMarksSealed'));
+  const hasStoredMark = () => vault.evaluate(async () => {
+    const legacy = await chrome.storage.local.get('loginMarksSealed');
+    if (Object.hasOwn(legacy, 'loginMarksSealed')) return true;
+    return await new Promise((resolve, reject) => {
+      const opening = indexedDB.open('vault-extension');
+      opening.onerror = () => reject(opening.error);
+      opening.onsuccess = () => {
+        const db = opening.result;
+        const transaction = db.transaction('vault', 'readonly');
+        const active = transaction.objectStore('vault').get('active');
+        active.onsuccess = () => resolve(!!active.result?.loginMarkChoices);
+        active.onerror = () => reject(active.error);
+        transaction.oncomplete = () => db.close();
+      };
+    });
+  });
   assert.equal(await hasStoredMark(), false);
   for (const target of [page, child]) {
     await target.evaluate(() => {

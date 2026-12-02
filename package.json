@@ -17,6 +17,8 @@
     "test:autofill": "node scripts/test-autofill.cjs",
     "test:wave-2": "node scripts/test-wave-2.cjs",
     "test:wave-3": "node scripts/test-wave-3.cjs",
+    "test:wave-4": "node scripts/test-wave-4.cjs",
+    "test:wave-4-old-client": "node scripts/test-wave-4-old-client.cjs",
     "test:migration": "node scripts/test-migration.cjs",
     "test:pack-sync": "node scripts/test-pack-sync.cjs",
     "test:passkeys": "node scripts/test-passkeys.cjs",

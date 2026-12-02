@@ -16,6 +16,7 @@ const ItemEditor = lazy(() => import('./ItemEditor'));
 const Generator = lazy(() => import('./Generator'));
 const Audit = lazy(() => import('./Audit'));
 const Settings = lazy(() => import('./Settings'));
+const SyncConflicts = lazy(async () => ({ default: (await import('./SyncConflicts')).SyncConflicts }));
 
 export interface Ops {
   busy: boolean;
@@ -35,6 +36,7 @@ export function useOps(): Ops {
 
 type Tab = 'vault' | 'generator' | 'audit' | 'settings';
 type Screen = { name: 'list' } | { name: 'detail'; item: ItemDetailData } | { name: 'edit'; item: VaultItem; back?: ItemDetailData };
+type MarkReviewRoute = { targetMark?: string; trigger: HTMLElement };
 const tabs: { id: Tab; label: string; icon: LucideIcon }[] = [
   { id: 'vault', label: '密码库', icon: LayoutGrid },
   { id: 'generator', label: '生成器', icon: Dices },
@@ -61,6 +63,10 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
   const [notice, setNotice] = useState('');
   const [sync, setSync] = useState<DavIndicator>();
   const [syncReview, setSyncReview] = useState<SyncResult>();
+  const [markReview, setMarkReview] = useState<MarkReviewRoute>();
+  const [diagnosisReturn, setDiagnosisReturn] = useState(0);
+  const restoreFocus = useRef<HTMLElement | undefined>(undefined);
+  const activeNav = useRef<HTMLButtonElement>(null);
   const syncDetails = useRef<HTMLDetailsElement>(null);
   const mounted = useRef(true);
   const running = useRef(0);
@@ -144,6 +150,21 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
   }, [notice]);
   const screenKey = tab + ':' + (tab === 'vault' ? screen.name : tab === 'settings' ? settingsPage : '');
   useEffect(() => { content.current?.scrollTo(0, 0); }, [screenKey]);
+  useLayoutEffect(() => {
+    if (markReview) content.current?.scrollTo(0, 0);
+    else if (restoreFocus.current && !content.current?.contains(document.activeElement)) {
+      (restoreFocus.current.isConnected ? restoreFocus.current : activeNav.current)?.focus();
+    }
+    restoreFocus.current = undefined;
+  }, [markReview]);
+
+  function closeMarkReview() {
+    if (markReview?.targetMark) {
+      setDiagnosisReturn(value => value + 1);
+      restoreFocus.current = activeNav.current ?? undefined;
+    } else restoreFocus.current = markReview?.trigger;
+    setMarkReview(undefined);
+  }
 
   /** 编辑到一半要离开时先确认，避免误点丢掉内容。 */
   async function leave(): Promise<boolean> {
@@ -155,6 +176,7 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
   async function go(next: Tab, page: SettingsPage = 'home', review?: SyncResult) {
     if (!await leave()) return;
     if (syncDetails.current) syncDetails.current.open = false;
+    setMarkReview(undefined);
     setSyncReview(review);
     setTab(next); setScreen({ name: 'list' }); setSettingsPage(page); setError(''); setNotice('');
   }
@@ -269,13 +291,18 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
               {(sync.action === 'sync' || sync.action === 'retry') && <button type="button" className="btn btn-s"
                 disabled={busy} onClick={runSync}>{sync.action === 'retry' ? '重试' : '立即同步'}</button>}
               {sync.action === 'merge' && <button type="button" className="btn btn-s" disabled={busy}
-                onClick={() => sync.itemConflicts === 0 ? void go('settings', 'webdav') : void openConflictReview().catch(fail)}>去合并</button>}
+                onClick={event => {
+                  if (sync.itemConflicts) void openConflictReview().catch(fail);
+                  else if (sync.loginMarkConflicts) {
+                    setMarkReview({ trigger: event.currentTarget });
+                  } else void go('settings', 'webdav');
+                }}>去合并</button>}
               <button type="button" className="btn btn-s" disabled={busy} onClick={() => void go('settings', 'webdav')}>
                 {sync.action === 'verify-writes' ? '验证写入能力' : '网盘设置'}</button>
             </div>
           </div>
         </details>}
-        {onList && <div className="band-search">
+        {onList && <div className="band-search" hidden={!!markReview}>
           <div className="search">
             <Ico of={Search} />
             <input className="input" type="search" autoFocus aria-label="搜索凭证" placeholder="搜索名称、账号、网站或标签" value={query} onChange={event => setQuery(event.target.value)} />
@@ -288,10 +315,17 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
         {busy && <div className="busy-bar" />}
         {error && <div className="stage-alert"><ErrorBanner text={error} onClose={() => setError('')} /></div>}
         <main className="content" ref={content}>
+          <div className="preserved-view" hidden={!!markReview}>
           {onList && sync?.kind === 'conflicts' && !!sync.itemConflicts && <div className="banner banner-warn">
             <button type="button" className="btn" onClick={() => void openConflictReview().catch(fail)}>处理 {sync.itemConflicts} 项同步冲突</button>
           </div>}
-          {onList && <SiteSettings items={items} onOpenDomains={() => void go('settings', 'domains')} />}
+          {onList && sync?.kind === 'conflicts' && !sync.itemConflicts && !!sync.loginMarkConflicts && <div className="banner banner-warn">
+            <button type="button" className="btn" onClick={event => setMarkReview({ trigger: event.currentTarget })}>
+              处理 {sync.loginMarkConflicts} 项登录框标记冲突
+            </button>
+          </div>}
+          {onList && <SiteSettings items={items} onOpenDomains={() => void go('settings', 'domains')}
+            onOpenMarkConflict={(targetMark, trigger) => setMarkReview({ targetMark, trigger })} diagnosisReturn={diagnosisReturn} />}
           {tab === 'vault' && screen.name === 'list' && <VaultList items={items} query={query} filter={filter} status={status} sync={sync}
             setFilter={setFilter} clearQuery={() => setQuery('')} open={summary => void open(summary)} quickCopy={quickCopy}
             create={() => create('login')} restore={item => void setTrashed(item, false)} remove={item => void remove(item)}
@@ -308,15 +342,22 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
           {tab === 'audit' && <Audit open={openById} items={items} />}
           {tab === 'settings' && <Settings status={status} page={settingsPage} setPage={page => {
             setSyncReview(undefined); setSettingsPage(page);
-          }} refresh={reload} syncReview={syncReview} />}
+          }} refresh={reload} syncReview={syncReview} onOpenMarkConflicts={trigger => setMarkReview({ trigger })} />}
           </Suspense>
+          </div>
+          {markReview && <div className="view">
+            <Suspense fallback={<p className="hint" role="status">正在读取同步冲突…</p>}>
+              <SyncConflicts close={closeMarkReview} changed={reload} targetMark={markReview.targetMark} focusMarks />
+            </Suspense>
+          </div>}
         </main>
         <div className="toast-region" role="status" aria-live="polite">
           {notice && <div className="toast"><Ico of={Check} /><span>{notice}</span></div>}
         </div>
       </div>
       <nav className="nav" aria-label="主导航">
-        {tabs.map(entry => <button type="button" key={entry.id} aria-current={tab === entry.id ? 'page' : undefined} onClick={() => void go(entry.id)}>
+        {tabs.map(entry => <button type="button" key={entry.id} ref={tab === entry.id ? activeNav : undefined}
+          aria-current={tab === entry.id ? 'page' : undefined} onClick={() => void go(entry.id)}>
           <Ico of={entry.icon} />{entry.label}
         </button>)}
       </nav>

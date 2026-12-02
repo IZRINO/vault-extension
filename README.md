@@ -5,12 +5,12 @@ Vault 是一款用于 Microsoft Edge 和 Helium 的密码管理扩展。密码�
 ## 主要功能
 
 - **保管凭证**：本机加密保存网站登录、支付卡、身份与地址、开发者密钥。
-- **登录网站**：在登录框旁选择账号填入用户名和密码，或用通行密钥（Passkey）登录。Vault 可提示保存新账号或更新密码；仅仅打开网页不会填入密码。认不出表单时，可在「密码库 → 当前网站 → 标记登录框」点选输入框。目前标记只保存在本机。
+- **登录网站**：在登录框旁选择账号填入用户名和密码，或用通行密钥（Passkey）登录。Vault 可提示保存新账号或更新密码；仅仅打开网页不会填入密码。认不出表单时，可在「密码库 → 当前网站 → 标记登录框」点选输入框。
 - **生成两步验证码**：扫描网页上的二维码，或手动添加验证器。支持 TOTP、HOTP 和 Steam Guard。
 - **迁入或带走数据**：浏览器 CSV、Bitwarden、KeePass、Ente Auth 等可先预览，确认后才导入。也可按目标格式导出，例如 Bitwarden JSON 或通用 CSV；不是每种格式都能带走所有字段。
 - **备份与同步**：可单独导出加密备份文件。也可连接自己的 WebDAV 网盘，在「设置 → 网盘连接」点「立即同步」。新建的远端库默认同步加密整包（Koofr 用 JSON 封装密文），已有增量库沿用原协议，不会自动迁移。
 
-[v0.2.1 已正式发布](https://github.com/IZRINO/vault-extension/releases/tag/v0.2.1)。`v0.2.0` 的正式包已在 Edge、Helium 完成整包回环测试；**`v0.2.1` 同包双浏览器回归、真实 Koofr 建库和坚果云新版实测仍待签收**。实体 Windows Hello、真实网站表单和 Passkey 也需分别实测。详见[网盘验证记录](docs/agents/whole-pack-webdav.md)和[验收总览 #51](https://github.com/IZRINO/vault-extension/issues/51)。
+`v0.2.1` 正式版的登录框标记仅在本机使用。`v0.2.0` 和 `v0.2.1` 的正式 ZIP 已分别完成 Edge、Helium 的整包回环。真实 Koofr 建库、坚果云新版、实体 Windows Hello、真实网站表单和 Passkey 仍分别待签收。 [v0.2.1 正式版](https://github.com/IZRINO/vault-extension/releases/tag/v0.2.1) · [网盘验证记录](docs/agents/whole-pack-webdav.md) · [验收总览 #51](https://github.com/IZRINO/vault-extension/issues/51)
 
 ## 安装正式版
 
@@ -40,10 +40,10 @@ pnpm run build
 
 构建后可用 `pnpm run dev` 启动开发模式。`pnpm run test:rust` 运行 Rust 工作区测试，`pnpm run test:extension` 运行扩展的 Vitest 测试。
 
-Playwright 浏览器回归入口放在 `scripts/*.cjs`，相关夹具也与脚本同目录，`tests/e2e/` 目前只有 `.gitkeep`。构建后从仓库根目录按需运行 `pnpm run test:smoke`、`pnpm run test:autofill`、`pnpm run test:wave-2`、`pnpm run test:sidepanel`、`pnpm run test:data-safety`、`pnpm run test:pack-sync`、`pnpm run test:passkeys` 等命令。[完整命令列表](package.json)
+Playwright 浏览器回归入口放在 `scripts/*.cjs`，相关夹具也与脚本同目录，`tests/e2e/` 目前只有 `.gitkeep`。构建后从仓库根目录按需运行 `pnpm run test:smoke`、`pnpm run test:autofill`、`pnpm run test:data-safety`、`pnpm run test:pack-sync`、`pnpm run test:wave-4`、`pnpm run test:wave-4-old-client`、`pnpm run test:passkeys` 等命令。 [完整命令列表](package.json)
 
-[Wave 1 执行规格](docs/wave-1/spec.md) · [候选包与验收记录](docs/wave-1/delivery.md)。网盘状态与备份提醒、锁库续填和当前网站标记入口已在本地候选实现；Edge、Helium 的功能回归已通过，WASM 冷恢复门槛和人工项仍未签收。该候选不是上面的 v0.2.1 正式版。
+Wave 4 本地候选在加密备份和 WebDAV 整包中携带登录框标记。接收设备先查看规则，再在本机采用。需要裁决时，可从「当前网站 → 填充诊断」前往处理。恢复默认保留当前标记，旧增量库继续在本机保存标记。 [Wave 4 候选包与验证](docs/wave-4/delivery.md) · [人工签收向导](docs/wave-3/manual-signoff-wizard.md)
 
-源码中的「当前网站 → 填充诊断」可检查填充状态。选择「填入并继续」后，Vault 最多等待 5 秒补填同一表单的密码框。Wave 2 本地候选已通过双浏览器合成功能回归，真实站点 H3 和冷恢复性能仍待签收。[Wave 2 执行规格](docs/wave-2/spec.md) · [实施切片](docs/wave-2/tickets.md) · [候选包与验收](docs/wave-2/delivery.md)
+前几波的同包验证按各自构建保留。 [Wave 1 锁库续填与同步状态](docs/wave-1/delivery.md) · [Wave 2 疑难表单与诊断](docs/wave-2/delivery.md) · [Wave 3 网盘诊断](docs/wave-3/delivery.md)
 
 [技术架构](密码管理器浏览器插件-技术架构与选型文档.md) · [开发计划](分期开发与验证计划.md) · [反馈问题](https://github.com/IZRINO/vault-extension/issues) · [MIT 许可证](LICENSE)

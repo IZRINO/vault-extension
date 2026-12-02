@@ -1,5 +1,5 @@
 import { derive } from '../bridge';
-import type { SyncHistoryEntry, SyncRestorePreview } from '../vault-messages';
+import type { HistoryLoginMarks, SyncHistoryEntry, SyncRestorePreview } from '../vault-messages';
 import type { RemoteAnchor, SessionState, VaultFiles } from '../vault-storage';
 import type { ReplayOutput } from './bootstrap';
 import { fromPackMerge, latestPackWrap, loadPackContent, packGraph, packGuard, storedPack } from './pack-sync';
@@ -30,7 +30,8 @@ function* mergedHistory(listing: PackListing) {
 
 export async function wholeHistory(
   transport: PackTransport, material: Uint8Array<ArrayBuffer>, anchor: RemoteAnchor, session: SessionState, files: VaultFiles,
-  writable: boolean, check: () => void, restored?: string,
+  writable: boolean, check: () => void, restored?: string, includeMarks = false,
+  migration?: { snap: Uint8Array; stamp: string },
 ) {
   const listing = await transport.list(material, files.vaultId, anchor.pack!.known);
   check();
@@ -42,7 +43,7 @@ export async function wholeHistory(
     for (const version of mergedHistory(listing)) {
       const view = await loadPackContent(transport, material, version, session, files.keyEpoch, files.head, check);
       if (++inspected > 64) throw new Error('尚未完成裁决的历史太多，请先完成裁决再查看历史。');
-      if (view.conflictCount || view.draftCount || view.ruleConflicts) continue;
+      if (view.conflictCount || view.draftCount || view.ruleConflicts || view.loginMarkConflicts) continue;
       yield { version, view };
       if (++eligible === 5) return;
     }
@@ -64,19 +65,26 @@ export async function wholeHistory(
     if (!selected) throw changed();
     const { version: target, view: previous } = selected;
     const current = storedPack(files, anchor);
+    const args = [session.key, session.wrap, files.head, files.snap, previous.head, previous.snap];
+    const loginMarks = previous.loginMarksSupported
+      ? JSON.parse(await derive<string>('sync:pack-marks-preview', args)) as HistoryLoginMarks
+      : { present: false, added: 0, changed: 0, removed: 0, conflicts: 0 };
+    check();
+    if (includeMarks && (!loginMarks.present || loginMarks.unavailable)) throw new Error('此历史版本的登录框标记无法合入。请保留本机标记。');
     const result = await derive<ReplayOutput>('sync:pack-restore', [session.key, session.wrap, files.head, files.snap,
-      previous.head, previous.snap, current.conflicts, previous.conflicts]);
+      previous.head, previous.snap, current.conflicts, previous.conflicts, includeMarks]);
     check();
     const { rules, ruleConflicts } = await restorePackRules(session, current.rules, previous.rules);
     const view = { ...fromPackMerge(result, rules), ruleConflicts };
     const guard = await packGuard(session, current, view, anchor.hasRecords);
     check();
     const readOnly = !writable || !!anchor.localRestoreHeld;
+    const snapshotHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(migration?.snap ?? files.snap))));
     const binding = new TextEncoder().encode(JSON.stringify([listing.tips[0]!.id, target.id, target.sha256,
-      readOnly, guard.stamp, guard.before, guard.after, guard.removed]));
+      readOnly, guard.stamp, guard.before, guard.after, guard.removed, snapshotHash, includeMarks, migration?.stamp]));
     const stamp = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', binding)), byte => byte.toString(16).padStart(2, '0')).join('');
     const preview: SyncRestorePreview = { id: target.id, before: guard.before, after: guard.after, removed: guard.removed,
-      blocked: guard.blocked, bulk: !!guard.stamp, stamp, readOnly };
+      blocked: guard.blocked, bulk: !!guard.stamp, stamp, readOnly, loginMarks };
     return { view, guard, preview };
   }
   return { list, preview };

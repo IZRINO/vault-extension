@@ -3,6 +3,7 @@ import { resolveSiteFlags, siteRuleMatches, webUrl, type AutofillSettings } from
 import { isVaultPage, type MessageSender } from './sender-policy';
 import type { VaultController } from './vault-controller';
 import type { VaultStatus } from './vault-messages';
+import type { LoginMarkPolicy } from './login-marks';
 
 function isProbe(value: unknown): value is FillDiagnosisProbe {
   return !!value && typeof value === 'object' && 'embedded' in value && typeof value.embedded === 'boolean' &&
@@ -30,15 +31,27 @@ export async function diagnoseCurrentPage(
   const status = await vault.handle({ type: 'status' }) as VaultStatus;
   if (!status.unlocked) return finish({ state: 'locked' });
   const settings = await vault.handle({ type: 'autofill-settings' }) as AutofillSettings;
+  let disabled: FillDiagnosis | undefined;
+  let policy: LoginMarkPolicy | undefined;
   if (resolveSiteFlags(settings.sites, source).inlineDisabled) {
     const inherited = Object.entries(settings.sites).some(([rule, flags]) =>
       rule !== source.origin && flags.inlineDisabled && siteRuleMatches(rule, source));
-    return finish({ state: 'disabled', inherited });
+    disabled = { state: 'disabled', inherited };
+    policy = await vault.handle({ type: 'login-mark-policy', url: source.href }) as LoginMarkPolicy;
+    if (!policy.blocked.length) return finish(disabled);
   }
   if (!await stillCurrent()) return { state: 'stale' };
   const probe: unknown = await browser.tabs.sendMessage(page.tabId, { target: 'vault-fill', type: 'diagnose' },
     { frameId: 0 }).catch(() => undefined);
-  if (!isProbe(probe)) return finish({ state: 'unavailable' });
+  if (!isProbe(probe)) return finish(disabled ?? { state: 'unavailable' });
+  if (typeof probe.conflict === 'string') {
+    policy = await vault.handle({ type: 'login-mark-policy', url: source.href }) as LoginMarkPolicy;
+    if (policy.blocked.some(candidate => candidate.conflict === probe.conflict)) {
+      return finish({ state: 'mark-conflict', conflict: probe.conflict });
+    }
+    return finish({ state: 'stale' });
+  }
+  if (disabled) return finish(disabled);
   if (probe.embedded && probe.fields !== 'password') return finish({ state: 'embedded' });
   if (!await stillCurrent()) return { state: 'stale' };
   const matches = await vault.handle({ type: 'autofill-has-login', url: source.href });

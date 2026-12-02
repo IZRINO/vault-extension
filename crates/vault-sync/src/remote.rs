@@ -251,6 +251,8 @@ pub struct Replayed {
     conflicts: Vec<u8>,
     conflict_count: u32,
     draft_count: u32,
+    login_mark_conflicts: u32,
+    login_marks_supported: bool,
     receipts: Vec<u8>,
     compacted: Vec<String>,
 }
@@ -284,6 +286,10 @@ impl Replayed {
     #[wasm_bindgen(getter)]
     pub fn draft_count(&self) -> u32 { self.draft_count }
     #[wasm_bindgen(getter)]
+    pub fn login_mark_conflicts(&self) -> u32 { self.login_mark_conflicts }
+    #[wasm_bindgen(getter)]
+    pub fn login_marks_supported(&self) -> bool { self.login_marks_supported }
+    #[wasm_bindgen(getter)]
     pub fn receipts(&self) -> Vec<u8> { self.receipts.clone() }
     #[wasm_bindgen(getter)]
     pub fn compacted(&self) -> String { self.compacted.join("\n") }
@@ -297,7 +303,10 @@ pub(crate) fn materialize(keys: &VaultKeyHierarchy, template: &[u8], mut snapsho
     head.update_pointer(keys, &HeadEncryptedPointer { latest_snapshot_id: snapshot.snapshot_id.clone(),
         recent_snapshot_ids: old.recent_snapshot_ids, snapshot_epoch: snapshot.snapshot_epoch, state_root_mac: snapshot.state_mac,
         updated_at_ms: snapshot.hlc_timestamp })?;
-    Ok(Replayed { head: head.to_bytes()?, snap, included: snapshot.included_wal_ids.clone(), hlc: snapshot.hlc_timestamp, conflicts: Vec::new(), conflict_count: 0, draft_count: 0, receipts: Vec::new(), compacted: Vec::new(),
+    Ok(Replayed { head: head.to_bytes()?, snap, included: snapshot.included_wal_ids.clone(), hlc: snapshot.hlc_timestamp,
+        conflicts: Vec::new(), conflict_count: 0, draft_count: 0, receipts: Vec::new(), compacted: Vec::new(),
+        login_mark_conflicts: crate::login_marks::conflict_count(snapshot.login_marks.as_ref()),
+        login_marks_supported: snapshot.login_marks.is_some(),
         count: snapshot.items.iter().filter(|item| !item.trashed).count() as u32 })
 }
 
@@ -375,6 +384,8 @@ pub fn wasm_sync_compact(
         let cutoff = time as u64;
         current.items.retain(|item| !item.trashed || !item.trashed_at_ms.is_some_and(|deleted| deleted > 0 && deleted <= cutoff));
     }
+    // Incremental sync never publishes login marks. They live in the local snapshot.
+    current.login_marks = None;
     crate::device::Provenance::read(&current.sync_provenance)?.store(&mut current);
     next_remote_snapshot(&keys, head, old, current, id).map_err(Into::into)
 }
@@ -440,6 +451,7 @@ pub struct PackImport {
     added: u32,
     updated: u32,
     skipped: u32,
+    login_marks: crate::login_marks::ImportSummary,
 }
 
 #[wasm_bindgen]
@@ -456,6 +468,20 @@ impl PackImport {
     pub fn updated(&self) -> u32 { self.updated }
     #[wasm_bindgen(getter)]
     pub fn skipped(&self) -> u32 { self.skipped }
+    #[wasm_bindgen(getter)]
+    pub fn login_marks_present(&self) -> bool { self.login_marks.present }
+    #[wasm_bindgen(getter)]
+    pub fn login_marks_added(&self) -> u32 { self.login_marks.added }
+    #[wasm_bindgen(getter)]
+    pub fn login_marks_identical(&self) -> u32 { self.login_marks.identical }
+    #[wasm_bindgen(getter)]
+    pub fn login_marks_conflicts(&self) -> u32 { self.login_marks.conflicts }
+    #[wasm_bindgen(getter)]
+    pub fn login_marks_removed(&self) -> u32 { self.login_marks.removed }
+    #[wasm_bindgen(getter)]
+    pub fn login_marks_changed(&self) -> bool { self.login_marks.changed }
+    #[wasm_bindgen(getter)]
+    pub fn login_marks_unavailable(&self) -> bool { self.login_marks.unavailable }
 }
 
 #[cfg(test)]
@@ -478,7 +504,8 @@ fn merge_backup(current: &mut VaultSnapshot, mut incoming: VaultSnapshot, now: u
     let mut repaired = std::collections::BTreeSet::new();
     let held: std::collections::BTreeSet<_> = staged.rows.iter().flat_map(crate::conflict::Conflict::affected_ids)
         .chain(staged.drafts.keys().map(String::as_str)).collect();
-    let mut result = PackImport { head: Vec::new(), snap: Vec::new(), conflicts: Vec::new(), added: 0, updated: 0, skipped: 0 };
+    let mut result = PackImport { head: Vec::new(), snap: Vec::new(), conflicts: Vec::new(), added: 0, updated: 0, skipped: 0,
+        login_marks: crate::login_marks::ImportSummary::default() };
     for mut row in std::mem::take(&mut incoming.items) {
         row.normalize_derived_fields();
         if let Some((index, existing)) = current.items.iter_mut().enumerate().find(|(_, item)| !row.id.is_empty() && item.id == row.id) {
@@ -534,15 +561,33 @@ fn merge_backup(current: &mut VaultSnapshot, mut incoming: VaultSnapshot, now: u
 #[wasm_bindgen]
 pub fn wasm_sync_import_pack(
     session_key: Vec<u8>, wrap: Vec<u8>, head: &[u8], snap: &[u8], pack: Vec<u8>, password: String, now: f64, confirm: bool,
-    staged: Option<Vec<u8>>,
+    staged: Option<Vec<u8>>, include_marks: Option<bool>,
 ) -> Result<PackImport, JsValue> {
     let (session_key, wrap, pack, password) = (Zeroizing::new(session_key), Zeroizing::new(wrap), Zeroizing::new(pack), Zeroizing::new(password));
     let (id, epoch, keys) = super::keys(&session_key, &wrap)?;
     let mut current = super::verified_snapshot(&keys, &id, epoch, head, snap)?;
     let incoming = vault_core::sync_codec::import_vaultpack(&pack, password.as_bytes())?;
+    let include_marks = include_marks.unwrap_or(false);
+    crate::login_marks::validate_state(current.login_marks.as_ref())?;
+    // The backup password authenticates the file. Verify the original snapshot MAC
+    // using the target vault key as separate proof that its tombstones are in this lineage.
+    let same_lineage = incoming.login_marks.is_some() && id == incoming.vault_id && batch::check_snapshot(&keys, &incoming).is_ok();
+    let proposed = crate::login_marks::import_marks(&keys, current.login_marks.as_ref(), incoming.login_marks.as_ref(), same_lineage);
+    let (login_marks, summary) = match proposed {
+        Err(error) if !include_marks && crate::login_marks::is_limit(&error) => {
+            (None, crate::login_marks::ImportSummary {
+                present: true, unavailable: true, ..crate::login_marks::ImportSummary::default()
+            })
+        }
+        result => result?,
+    };
     let mut staged = crate::conflict::Staged::open(&keys, &id, staged.as_deref().unwrap_or_default())?;
     let mut result = merge_backup(&mut current, incoming, now as u64, &mut staged)?;
-    if confirm && result.added + result.updated > 0 {
+    result.login_marks = summary;
+    if confirm && (result.added + result.updated > 0 || include_marks && result.login_marks.changed) {
+        if include_marks {
+            current.login_marks = login_marks;
+        }
         current.hlc_timestamp = current.hlc_timestamp.max(now as u64).saturating_add(1);
         let output = materialize(&keys, head, current)?;
         result.head = output.head;

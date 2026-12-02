@@ -4,6 +4,9 @@ mod bench;
 mod conflict;
 mod device;
 mod journal;
+mod login_marks;
+#[cfg(test)]
+mod login_mark_tests;
 mod merge;
 mod pack;
 mod pack_changes;
@@ -15,6 +18,7 @@ pub use reconcile::*;
 pub use remote::*;
 pub use conflict::*;
 pub use device::*;
+pub use login_marks::{wasm_sync_keep_local_login_marks, wasm_sync_login_marks_change, wasm_sync_login_marks_read};
 pub use pack::*;
 pub use pack_changes::wasm_sync_pack_edit;
 

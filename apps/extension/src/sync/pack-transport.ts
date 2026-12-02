@@ -5,6 +5,7 @@ import { DAV_PACK_ROOT, davPackPackageName, davPackProbeName, davPackRecordName,
   type DavContext, type DavEntry, type WebDavConfig } from './webdav';
 
 export const MAX_PACK_BYTES = 16 * 1024 * 1024;
+export const LOGIN_MARKS_CAPABILITY = 'login-marks-v1';
 const MAX_HEAD_BYTES = 8 * 1024;
 const MAX_RECORD_BYTES = 16 * 1024;
 const MAX_TOTAL_RECORD_BYTES = 4 * 1024 * 1024;
@@ -15,6 +16,7 @@ const MAX_JOIN_HEADS = 8;
 const packId = /^[0-9a-f]{32}$/;
 const vaultUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const sha256Hex = /^[0-9a-f]{64}$/;
+const capabilityName = /^[a-z][a-z0-9-]{0,63}$/;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const jsonPrefix = encoder.encode('{"ciphertext":"');
@@ -35,6 +37,7 @@ export interface PackVersion {
   createdAt: number;
   keyEpoch: number;
   packageEncoding?: 'json';
+  requiredCapability?: string;
   head?: Uint8Array<ArrayBuffer>;
   recordAuth?: { etag: string; mac: string };
 }
@@ -52,7 +55,8 @@ class UnsupportedPackRecord extends Error {
 }
 
 type VersionData = Omit<PackVersion, 'head' | 'recordAuth'> & { head?: Uint8Array };
-type RecordData = [1 | 2, string, string, string[], string, number, number, number, string | null];
+type LegacyRecordData = [1 | 2, string, string, string[], string, number, number, number, string | null];
+type RecordData = LegacyRecordData | [...LegacyRecordData, string];
 
 const malformed = () => new Error('整包版本记录无效或目录不完整。未修改本机密码库。');
 const invalidRecord = () => new PackIntegrityError(malformed().message);
@@ -64,13 +68,25 @@ const corrupted = (detail?: string | WebDavContentError, code: DavDiagnosticCode
   `整包读回不完整或密文哈希不符。${typeof detail === 'string' ? detail : detail?.message ?? ''}已保留本机修改。`,
   typeof detail === 'object' ? { cause: detail } : undefined,
 ), { code: typeof detail === 'object' ? detail.diagnosticCode ?? code : code });
-const invalidLocalPack = () => new Error('本机待发布的整包与其版本记录不符。已保留本机修改。');
+export const invalidLocalPack = (cause?: unknown) => new Error('本机待发布的整包与其版本记录不符。已保留本机修改。', { cause });
 const bounded = () => new Error('整包版本记录超过自动检查上限。已保留本机修改。');
+const capabilityDowngrade = () => new PackIntegrityError('整包版本缺少其父版本要求的登录框标记能力。已保留本机修改。');
 const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 const base64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
 const decode64 = (text: string) => Uint8Array.from(atob(text), char => char.charCodeAt(0));
 const equals = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((byte, at) => byte === b[at]);
 export const sameVersion = (a: PackVersion, b: PackVersion) => JSON.stringify(versionData(a)) === JSON.stringify(versionData(b));
+
+/** Pass only a listing authenticated with the vault's pack material. */
+export function packRequiresLoginMarks(listing: PackListing) {
+  return listing.root.requiredCapability === LOGIN_MARKS_CAPABILITY ||
+    listing.versions.some(version => version.requiredCapability === LOGIN_MARKS_CAPABILITY);
+}
+
+function assertSupportedCapability(version: PackVersion) {
+  if (version.requiredCapability !== undefined && version.requiredCapability !== LOGIN_MARKS_CAPABILITY)
+    throw new UnsupportedPackRecord();
+}
 
 function packageWireLength(bytes: number, encoding: PackVersion['packageEncoding']) {
   return encoding === 'json' ? jsonPrefix.length + Math.ceil(bytes / 3) * 4 + jsonSuffix.length : bytes;
@@ -120,11 +136,16 @@ function versionData(version: VersionData): RecordData {
       !Number.isSafeInteger(version.createdAt) || version.createdAt < 1 ||
       !Number.isSafeInteger(version.keyEpoch) || version.keyEpoch < 1 ||
       (version.packageEncoding !== undefined && version.packageEncoding !== 'json') ||
+      (version.requiredCapability !== undefined &&
+        (typeof version.requiredCapability !== 'string' || !capabilityName.test(version.requiredCapability))) ||
       version.parents.length > MAX_PARENTS || version.parents.some((parent, at, parents) =>
         !packId.test(parent) || parent === version.id || at > 0 && parent <= parents[at - 1]!) ||
       (version.head !== undefined && (version.head.length === 0 || version.head.length > MAX_HEAD_BYTES))) throw malformed();
-  return [version.packageEncoding === 'json' ? 2 : 1, version.id, version.vaultId, version.parents, version.sha256, version.bytes, version.createdAt,
+  const data: LegacyRecordData = [version.packageEncoding === 'json' ? 2 : 1, version.id, version.vaultId, version.parents, version.sha256, version.bytes, version.createdAt,
     version.keyEpoch, version.head ? base64(version.head) : null];
+  // The original discriminator describes the package encoding. An extra
+  // authenticated slot makes both v0.2 releases stop at enumeration.
+  return version.requiredCapability === undefined ? data : [...data, version.requiredCapability];
 }
 
 async function digest(bytes: Uint8Array<ArrayBuffer>) {
@@ -135,6 +156,7 @@ export async function preparePackVersion(input: Omit<VersionData, 'sha256' | 'by
   if (!ciphertext.length || ciphertext.length > MAX_PACK_BYTES) throw invalidLocalPack();
   const version: PackVersion = { ...input, parents: [...input.parents].sort(), sha256: await digest(asBuffer(ciphertext)),
     bytes: ciphertext.length, head: input.head ? new Uint8Array(input.head) : undefined };
+  assertSupportedCapability(version);
   versionData(version);
   return version;
 }
@@ -145,6 +167,7 @@ function asBuffer(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 
 async function encodeRecord(material: Uint8Array, version: PackVersion) {
   if (material.length !== 32) throw untrusted();
+  assertSupportedCapability(version);
   const data = versionData(version);
   const { wasm_sync_pack_record_sign } = await loadPackCrypto();
   const tag = wasm_sync_pack_record_sign(material, version.vaultId, encoder.encode(JSON.stringify(data)));
@@ -158,17 +181,20 @@ function parseRecord(bytes: Uint8Array<ArrayBuffer>, expectId?: string, etag?: s
     if (!Array.isArray(outer)) throw malformed();
     const fields: unknown = outer[0];
     if (Array.isArray(fields) && (Number.isSafeInteger(fields[0]) && fields[0] > 2 ||
-        (fields[0] === 1 || fields[0] === 2) && (fields.length > 9 || outer.length > 2))) throw new UnsupportedPackRecord();
+        (fields[0] === 1 || fields[0] === 2) && (fields.length > 10 || outer.length > 2))) throw new UnsupportedPackRecord();
     if (outer.length !== 2 || typeof outer[1] !== 'string' || outer[1].length !== 44) throw malformed();
     const mac = decode64(outer[1]);
-    if (!Array.isArray(fields) || fields.length !== 9 || (fields[0] !== 1 && fields[0] !== 2) || !Array.isArray(fields[3]) ||
+    if (!Array.isArray(fields) || fields.length !== 9 && fields.length !== 10 ||
+        (fields[0] !== 1 && fields[0] !== 2) || !Array.isArray(fields[3]) ||
         fields[3].some(parent => typeof parent !== 'string') || !(fields[8] === null || typeof fields[8] === 'string') ||
         (fields[8]?.length ?? 0) > Math.ceil(MAX_HEAD_BYTES / 3) * 4 ||
         typeof fields[1] !== 'string' || typeof fields[2] !== 'string' || typeof fields[4] !== 'string' ||
+        (fields.length === 10 && typeof fields[9] !== 'string') ||
         mac.length !== 32) throw malformed();
     const version: PackVersion = { id: fields[1], vaultId: fields[2], parents: fields[3], sha256: fields[4],
       bytes: fields[5], createdAt: fields[6], keyEpoch: fields[7], head: fields[8] === null ? undefined : decode64(fields[8]) };
     if (fields[0] === 2) version.packageEncoding = 'json';
+    if (fields.length === 10) version.requiredCapability = fields[9];
     if (expectId !== undefined ? version.id !== expectId || !version.parents.length : version.parents.length || !version.head) throw malformed();
     const data = versionData(version);
     if (JSON.stringify([data, base64(mac)]) !== text) throw malformed();
@@ -214,6 +240,8 @@ function buildGraph(root: PackVersion, versions: PackVersion[], known: readonly 
   for (const version of versions) {
     const parents = version.parents.map(id => byId.get(id));
     if (parents.some(parent => !parent)) throw rollback();
+    if (parents.some(parent => parent!.requiredCapability === LOGIN_MARKS_CAPABILITY) &&
+        version.requiredCapability !== LOGIN_MARKS_CAPABILITY) throw capabilityDowngrade();
     const parentEpoch = Math.max(...parents.map(parent => parent!.keyEpoch));
     if (version.keyEpoch < parentEpoch || version.keyEpoch > parentEpoch + 1 ||
         version.keyEpoch > parentEpoch && !version.head) throw invalidRecord();
@@ -564,10 +592,12 @@ export class PackTransport {
     const { wasm_sync_pack_record_verify } = await loadPackCrypto();
     const root = genesis.record;
     if (root.version.vaultId !== vaultId || !wasm_sync_pack_record_verify(material, vaultId, root.data, root.mac)) throw untrusted();
+    assertSupportedCapability(root.version);
     const versions: PackVersion[] = [];
     let verifiedBytes = root.length;
     for await (const item of this.records(root.length, trusted)) {
       if (item.version.vaultId !== vaultId || !wasm_sync_pack_record_verify(material, vaultId, item.data, item.mac)) throw untrusted();
+      assertSupportedCapability(item.version);
       verifiedBytes += item.length;
       versions.push(item.version);
     }
@@ -584,10 +614,10 @@ export class PackTransport {
     if (!genesis) return [];
     const versions: PackVersion[] = [];
     for await (const { version } of this.records(genesis.record.length)) {
-      const { recordAuth: _auth, ...candidate } = version;
+      const { recordAuth: _auth, requiredCapability: _capability, ...candidate } = version;
       versions.push(candidate);
     }
-    const { recordAuth: _rootAuth, ...root } = genesis.record.version;
+    const { recordAuth: _rootAuth, requiredCapability: _rootCapability, ...root } = genesis.record.version;
     const graph = buildGraph(root, versions, []);
     const epoch = Math.max(...graph.tips.map(version => version.keyEpoch));
     const distinct = new Map<string, PackVersion>();
@@ -685,6 +715,7 @@ export class PackTransport {
     const mode = this.writeMode;
     if (!mode) throw new Error('网盘尚未通过整包写入验证，密码库目录仍只读。');
     if (!version.parents.length) throw malformed();
+    assertSupportedCapability(version);
     versionData(version);
     await this.checkPackage(version, ciphertext, 'local');
     const listing = await this.list(material, version.vaultId);
@@ -694,6 +725,8 @@ export class PackTransport {
       if (verifyExistingPackage) await this.download(existing);
       return existing;
     }
+    if (version.requiredCapability !== LOGIN_MARKS_CAPABILITY && packRequiresLoginMarks(listing))
+      throw new Error('网盘已要求支持登录框标记。已保留本机修改，请重新同步后继续。');
     buildGraph(listing.root, [...listing.versions.slice(1), version], []);
     const record = await encodeRecord(material, version);
     // Reserve room for other devices that are already preparing independent commits.

@@ -1,3 +1,4 @@
+mod login_marks_wire;
 mod zstd_tiny;
 
 use zeroize::{Zeroize, Zeroizing};
@@ -10,6 +11,7 @@ use crate::crypto::{
 };
 use crate::error::VaultError;
 use crate::json_lite::concat2;
+use crate::login_marks::LoginMarkState;
 use crate::model::{
     CardBrand, CredentialData, CustomField, DeveloperCredential, DeveloperCredentialSubtype,
     DeviceMetadata, IdentityCredential, LoginCredential, PasswordHistoryEntry,
@@ -21,6 +23,10 @@ pub const VAULTPACK_MAGIC: [u8; 4] = *b"VLTP";
 const MAX_MSGPACK_BYTES: usize = 32 * 1024 * 1024;
 const MAX_VAULTPACK_BYTES: usize = 16 * 1024 * 1024;
 const VAULTPACK_HEADER_BYTES: usize = 62;
+const VAULTPACK_V1: u16 = 1;
+const VAULTPACK_V2: u16 = 2;
+const VAULTPACK_V1_OBJECT_ID: &str = "vaultpack:v1";
+const VAULTPACK_V2_OBJECT_ID: &str = "vaultpack:v2";
 
 fn check_vaultpack_size(bytes: usize) -> Result<(), VaultError> {
     if bytes > MAX_VAULTPACK_BYTES {
@@ -236,8 +242,13 @@ impl<'a> MpReader<'a> {
         Some(self.read_u64())
     }
 
-    #[inline(never)]
+    #[inline]
     pub fn read_string(&mut self) -> String {
+        self.read_bounded_string(usize::MAX)
+    }
+
+    #[inline(never)]
+    fn read_bounded_string(&mut self, max_len: usize) -> String {
         if self.err {
             return String::new();
         }
@@ -252,6 +263,10 @@ impl<'a> MpReader<'a> {
                 return String::new();
             }
         };
+        if len > max_len {
+            self.err = true;
+            return String::new();
+        }
         let slice = self.take(len);
         if self.err {
             return String::new();
@@ -775,7 +790,9 @@ impl MsgPackWire for DeviceMetadata {
 
 impl MsgPackWire for VaultSnapshot {
     fn encode_msgpack(&self, wr: &mut Vec<u8>) {
-        mp_write_array_len(wr, if self.sync_provenance.is_empty() { 8 } else { 9 });
+        let has_provenance = self.login_marks.is_some() || !self.sync_provenance.is_empty();
+        let len = 8 + usize::from(has_provenance) + usize::from(self.login_marks.is_some());
+        mp_write_array_len(wr, len);
         mp_write_str(wr, &self.vault_id);
         mp_write_str(wr, &self.snapshot_id);
         mp_write_uint(wr, self.snapshot_epoch);
@@ -792,14 +809,15 @@ impl MsgPackWire for VaultSnapshot {
         for wid in &self.included_wal_ids {
             mp_write_str(wr, wid);
         }
-        if !self.sync_provenance.is_empty() { mp_write_bin(wr, &self.sync_provenance); }
+        if has_provenance { mp_write_bin(wr, &self.sync_provenance); }
+        if let Some(marks) = &self.login_marks { marks.encode_msgpack(wr); }
         // open_snapshot authenticates the stored bytes and expects the MAC at the tail.
         mp_write_bin(wr, &self.state_mac);
     }
 
     fn decode_msgpack(rd: &mut MpReader<'_>) -> Result<Self, VaultError> {
         let len = rd.read_array_len();
-        if rd.err || (len != 8 && len != 9) {
+        if rd.err || !(8..=10).contains(&len) {
             return Err(mp_read_err());
         }
         let vault_id = rd.read_string();
@@ -830,7 +848,8 @@ impl MsgPackWire for VaultSnapshot {
             }
             included_wal_ids.push(rd.read_string());
         }
-        let sync_provenance = if len == 9 { rd.read_bin_vec() } else { Vec::new() };
+        let sync_provenance = if len >= 9 { rd.read_bin_vec() } else { Vec::new() };
+        let login_marks = if len == 10 { Some(LoginMarkState::decode_msgpack(rd)?) } else { None };
         let mac_vec = rd.read_bin_vec();
         rd.finish()?;
         if mac_vec.len() != 32 {
@@ -847,6 +866,7 @@ impl MsgPackWire for VaultSnapshot {
             device_registry,
             included_wal_ids,
             sync_provenance,
+            login_marks,
             state_mac,
         })
     }
@@ -1177,6 +1197,7 @@ pub fn seal_snapshot(
     keys: &VaultKeyHierarchy,
     snapshot: &mut VaultSnapshot,
 ) -> Result<Vec<u8>, VaultError> {
+    if let Some(marks) = &snapshot.login_marks { marks.validate()?; }
     snapshot.state_mac = [0u8; 32];
     let mut mac_input = Vec::new();
     snapshot.encode_msgpack(&mut mac_input);
@@ -1234,12 +1255,18 @@ pub fn export_vaultpack(
     kdf_params: KdfParams,
     now_ms: u64,
 ) -> Result<Vec<u8>, VaultError> {
+    let (version, object_id) = if let Some(marks) = &snapshot.login_marks {
+        marks.validate()?;
+        (VAULTPACK_V2, VAULTPACK_V2_OBJECT_ID)
+    } else {
+        (VAULTPACK_V1, VAULTPACK_V1_OBJECT_ID)
+    };
     kdf_params.validate()?;
     let backup_kek = derive_master_kek(backup_password, &kdf_params)?;
     let env_bytes = seal_compact_object(
         &backup_kek,
         FileRole::VaultPack,
-        "vaultpack:v1",
+        object_id,
         now_ms,
         snapshot,
     )?;
@@ -1247,7 +1274,7 @@ pub fn export_vaultpack(
     check_vaultpack_size(file_len)?;
     let mut out = Vec::with_capacity(file_len);
     out.extend_from_slice(&VAULTPACK_MAGIC);
-    out.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&now_ms.to_le_bytes());
     out.extend_from_slice(&kdf_params.m_cost_kib.to_le_bytes());
     out.extend_from_slice(&kdf_params.t_cost.to_le_bytes());
@@ -1267,10 +1294,12 @@ pub fn import_vaultpack(raw: &[u8], backup_password: &[u8]) -> Result<VaultSnaps
             "not a valid .vaultpack encrypted archive".into(),
         ));
     }
-    let schema_version = u16::from_le_bytes(read_exact_arr::<2>(raw, &mut pos)?);
-    if schema_version != SCHEMA_VERSION {
-        return Err(VaultError::InvalidFormat("unsupported vaultpack version".into()));
-    }
+    let version = u16::from_le_bytes(read_exact_arr::<2>(raw, &mut pos)?);
+    let object_id = match version {
+        VAULTPACK_V1 => VAULTPACK_V1_OBJECT_ID,
+        VAULTPACK_V2 => VAULTPACK_V2_OBJECT_ID,
+        _ => return Err(VaultError::InvalidFormat("unsupported vaultpack version".into())),
+    };
     let _exported_at = u64::from_le_bytes(read_exact_arr::<8>(raw, &mut pos)?);
     let m_cost_kib = u32::from_le_bytes(read_exact_arr::<4>(raw, &mut pos)?);
     let t_cost = u32::from_le_bytes(read_exact_arr::<4>(raw, &mut pos)?);
@@ -1289,17 +1318,196 @@ pub fn import_vaultpack(raw: &[u8], backup_password: &[u8]) -> Result<VaultSnaps
     };
     kdf_params.validate()?;
     let backup_kek = derive_master_kek(backup_password, &kdf_params)?;
-    open_compact_object(
+    let snapshot: VaultSnapshot = open_compact_object(
         &backup_kek,
         FileRole::VaultPack,
-        Some("vaultpack:v1"),
+        Some(object_id),
         env_bytes,
-    )
+    )?;
+    if snapshot.login_marks.is_some() != (version == VAULTPACK_V2) {
+        return Err(VaultError::InvalidFormat("vaultpack version and contents differ".into()));
+    }
+    Ok(snapshot)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MARK_SNAPSHOT_ID: &str = "mark-snapshot";
+    const MARK_ROW_ID: &str = "0c8b730f-d493-4ad9-802c-178af069b8cf";
+    const MARK_TOMBSTONE_ID: &str = "c495ab50-a663-4e84-95d7-35e7ae785a4d";
+    const MARK_ORIGIN: &str = "https://marks.example";
+    const MARK_ROUTE: &str = "15c48b0f11b44c8d88d288a38b05eb66fb3836b532f03d45e66c89085935992c";
+
+    fn mark_wire_rows(origin: &str, route: &str) -> Vec<u8> {
+        let mut wr = Vec::new();
+        mp_write_array_len(&mut wr, 2);
+        mp_write_uint(&mut wr, 1);
+        mp_write_array_len(&mut wr, 2);
+        mp_write_array_len(&mut wr, 3);
+        mp_write_str(&mut wr, MARK_ROW_ID);
+        mp_write_uint(&mut wr, 3);
+        mp_write_array_len(&mut wr, 1);
+        mp_write_array_len(&mut wr, 4);
+        mp_write_str(&mut wr, origin);
+        mp_write_str(&mut wr, route);
+        mp_write_array_len(&mut wr, 2);
+        mp_write_str(&mut wr, "SampleLoginForm");
+        wr.push(0xc0);
+        mp_write_array_len(&mut wr, 3);
+        wr.push(0xc0);
+        mp_write_array_len(&mut wr, 2);
+        mp_write_array_len(&mut wr, 2);
+        wr.push(0xc0);
+        mp_write_str(&mut wr, "ExamplePasswordSelector");
+        mp_write_str(&mut wr, "password");
+        wr.push(0xc0);
+        mp_write_array_len(&mut wr, 3);
+        mp_write_str(&mut wr, MARK_TOMBSTONE_ID);
+        mp_write_uint(&mut wr, 2);
+        mp_write_array_len(&mut wr, 1);
+        wr.push(0xc0);
+        wr
+    }
+
+    fn mark_snapshot_wire(mark_rows: &[u8]) -> Vec<u8> {
+        let snapshot = VaultSnapshot::new_empty("mark-vault".into(), MARK_SNAPSHOT_ID.into(), 123);
+        let mut raw = Vec::new();
+        snapshot.encode_msgpack(&mut raw);
+        let mac_tail = raw.split_off(raw.len() - 34);
+        raw[0] = 0x9a;
+        mp_write_bin(&mut raw, b"test-provenance");
+        raw.extend_from_slice(mark_rows);
+        raw.extend_from_slice(&mac_tail);
+        raw
+    }
+
+    fn seal_mark_snapshot_wire(keys: &VaultKeyHierarchy, raw: &mut [u8], authenticate: bool) -> Vec<u8> {
+        if authenticate {
+            let mac = keys.compute_state_mac(raw);
+            let mac_start = raw.len() - 32;
+            raw[mac_start..].copy_from_slice(&mac);
+        }
+        SealedEnvelope::seal_bucketed(
+            keys.snap_key(),
+            FileRole::Snap,
+            MARK_SNAPSHOT_ID,
+            1,
+            &zstd_compress(raw),
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap()
+    }
+
+    #[test]
+    fn login_mark_wire_authenticates_live_rule_and_tombstone() {
+        let keys = VaultKeyHierarchy::from_master_dek(SecretKey::from_bytes([7; 32])).unwrap();
+        let mut raw = mark_snapshot_wire(&mark_wire_rows(MARK_ORIGIN, MARK_ROUTE));
+        let sealed = seal_mark_snapshot_wire(&keys, &mut raw, true);
+        assert!(!sealed.windows(MARK_ORIGIN.len()).any(|window| window == MARK_ORIGIN.as_bytes()));
+        let opened = open_snapshot(&keys, Some(MARK_SNAPSHOT_ID), &sealed).unwrap();
+        assert_eq!(opened.sync_provenance, b"test-provenance");
+        let mut reencoded = Vec::new();
+        opened.encode_msgpack(&mut reencoded);
+        assert_eq!(reencoded, raw);
+    }
+
+    #[test]
+    fn login_mark_wire_rejects_bad_scope_and_authentication() {
+        let keys = VaultKeyHierarchy::from_master_dek(SecretKey::from_bytes([8; 32])).unwrap();
+        let mut raw = mark_snapshot_wire(&mark_wire_rows("https://marks.example?secret=synthetic", MARK_ROUTE));
+        let sealed = seal_mark_snapshot_wire(&keys, &mut raw, true);
+        assert!(matches!(open_snapshot(&keys, Some(MARK_SNAPSHOT_ID), &sealed), Err(VaultError::InvalidFormat(_))));
+
+        let mut raw = mark_snapshot_wire(&mark_wire_rows(MARK_ORIGIN, MARK_ROUTE));
+        let sealed = seal_mark_snapshot_wire(&keys, &mut raw, false);
+        assert_eq!(open_snapshot(&keys, Some(MARK_SNAPSHOT_ID), &sealed), Err(VaultError::CryptoAuthFailed));
+    }
+
+    #[test]
+    fn login_mark_wire_retains_conflict_candidates_in_canonical_order() {
+        let keys = VaultKeyHierarchy::from_master_dek(SecretKey::from_bytes([9; 32])).unwrap();
+        let mut marks: LoginMarkState =
+            MpReader::new(&mark_wire_rows(MARK_ORIGIN, MARK_ROUTE)).decode_object().unwrap();
+        let mut changed = marks.rows[0].versions[0].clone().unwrap();
+        changed.form.id = Some("UpdatedLoginForm".into());
+        marks.rows[0].versions.insert(0, None);
+        marks.rows[0].versions.push(Some(changed));
+
+        let mut snapshot = VaultSnapshot::new_empty("mark-vault".into(), MARK_SNAPSHOT_ID.into(), 124);
+        snapshot.login_marks = Some(marks.clone());
+        let sealed = seal_snapshot(&keys, &mut snapshot).unwrap();
+        assert_eq!(open_snapshot(&keys, Some(MARK_SNAPSHOT_ID), &sealed).unwrap(), snapshot);
+
+        for invalid in [
+            {
+                let mut state = marks.clone();
+                state.rows[0].versions.swap(0, 1);
+                state
+            },
+            {
+                let mut state = marks.clone();
+                state.rows[0].versions.insert(0, None);
+                state
+            },
+            {
+                let mut state = marks.clone();
+                state.rows[0].revision = 0;
+                state
+            },
+            {
+                let mut state = marks.clone();
+                state.rows.swap(0, 1);
+                state
+            },
+        ] {
+            let mut mark_wire = Vec::new();
+            invalid.encode_msgpack(&mut mark_wire);
+            let mut raw = mark_snapshot_wire(&mark_wire);
+            let sealed = seal_mark_snapshot_wire(&keys, &mut raw, true);
+            assert!(matches!(open_snapshot(&keys, Some(MARK_SNAPSHOT_ID), &sealed), Err(VaultError::InvalidFormat(_))));
+        }
+    }
+
+    #[test]
+    fn login_mark_wire_rejects_unsupported_or_oversized_segments() {
+        let keys = VaultKeyHierarchy::from_master_dek(SecretKey::from_bytes([10; 32])).unwrap();
+        let mut oversized_candidates = vec![0x92, 1, 0x91, 0x93];
+        mp_write_str(&mut oversized_candidates, MARK_ROW_ID);
+        mp_write_uint(&mut oversized_candidates, 1);
+        oversized_candidates.extend_from_slice(&[0xdd, 0xff, 0xff, 0xff, 0xff]);
+        for wire in [
+            &[0x92, 2, 0x90][..],
+            &[0x92, 1, 0xdd, 0xff, 0xff, 0xff, 0xff][..],
+            &oversized_candidates,
+        ] {
+            let mut raw = mark_snapshot_wire(wire);
+            let sealed = seal_mark_snapshot_wire(&keys, &mut raw, true);
+            assert!(matches!(open_snapshot(&keys, Some(MARK_SNAPSHOT_ID), &sealed), Err(VaultError::InvalidFormat(_))));
+        }
+    }
+
+    #[test]
+    fn login_mark_vaultpack_carries_rules_and_tombstones_with_a_bound_format_version() {
+        let mut snapshot = VaultSnapshot::new_empty("mark-vault".into(), MARK_SNAPSHOT_ID.into(), 123);
+        snapshot.login_marks = Some(MpReader::new(&mark_wire_rows(MARK_ORIGIN, MARK_ROUTE)).decode_object().unwrap());
+        let kdf = KdfParams { m_cost_kib: 32768, t_cost: 2, p_cost: 4, salt: [3; 32] };
+        let password = b"SyntheticBackup@25";
+        let bytes = export_vaultpack(&snapshot, password, kdf, 123).unwrap();
+
+        assert_eq!(&bytes[..6], b"VLTP\x02\0");
+        for selector in ["SampleLoginForm", "ExamplePasswordSelector", MARK_ORIGIN, MARK_ROUTE] {
+            assert!(!bytes.windows(selector.len()).any(|window| window == selector.as_bytes()));
+        }
+        assert_eq!(import_vaultpack(&bytes, password).unwrap(), snapshot);
+        assert!(import_vaultpack(&bytes, b"WrongSyntheticBackup").is_err());
+
+        let mut relabeled = bytes;
+        relabeled[4] = 1;
+        assert!(import_vaultpack(&relabeled, password).is_err());
+    }
 
     #[test]
     fn vaultpack_file_limit_includes_the_header_and_rejects_oversize_before_decoding() {

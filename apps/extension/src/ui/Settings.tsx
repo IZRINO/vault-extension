@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRightLeft, ChevronRight, Cloud, Download, FileUp, Fingerprint, Globe, HardDrive, KeyRound, Lock, Upload } from 'lucide-react';
-import { MAX_VAULTPACK_BYTES, request, type BackupExport, type BackupReceipt, type Proof, type VaultPackPreview, type VaultStatus } from '../vault-messages';
+import { ArrowLeft, ArrowRightLeft, ChevronRight, Cloud, Download, FileUp, Fingerprint, GitCompareArrows, Globe, HardDrive, KeyRound, Lock, Upload } from 'lucide-react';
+import { MAX_VAULTPACK_BYTES, request, type BackupExport, type BackupReceipt, type Proof, type VaultPackImportResult, type VaultPackPreview, type VaultStatus } from '../vault-messages';
 import { registerPrf } from '../webauthn';
 import { Ico, SecretField, SelectField } from './components';
 import { useDialogs } from './dialogs';
-import { download } from './lib';
+import { download, errorText } from './lib';
 import { useOps } from './Main';
 import BrowserCsv from './BrowserCsv';
 import EnteAuth from './EnteAuth';
@@ -19,9 +19,9 @@ import PortableMigration from './PortableMigration';
 
 export type SettingsPage = 'home' | 'security' | 'password' | 'backup' | 'backup-import' | 'csv' | 'ente' | 'browser' | 'domains' | 'bitwarden' | 'mapped-csv' | 'webdav' | 'auth-migration' | 'portable-migration';
 const titles: Record<SettingsPage, string> = { home: '设置', security: '解锁与自动锁定', password: '更改主密码', backup: '备份与恢复', 'backup-import': '备份与恢复', csv: '导入浏览器密码', ente: 'Ente Auth 验证器迁移', browser: '浏览器设置', domains: '关联域名', bitwarden: 'Bitwarden 密码库迁移', 'mapped-csv': 'CSV 字段映射与导出', webdav: '网盘连接', 'auth-migration': '导入其他验证器', 'portable-migration': '其他密码库与 CXF' };
-export default function Settings({ status, page, setPage, refresh, syncReview }: {
+export default function Settings({ status, page, setPage, refresh, syncReview, onOpenMarkConflicts }: {
   status: VaultStatus; page: SettingsPage; setPage(page: SettingsPage): void; refresh(): Promise<void>;
-  syncReview?: SyncResult;
+  syncReview?: SyncResult; onOpenMarkConflicts(trigger: HTMLButtonElement): void;
 }) {
   return <div className="view">
     {page === 'home' ? <><h1 className="page-title">设置</h1><p className="lede">密码库加密保存在这台电脑上。记得另存备份，换电脑时也能带走。</p>
@@ -41,11 +41,15 @@ export default function Settings({ status, page, setPage, refresh, syncReview }:
           ['browser', Globe, '浏览器设置', '管理浏览器原生的保存密码提示'],
         ] as const).map(([id, icon, label, hint]) => <button type="button" className="nav-row" key={id} onClick={() => setPage(id)}>
           <Ico of={icon} /><span className="grow"><strong>{label}</strong><small>{hint}</small></span><Ico of={ChevronRight} /></button>)}
+        <button type="button" className="nav-row" onClick={event => onOpenMarkConflicts(event.currentTarget)}>
+          <Ico of={GitCompareArrows} /><span className="grow"><strong>登录框标记裁决</strong><small>查看同步和本机恢复带来的待裁决标记</small></span><Ico of={ChevronRight} />
+        </button>
       </div><p className="meta">Vault · 本地密码库</p></>
       : <div className="view-head"><button type="button" className="icon-btn" aria-label="返回设置" onClick={() => setPage('home')}><Ico of={ArrowLeft} /></button><h1>{titles[page]}</h1></div>}
     {page === 'security' && <Security status={status} refresh={refresh} />}
     {page === 'password' && <ChangePassword refresh={refresh} />}
-    {(page === 'backup' || page === 'backup-import') && <Backup key={page} refresh={refresh} initialMode={page === 'backup-import' ? 'import' : 'export'} />}
+    {(page === 'backup' || page === 'backup-import') && <Backup key={page} refresh={refresh}
+      onOpenMarkConflicts={onOpenMarkConflicts} initialMode={page === 'backup-import' ? 'import' : 'export'} />}
     {page === 'csv' && <BrowserCsv refresh={refresh} />}
     {page === 'ente' && <EnteAuth refresh={refresh} />}
     {page === 'auth-migration' && <AuthMigration refresh={refresh} />}
@@ -54,7 +58,7 @@ export default function Settings({ status, page, setPage, refresh, syncReview }:
     {page === 'mapped-csv' && <Migration key="csv" format="csv" refresh={refresh} />}
     {page === 'domains' && <EquivalentDomains />}
     {page === 'browser' && <BrowserSettings />}
-    {page === 'webdav' && <WebDav refresh={refresh} initialSyncResult={syncReview} />}
+    {page === 'webdav' && <WebDav refresh={refresh} initialSyncResult={syncReview} onOpenMarkConflicts={onOpenMarkConflicts} />}
   </div>;
 }
 
@@ -141,7 +145,9 @@ function ChangePassword({ refresh }: { refresh(): Promise<void> }) {
   </form>;
 }
 
-function Backup({ refresh, initialMode }: { refresh(): Promise<void>; initialMode: 'export' | 'import' }) {
+function Backup({ refresh, initialMode, onOpenMarkConflicts }: {
+  refresh(): Promise<void>; initialMode: 'export' | 'import'; onOpenMarkConflicts(trigger: HTMLButtonElement): void;
+}) {
   const { busy, work, notify } = useOps();
   const dialogs = useDialogs();
   const [mode, setMode] = useState(initialMode);
@@ -151,23 +157,53 @@ function Backup({ refresh, initialMode }: { refresh(): Promise<void>; initialMod
   const [inputVersion, setInputVersion] = useState(0);
   const [pendingBackup, setPendingBackup] = useState<BackupReceipt>();
   const [preview, setPreview] = useState<VaultPackPreview>();
+  const [includeMarks, setIncludeMarks] = useState(false);
+  const [result, setResult] = useState<{ count: number; loginMarks?: VaultPackImportResult['loginMarks'] }>();
   const receipt = mode === 'export' ? pendingBackup : undefined;
+  const form = useRef<HTMLFormElement>(null);
   const confirmHeading = useRef<HTMLHeadingElement>(null);
+  const previewHeading = useRef<HTMLHeadingElement>(null);
+  const resultHeading = useRef<HTMLHeadingElement>(null);
+  const submitButton = useRef<HTMLButtonElement>(null);
+  const canImport = preview && (preview.added + preview.updated > 0 || includeMarks && preview.loginMarks?.changed);
+  const stalePreview = useRef(false);
   useEffect(() => { if (receipt) confirmHeading.current?.focus(); }, [receipt]);
+  useEffect(() => { if (preview) previewHeading.current?.focus(); }, [preview]);
+  useEffect(() => { if (result) resultHeading.current?.focus(); }, [result]);
+  useEffect(() => {
+    if (busy || !stalePreview.current) return;
+    stalePreview.current = false;
+    submitButton.current?.focus();
+  }, [busy]);
+
+  function clearPreview() {
+    setPreview(undefined);
+    setIncludeMarks(false);
+  }
+
+  function switchMode(value: 'export' | 'import') {
+    if (value === mode) return;
+    setMode(value); setPassword(''); setAgain('');
+    setFile(undefined); setResult(undefined); clearPreview();
+  }
+
   return <>
     <div className="chips" role="group" aria-label="备份操作">
-      <button type="button" className="chip" disabled={busy} aria-pressed={mode === 'export'} onClick={() => { setMode('export'); setPassword(''); setAgain(''); setPreview(undefined); }}>导出备份</button>
-      <button type="button" className="chip" disabled={busy} aria-pressed={mode === 'import'} onClick={() => { setMode('import'); setPassword(''); setAgain(''); setPreview(undefined); }}>导入备份</button>
+      <button type="button" className="chip" disabled={busy} aria-pressed={mode === 'export'} onClick={() => switchMode('export')}>导出备份</button>
+      <button type="button" className="chip" disabled={busy} aria-pressed={mode === 'import'} onClick={() => switchMode('import')}>导入备份</button>
     </div>
     <p className="lede">{mode === 'export' ? '本地加密备份是独立文件。导出需验证当前主密码，恢复时使用文件密码。' : '已有密码和条目字段不会被备份覆盖。'}</p>
     <details className="fold">
       <summary>备份文件与应急恢复码<Ico of={ChevronRight} /></summary>
       <div className="fold-body">
-        <p>云端密文副本在所选网盘。导出的加密备份另存为本地文件。</p>
+        <p>云端密文副本在所选网盘。凭证和登录框标记可一起导出到本地加密备份。</p>
         <p>应急恢复码用于找回已有库的访问权，请离线保管。恢复凭证还需可用的密码库或加密备份。</p>
       </div>
     </details>
-    {!receipt && <form className="form" onSubmit={event => { event.preventDefault(); void work(async () => {
+    {!receipt && <form ref={form} className="form" onSubmit={event => {
+      event.preventDefault();
+      if (busy || (mode === 'import' && preview && !canImport)) return;
+      void work(async () => {
       if (mode === 'export') {
         if (password !== again) throw new Error('两次备份密码输入不一致。');
         const proof = await dialogs.proof({ masterOnly: true });
@@ -183,30 +219,79 @@ function Backup({ refresh, initialMode }: { refresh(): Promise<void>; initialMod
         const proof = await dialogs.backupImportProof(connection.linked === true);
         try {
           const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
-          if (!preview) { setPreview(await request<VaultPackPreview>({ type: 'preview-vaultpack', bytes, password, proof })); return; }
-          const stamp = preview.stamp;
-          setPreview(undefined);
-          const count = await request<number>({ type: 'import', bytes, password, proof, stamp });
-          setFile(undefined); setInputVersion(value => value + 1); notify('已合并 ' + count + ' 条凭证。');
+          if (!preview) {
+            setResult(undefined);
+            setPreview(await request<VaultPackPreview>({ type: 'preview-vaultpack', bytes, password, proof }));
+            return;
+          }
+          const stamp = includeMarks ? preview.marksStamp : preview.stamp;
+          if (!stamp) throw new Error('状态已变化，请重新预览。');
+          const imported = await request<number | VaultPackImportResult>({ type: 'import', bytes, password, proof, stamp, includeMarks });
+          clearPreview();
+          setFile(undefined); setInputVersion(value => value + 1);
+          setResult(typeof imported === 'number' ? { count: imported } : imported);
+        } catch (error) {
+          if (preview && errorText(error).includes('重新预览')) {
+            clearPreview();
+            stalePreview.current = true;
+            throw new Error('状态已变化，请重新预览。');
+          }
+          throw error;
         } finally { proof.secret = ''; }
       }
       setPassword(''); setAgain(''); await refresh();
     }); }}>
       {mode === 'import' && <label className="field">导入加密备份<input key={inputVersion} className="input" type="file" accept=".vaultpack" required disabled={busy}
-        onChange={event => { setFile(event.target.files?.[0]); setPreview(undefined); }} /></label>}
+        onChange={event => { setFile(event.target.files?.[0]); setResult(undefined); clearPreview(); }} /></label>}
       <SecretField label="备份密码" autoComplete="off" required minLength={mode === 'export' ? 12 : undefined} maxLength={1024} value={password}
-        disabled={busy} onChange={value => { setPassword(value); setPreview(undefined); }}
+        name="backup-password" disabled={busy} onChange={value => { setPassword(value); setResult(undefined); clearPreview(); }}
         hint={mode === 'export' ? '至少 12 个字符。请单独记好，恢复备份时会用到。' : '填写导出这个文件时设置的密码。'} />
       {mode === 'export' && <SecretField label="再次输入备份密码" autoComplete="off" required minLength={12} value={again} onChange={setAgain} />}
-      {mode === 'import' && preview && <p className="banner banner-ok" role="status">新增 {preview.added} 条 · 更新验证码计数或通行密钥 {preview.updated} 条 · 跳过 {preview.skipped} 条</p>}
+      {mode === 'import' && preview && <>
+        <h2 ref={previewHeading} tabIndex={-1}>恢复预览</h2>
+        <p className="banner banner-ok">凭证 · 新增 {preview.added} 条 · 更新验证码计数或通行密钥 {preview.updated} 条 · 跳过 {preview.skipped} 条</p>
+        <section className="mark-restore form">
+          <h3>登录框标记</h3>
+          {!preview.loginMarks?.present ? <p className="hint">此备份没有登录框标记。</p> : <>
+            <p>{preview.loginMarks.unavailable ? '这份标记无法合入当前密码库。可以单独恢复凭证。'
+              : `可新增 ${preview.loginMarks.added} 条，相同 ${preview.loginMarks.identical} 条，需裁决 ${preview.loginMarks.conflicts} 组。`}
+              {!preview.loginMarks.unavailable && preview.loginMarks.removed > 0 && ` 将恢复 ${preview.loginMarks.removed} 条标记的删除。`}
+            </p>
+            <label className="check">
+              <input type="checkbox" checked={includeMarks} disabled={busy || preview.loginMarks.unavailable || !preview.marksStamp}
+                onChange={event => setIncludeMarks(event.target.checked)} />
+              <span>合入备份中的登录框标记</span>
+            </label>
+            {!preview.loginMarks.unavailable && <p className="hint">新增规则需在对应网站查看并采用。</p>}
+          </>}
+        </section>
+        {!canImport && <p className="hint">当前选择没有需要合入的变更。</p>}
+      </>}
       <div className="actions">
-        <button className="btn btn-primary" disabled={busy || (mode === 'import' && (!file || !!preview && preview.added + preview.updated === 0))}>
+        <button className="btn btn-primary" ref={submitButton} aria-disabled={busy}
+          disabled={mode === 'import' && (!file || !!preview && !canImport)}>
           <Ico of={mode === 'export' ? Download : Upload} />{mode === 'export' ? '导出加密备份' : preview ? '确认合入' : '验证并预览'}
         </button>
         {mode === 'import' && preview && <button type="button" className="btn" disabled={busy}
-          onClick={() => { setPreview(undefined); setPassword(''); }}>取消</button>}
+          onClick={() => { clearPreview(); setPassword(''); form.current?.querySelector<HTMLInputElement>('[name="backup-password"]')?.focus(); }}>
+          取消
+        </button>}
       </div>
     </form>}
+    {mode === 'import' && result && <section className="mark-restore form">
+      <h2 ref={resultHeading} tabIndex={-1}>合并结果</h2>
+      <div role="status">
+        <p>已合并 {result.count} 条凭证。</p>
+        {result.loginMarks ? <p>登录框标记 · 新增 {result.loginMarks.added} 条 · 相同 {result.loginMarks.identical} 条
+          {result.loginMarks.removed > 0 && ` · 已删除 ${result.loginMarks.removed} 条`}
+          {result.loginMarks.conflicts > 0 && ` · ${result.loginMarks.conflicts} 组待裁决`}</p>
+          : <p>保留了当前登录框标记。</p>}
+      </div>
+      {!!result.loginMarks?.added && <p className="hint">新增标记待采用。请打开对应网页，在「当前网站 → 网站设置」中查看并采用。</p>}
+      {!!result.loginMarks?.conflicts && <button type="button" className="btn" onClick={event => onOpenMarkConflicts(event.currentTarget)}>
+        前往裁决
+      </button>}
+    </section>}
     {receipt && <section className="section">
       <h2 ref={confirmHeading} tabIndex={-1}>确认备份已保存</h2>
       <p className="hint">请检查浏览器的下载记录，确认加密备份已保存。如果取消了下载，备份提醒会保留。</p>

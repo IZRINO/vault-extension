@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ChevronRight, Eye, GitCompareArrows } from 'lucide-react';
-import { request, type ConflictReview, type ConflictRule, type ConflictVersion, type ResolutionPreview, type VaultConflict } from '../vault-messages';
+import { request, type ConflictReview, type ConflictRule, type ConflictVersion, type LoginMarkConflictReview, type ResolutionPreview, type VaultConflict } from '../vault-messages';
 import { AreaField, ErrorBanner, Ico, SecretField, SelectField, TextField } from './components';
 import { errorText } from './lib';
+import { LoginMarkConflicts } from './LoginMarkConflicts';
 
 const label: Record<string, string> = {
   '$item': '整条凭证', '$duplicate': '同站点账号', title: '名称', note: '备注', tags: '标签', customFields: '自定义字段',
@@ -76,7 +77,9 @@ function VersionDiff({ row, compared, heading }: { row: VaultConflict; compared:
   </section>;
 }
 
-export function SyncConflicts({ close, changed }: { close(): void; changed(): Promise<void> }) {
+export function SyncConflicts({ close, changed, targetMark, focusMarks }: {
+  close(): void; changed(): Promise<void>; targetMark?: string; focusMarks?: boolean;
+}) {
   const [review, setReview] = useState<ConflictReview>();
   const [reviewAttempt, setReviewAttempt] = useState(0);
   const [rules, setRules] = useState<Record<string, ConflictRule>>({});
@@ -89,6 +92,11 @@ export function SyncConflicts({ close, changed }: { close(): void; changed(): Pr
   const [notice, setNotice] = useState('');
   const heading = useRef<HTMLHeadingElement>(null);
   const stepHeading = useRef<HTMLHeadingElement>(null);
+  const previewButton = useRef<HTMLButtonElement>(null);
+  const revealButton = useRef<HTMLButtonElement>(null);
+  const returnTo = useRef<'preview' | 'reveal' | undefined>(undefined);
+  const expandedCredentials = useRef(new Set<string>());
+  const markFirst = focusMarks || !!targetMark;
   const reloadReview = useCallback((message: string) => {
     setReview(undefined);
     setRules({});
@@ -106,7 +114,13 @@ export function SyncConflicts({ close, changed }: { close(): void; changed(): Pr
     return () => { active = false; };
   }, [reviewAttempt]);
   useEffect(() => {
-    (stage === 'select' ? heading : stepHeading).current?.focus();
+    if (stage !== 'select') {
+      stepHeading.current?.focus();
+      return;
+    }
+    const button = returnTo.current === 'preview' ? previewButton.current : returnTo.current === 'reveal' ? revealButton.current : null;
+    (button ?? heading.current)?.focus();
+    returnTo.current = undefined;
   }, [stage]);
   const rows = useMemo(() => review?.rows ?? [], [review]);
   const splittable = rows.filter(row => row.ours && row.theirs);
@@ -162,7 +176,9 @@ export function SyncConflicts({ close, changed }: { close(): void; changed(): Pr
       } else if (stage === 'preview' && ready) {
         const remaining = await request<number>({ type: 'webdav-resolve', stamp: review.stamp, rules: selected, proof });
         const refreshed = await changed().then(() => true, () => false);
-        if (!remaining && refreshed) close();
+        const marks = remaining === 0 && refreshed
+          ? await request<LoginMarkConflictReview>({ type: 'login-mark-conflicts' }).catch(() => undefined) : undefined;
+        if (marks?.conflicts.length === 0) close();
         else reloadReview('裁决已保存到本机。网盘将在同步时更新。');
       }
     } catch (e) {
@@ -172,19 +188,24 @@ export function SyncConflicts({ close, changed }: { close(): void; changed(): Pr
     }
     finally { setBusy(false); setSecret(''); }
   }
+  const markReview = <div className="preserved-view" hidden={stage !== 'select'}>
+    <LoginMarkConflicts target={targetMark} focus={focusMarks} changed={changed} />
+  </div>;
   return <div className="form sync-conflicts">
     <div className="actions">
       <button className="btn" type="button" disabled={busy} onClick={() => {
         if (stage === 'select') { close(); return; }
         setSecret(''); setPreview(undefined); setError('');
         if (stage === 'preview') setRules(old => Object.fromEntries(Object.entries(old).map(([id, rule]) => [id, { ...rule, password: undefined }])));
+        returnTo.current = stage;
         setStage('select');
       }}>
         <Ico of={ArrowLeft} />返回
       </button>
-      <h3 ref={heading} tabIndex={-1}><Ico of={GitCompareArrows} />同步冲突{rows.length > 0 ? ` · ${rows.length}` : ''}</h3>
+      <h1 className="sync-review-title" ref={heading} tabIndex={-1}><Ico of={GitCompareArrows} />同步冲突{rows.length > 0 ? ` · ${rows.length}` : ''}</h1>
     </div>
     {notice && stage === 'select' && <p className="hint" role="status">{notice}</p>}
+    {markFirst && markReview}
     {error && <ErrorBanner text={error} />}
     {!review && (error
       ? <button className="btn" type="button" onClick={() => { reloadReview(notice); heading.current?.focus(); }}>重试读取冲突</button>
@@ -199,12 +220,15 @@ export function SyncConflicts({ close, changed }: { close(): void; changed(): Pr
           onClick={() => setRules(Object.fromEntries(splittable.map(row => [row.id, { id: row.id, mode: 'both' }])))}>
           {grouped ? `保留 ${splittable.length} 项的所有版本` : splittable.length === rows.length ? '全部保留双份' : `为 ${splittable.length} 项保留双份`}
         </button>}
-        <button className="btn" type="button" onClick={() => { setError(''); setStage('reveal'); }}><Ico of={Eye} />验证后显示受保护的差异</button>
+        <button className="btn" type="button" ref={revealButton} onClick={() => { setError(''); setStage('reveal'); }}><Ico of={Eye} />验证后显示受保护的差异</button>
       </div>
       {rows.map(row => {
         const rule = rules[row.id];
         const extra = row.otherMatches ?? [];
-        return <details className="fold" key={row.id}>
+        return <details className="fold" key={row.id} open={expandedCredentials.current.has(row.id)} onToggle={event => {
+          if (event.currentTarget.open) expandedCredentials.current.add(row.id);
+          else expandedCredentials.current.delete(row.id);
+        }}>
           <summary><span>{row.ours?.title || row.theirs?.title || row.base?.title || '已删除凭证'}
             {extra.length > 0 && ` · ${extra.length + 1} 个网盘版本`}{rule && ` · ${modesFor(row, rule.mode)}`}</span><Ico of={ChevronRight} /></summary>
           <div className="fold-body form">
@@ -222,10 +246,11 @@ export function SyncConflicts({ close, changed }: { close(): void; changed(): Pr
           </div>
         </details>;
       })}
-      <button className="btn btn-primary" type="button" disabled={!ready} onClick={() => { setError(''); setStage('preview'); }}>
+      <button className="btn btn-primary" type="button" ref={previewButton} disabled={!ready} onClick={() => { setError(''); setStage('preview'); }}>
         预览 {selected.length} 项裁决
       </button>
     </>}
+    {!markFirst && markReview}
     {stage !== 'select' && <form className="form" onSubmit={e => { e.preventDefault(); void submit(); }}>
       <h4 ref={stepHeading} tabIndex={-1}>{stage === 'preview' ? '合并结果' : '显示受保护的差异'}</h4>
       {stage === 'preview' && <>

@@ -5,7 +5,7 @@ import { defaultFlags, resolveSiteFlags, sameSite, siteRuleMatches, siteRulesFor
 import { diagnoseCurrentPage } from './autofill-diagnostics';
 import { isVaultPage } from './sender-policy';
 import { LoginMarkingController, type WebSender } from './login-marking-controller';
-import { markKey, markSetKey } from './login-marks';
+import { loginFillKind, markKey } from './login-marks';
 
 interface Grant {
   source: FillSource; kind: FillKind; expires: number; menuDocument?: string;
@@ -39,6 +39,7 @@ export class AutofillController {
   private capturing = new Map<number, Promise<void>>();
   private locked = new Map<number, LockedFill>();
   private inspecting = new Map<number, object>();
+  private loginMarkRevision = 0;
   readonly marking: LoginMarkingController;
   constructor(private vault: VaultController) { this.marking = new LoginMarkingController(vault, sender => this.source(sender)); }
   clear(tabId?: number) {
@@ -56,6 +57,17 @@ export class AutofillController {
       if (tabId == null || grant.source.tabId === tabId) {
         this.consume(token);
       }
+    }
+  }
+  loginMarksChanged() {
+    this.loginMarkRevision++;
+  }
+  private async checkLoginMarkGrant(grant: Pick<Grant, 'source' | 'kind' | 'markSet'>) {
+    if (grant.source.frameId !== 0 || !loginFillKind(grant.kind)) return;
+    const revision = this.loginMarkRevision;
+    const policy = await this.marking.policy(grant.source.url);
+    if (revision !== this.loginMarkRevision || policy.stamp !== grant.markSet) {
+      throw new Error('登录框标记已变化，请重新点击。');
     }
   }
   navigated(tabId: number, url: string) {
@@ -230,8 +242,7 @@ export class AutofillController {
       const settings = await this.settings();
       const url = webUrl(source.url), top = webUrl(source.topUrl);
       if (!manual && resolveSiteFlags(settings.sites, url).inlineDisabled) return;
-      const markSet = source.frameId === 0 && ['login', 'username', 'otp'].includes(kind)
-        ? markSetKey(await this.marking.enabled(source.url)) : undefined;
+      const markSet = source.frameId === 0 && loginFillKind(kind) ? (await this.marking.policy(source.url)).stamp : undefined;
       const probe = await this.sendLocked(request, { type: 'locked-probe', token, kind });
       if (!probe?.ready || probe.url !== source.url || probe.markSet !== markSet) return;
       await this.verifyLocked(request);
@@ -298,6 +309,8 @@ export class AutofillController {
     const account = payload.values.username;
     if (!account) throw new Error('凭证没有可填写的账号。');
     await check();
+    await this.checkLoginMarkGrant(grant);
+    if (this.grants.get(token) !== grant) throw new Error('填充请求已失效，请重新点击。');
     grant.staging = true;
     const ready = await this.sendStage(grant, token, 'stage-account', { url, account, expires });
     if (ready?.ready !== true || ready.url !== url) return;
@@ -460,12 +473,15 @@ export class AutofillController {
         request.panelOpened = panelOpened;
         return { unlockToken: request.token, expires: request.expires, panelOpened } satisfies FillOpening;
       }
-      let markId: string | undefined, markSet: string | undefined;
-      if (!capturing && source.frameId === 0 && ['login', 'username', 'otp'].includes(message.kind)) {
-        const enabled = await this.marking.enabled(source.url);
-        markSet = markSetKey(enabled);
+      let markId: string | undefined, markSet: string | undefined, markRevision: number | undefined;
+      if (!capturing && source.frameId === 0 && loginFillKind(message.kind)) {
+        markRevision = this.loginMarkRevision;
+        const { enabled, blocked, stamp } = await this.marking.policy(source.url);
+        markSet = stamp;
         markId = message.markId;
-        if (message.markSet !== markSet || (enabled.length ? !enabled.some(mark => markKey(mark) === markId) : markId !== undefined)) {
+        const badTarget = markId === undefined ? (enabled.length > 0 || blocked.length > 0) && message.generic !== true :
+          !enabled.some(mark => markKey(mark) === markId);
+        if (message.markSet !== markSet || badTarget) {
           throw new Error('登录框标记已变化，请重新选择或标记。');
         }
       }
@@ -477,6 +493,7 @@ export class AutofillController {
         const current = webUrl((await browser.tabs.get(source.tabId)).url);
         if (current.origin !== webUrl(source.topUrl).origin) throw new Error('网页已导航，已取消保存提示。');
       } else await this.source(sender);
+      if (markRevision !== undefined && markRevision !== this.loginMarkRevision) throw new Error('登录框标记已变化，请重新点击。');
       if (this.actions.get(source.tabId) !== action) throw new Error('已有新的网页操作，请重新点击填充。');
       if (Date.now() >= expires) throw new Error('本次网页操作已过期。');
       this.clear(source.tabId);
@@ -540,17 +557,14 @@ export class AutofillController {
     try {
     if (message.type === 'fill') {
       if (grant.capture) throw new Error('此填充请求已失效。');
+      await this.checkLoginMarkGrant(grant);
+      if (this.grants.get(message.token) !== grant) throw new Error('填充请求已失效，请重新点击。');
       if (stageDeadline !== undefined) {
         if (grant.stagedWindow === undefined || crossOrigin || message.proof !== undefined) throw new Error('此登录框不能分步填充。');
         try { await this.stageLogin(message.token, grant, sender, message.id, settings, stageDeadline); }
         finally { this.consume(message.token); }
         return null;
       }
-      const checkMark = async () => {
-        if (grant.source.frameId !== 0 || !['login', 'username', 'otp'].includes(grant.kind)) return;
-        if (markSetKey(await this.marking.enabled(grant.source.url)) !== grant.markSet) throw new Error('登录框标记已变化，请重新点击。');
-      };
-      await checkMark();
       // Ask the original document to revalidate its live target before decrypting.
       const valid = await browser.tabs.sendMessage(grant.source.tabId, { target: 'vault-fill', type: 'probe', token: message.token }, { documentId: grant.source.documentId });
       if (!valid?.ready || valid.url !== grant.source.url || valid.markId !== grant.markId) {
@@ -560,7 +574,8 @@ export class AutofillController {
         kind: grant.kind, groups: settings.equivalentDomains, fields: valid.fields, proof: message.proof });
       // Proof may take long enough for navigation to happen.
       await this.grant(message.token, sender);
-      await checkMark();
+      await this.checkLoginMarkGrant(grant);
+      if (this.grants.get(message.token) !== grant) throw new Error('填充请求已失效，请重新点击。');
       const result = await browser.tabs.sendMessage(grant.source.tabId, { target: 'vault-fill', type: 'fill',
         token: message.token, url: source.href, kind: grant.kind, payload }, { documentId: grant.source.documentId });
       this.consume(message.token);

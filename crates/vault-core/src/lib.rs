@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod error;
 pub mod generator;
 pub mod json_lite;
+pub mod login_marks;
 pub mod model;
 pub mod session;
 pub mod sync_codec;
@@ -23,14 +24,12 @@ use crate::generator::{
     generate_eff_passphrase, generate_random_password, PassphraseGeneratorOptions,
     PasswordGeneratorOptions,
 };
-use crate::json_lite::{encode_hex_lower, JVal};
-use crate::model::{
-    infer_default_uri_match_rule, CardBrand, CredentialData, LoginCredential, UriEntry, VaultItem,
-};
+use crate::json_lite::JVal;
+use crate::model::{CredentialData, LoginCredential, UriEntry, VaultItem};
 use crate::session::{
     initialize_new_vault, PinWrappedDekBlob, PrfWrappedDekBlob, SessionWrappedDekBlob, VaultSession,
 };
-use crate::sync_codec::{export_vaultpack, import_vaultpack, VaultHead};
+use crate::sync_codec::{export_vaultpack, VaultHead};
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -386,63 +385,6 @@ pub fn wasm_export_vaultpack(
     Ok(pack)
 }
 
-#[wasm_bindgen]
-pub struct WasmImportVaultpackOutput {
-    imported_count: usize,
-    head_bytes: Vec<u8>,
-    snap_bytes: Vec<u8>,
-}
-
-#[wasm_bindgen]
-impl WasmImportVaultpackOutput {
-    #[wasm_bindgen(getter)]
-    pub fn imported_count(&self) -> usize {
-        self.imported_count
-    }
-
-    #[wasm_bindgen(getter)]
-    pub fn head_bytes(&self) -> Vec<u8> {
-        self.head_bytes.clone()
-    }
-
-    #[wasm_bindgen(getter)]
-    pub fn snap_bytes(&self) -> Vec<u8> {
-        self.snap_bytes.clone()
-    }
-}
-
-#[wasm_bindgen]
-pub fn wasm_import_vaultpack_into_vault(
-    session_key_bytes: &[u8],
-    session_wrap_bytes: &[u8],
-    head_bytes: &[u8],
-    snap_bytes: &[u8],
-    vaultpack_bytes: &[u8],
-    backup_password: &str,
-    now_ms: f64,
-) -> Result<WasmImportVaultpackOutput, JsValue> {
-    let pw_bytes = Zeroizing::new(backup_password.as_bytes().to_vec());
-    let mut imported_snap = import_vaultpack(vaultpack_bytes, &pw_bytes)?;
-    let incoming_items = std::mem::take(&mut imported_snap.items);
-    imported_snap.zeroize_all();
-
-    let mut temp_session = VaultSession::new();
-    temp_session.restore_from_session_wrap(
-        session_key_bytes,
-        session_wrap_bytes,
-        head_bytes,
-        snap_bytes,
-    )?;
-    let (imported_count, new_head_bytes, new_snap_bytes) =
-        temp_session.import_items_merge(incoming_items, now_ms as u64)?;
-    temp_session.lock_and_zeroize();
-    Ok(WasmImportVaultpackOutput {
-        imported_count,
-        head_bytes: new_head_bytes,
-        snap_bytes: new_snap_bytes,
-    })
-}
-
 // ============================================================================
 // Service Worker Fast Session Engine (< 5ms wake-up, zero Argon2id blocking)
 // ============================================================================
@@ -551,6 +493,13 @@ impl WasmVaultEngine {
             Some(UriEntry::list_json(&login.uris))
         });
         Ok(JVal::Arr(uris.collect()).stringify())
+    }
+
+    pub fn login_marks_json(&self) -> Result<String, JsValue> {
+        Ok(match &self.inner.snapshot_ref()?.login_marks {
+            Some(marks) => marks.to_json_value().stringify(),
+            None => "null".into(),
+        })
     }
 
     pub fn login_fill_data_json(&self, item_id: &str, include_otp_kind: bool) -> Result<String, JsValue> {
@@ -706,35 +655,6 @@ pub fn wasm_hibp_match_range(password: &str, range_response: &str) -> u64 {
     hibp_match_range_response(password, range_response)
 }
 
-#[wasm_bindgen]
-pub fn wasm_detect_card_brand(card_number: &str) -> String {
-    CardBrand::detect(card_number).as_str().to_string()
-}
-
-#[wasm_bindgen]
-pub fn wasm_infer_default_uri_rule(uri: &str) -> String {
-    infer_default_uri_match_rule(uri).as_str().to_string()
-}
-
-#[wasm_bindgen]
-pub fn wasm_blake3_digest_hex(text: &str) -> String {
-    let bytes = Zeroizing::new(text.as_bytes().to_vec());
-    encode_hex_lower(blake3::hash(&bytes).as_bytes())
-}
-
-#[wasm_bindgen]
-pub fn wasm_inspect_head_metadata(head_bytes: &[u8]) -> Result<String, JsValue> {
-    let head = VaultHead::from_bytes(head_bytes)?;
-    Ok(JVal::Obj(vec![
-        ("vaultId", JVal::Str(head.vault_id)),
-        ("keyEpoch", JVal::Uint(head.key_epoch)),
-        ("mCostKib", JVal::Uint(head.kdf_params.m_cost_kib as u64)),
-        ("tCost", JVal::Uint(head.kdf_params.t_cost as u64)),
-        ("pCost", JVal::Uint(head.kdf_params.p_cost as u64)),
-    ])
-    .stringify())
-}
-
 // ============================================================================
 // Comprehensive Phase 1 Unit & Security Test Suite (`cargo test -p vault-core`)
 // ============================================================================
@@ -746,12 +666,12 @@ mod tests {
         pad_to_256_bucket, unpad_from_256_bucket, FileRole, SealedEnvelope, BUCKET_SIZE,
     };
     use crate::model::{
-        CardBrand, CredentialData, CustomField, DeveloperCredential, DeveloperCredentialSubtype,
-        IdentityCredential, LoginCredential, PaymentCardCredential, UriEntry, UriMatchRule,
-        MAX_PASSWORD_HISTORY,
+        infer_default_uri_match_rule, CardBrand, CredentialData, CustomField, DeveloperCredential,
+        DeveloperCredentialSubtype, IdentityCredential, LoginCredential, PaymentCardCredential,
+        UriEntry, UriMatchRule, MAX_PASSWORD_HISTORY,
     };
     use crate::sync_codec::{
-        decode_msgpack_zstd_padded, encode_msgpack_zstd_padded, open_snapshot,
+        decode_msgpack_zstd_padded, encode_msgpack_zstd_padded, import_vaultpack, open_snapshot,
     };
 
     fn fast_test_kdf() -> KdfParams {

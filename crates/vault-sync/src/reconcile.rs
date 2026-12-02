@@ -171,9 +171,11 @@ pub fn wasm_sync_reconcile(
     let base = super::verified_snapshot(&keys, &vault, epoch, base_head, base)?;
     let ours = super::verified_snapshot(&keys, &vault, epoch, our_head, ours)?;
     let theirs = super::verified_snapshot(&keys, &vault, epoch, remote_head, theirs)?;
-    let (after, conflicts) = reconcile(&base, &ours, &theirs, Staged::open(&keys, &vault, staged)?,
+    crate::login_marks::validate_state(ours.login_marks.as_ref())?;
+    let (mut after, conflicts) = reconcile(&base, &ours, &theirs, Staged::open(&keys, &vault, staged)?,
         Staged::open(&keys, &vault, shared.as_deref().unwrap_or_default())?, receipts.as_deref().unwrap_or_default(),
         release_drafts.unwrap_or(true), local_device.as_deref())?;
+    after.login_marks = ours.login_marks.clone();
     let mut result = remote::materialize(&keys, remote_head, after)?;
     result.set_conflicts(&conflicts, &keys, &vault)?;
     Ok(result)
@@ -196,8 +198,9 @@ pub fn wasm_sync_adopt(
     source.device_registry.clear();
     source.sync_provenance.clear();
     let base = VaultSnapshot::new_empty(target_id.clone(), target.snapshot_id.clone(), 0);
-    let (after, conflicts) = reconcile(&base, &source, &target, Staged::default(),
+    let (mut after, conflicts) = reconcile(&base, &source, &target, Staged::default(),
         Staged::open(&target_keys, &target_id, staged)?, &[], true, None)?;
+    after.login_marks = crate::login_marks::import_marks(&target_keys, target.login_marks.as_ref(), source.login_marks.as_ref(), false)?.0;
     let mut out = remote::materialize(&target_keys, target_head, after)?;
     out.set_conflicts(&conflicts, &target_keys, &target_id)?;
     Ok(out)

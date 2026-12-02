@@ -217,10 +217,24 @@ it.each([
   const browser = await browserLifecycle();
   vault.handle.mockResolvedValueOnce({ unlocked: true }).mockResolvedValueOnce({
     sites: { [rule]: { inlineDisabled: true, saveDisabled: false, passkeyDisabled: false } }, equivalentDomains: [],
-  });
+  }).mockResolvedValueOnce({ enabled: [], blocked: [] });
   expect(await browser.diagnose()).toEqual({ ok: true, value: { state: 'disabled', inherited } });
   expect(browser.pageMessages).toEqual([]);
-  expect(vault.handle.mock.calls).toEqual([[{ type: 'status' }], [{ type: 'autofill-settings' }]]);
+  expect(vault.handle.mock.calls).toEqual([
+    [{ type: 'status' }], [{ type: 'autofill-settings' }], [{ type: 'login-mark-policy', url: siteTab.url }],
+  ]);
+});
+
+it('reports the scoped dispute even when the site preference hides the fill icon', async () => {
+  const browser = await browserLifecycle();
+  const conflict = '15523831-a2ac-419d-ae94-63db421ce5e7';
+  const policy = { enabled: [], blocked: [{ conflict }] };
+  browser.respondToDiagnosis({ fields: 'password', embedded: false, conflict });
+  vault.handle.mockResolvedValueOnce({ unlocked: true }).mockResolvedValueOnce({
+    sites: { [diagnosePage.origin]: { inlineDisabled: true, saveDisabled: false, passkeyDisabled: false } }, equivalentDomains: [],
+  }).mockResolvedValueOnce(policy).mockResolvedValueOnce(policy);
+  expect(await browser.diagnose()).toEqual({ ok: true, value: { state: 'mark-conflict', conflict } });
+  expect(browser.pageMessages).toHaveLength(1);
 });
 
 it('does not inspect the website or match credentials when the vault is locked', async () => {

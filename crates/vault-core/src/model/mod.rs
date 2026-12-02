@@ -3,6 +3,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::crypto::csprng_fill;
 use crate::error::VaultError;
 use crate::json_lite::{bytes_find, compact_sort_by, concat3, encode_hex_lower, JVal};
+use crate::login_marks::LoginMarkState;
 
 pub const MAX_PASSWORD_HISTORY: usize = 20;
 
@@ -712,6 +713,8 @@ pub struct VaultSnapshot {
     pub included_wal_ids: Vec<String>,
     /// Authenticated, opaque to the primary vault engine; only the sync worker interprets it.
     pub sync_provenance: Vec<u8>,
+    /// No segment in older snapshots. A present segment persists rules and tombstones.
+    pub login_marks: Option<LoginMarkState>,
     pub state_mac: [u8; 32],
 }
 
@@ -730,6 +733,7 @@ impl VaultSnapshot {
             device_registry: Vec::new(),
             included_wal_ids: Vec::new(),
             sync_provenance: Vec::new(),
+            login_marks: None,
             state_mac: [0u8; 32],
         }
     }
@@ -739,6 +743,7 @@ impl VaultSnapshot {
             item.zeroize_sensitive();
         }
         self.items.clear();
+        self.login_marks.zeroize();
     }
 }
 

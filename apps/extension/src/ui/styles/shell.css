@@ -129,6 +129,15 @@
   margin: 8px 6px 0 0;
 }
 
+.band-search[hidden],
+.preserved-view[hidden] {
+  display: none;
+}
+
+.preserved-view:not([hidden]) {
+  display: contents;
+}
+
 .search {
   position: relative;
   flex: 1;
@@ -577,7 +586,8 @@
     padding: 24px 32px 40px;
   }
 
-  body:not(.popup) .content > .view {
+  body:not(.popup) .content > .view,
+  body:not(.popup) .content > .preserved-view > .view {
     max-width: 680px;
   }
 

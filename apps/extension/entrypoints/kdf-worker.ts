@@ -16,9 +16,6 @@ export default defineUnlistedScript(() => {
       } else if (result instanceof core.WasmHeadRotationOutput) {
         value = { head: Array.from(result.head_bytes), wrap: Array.from(result.session_wrap_bytes), keyEpoch: Number(result.key_epoch) };
         result.free();
-      } else if (result instanceof core.WasmImportVaultpackOutput) {
-        value = { head: Array.from(result.head_bytes), snap: Array.from(result.snap_bytes), count: result.imported_count };
-        result.free();
       } else if (result instanceof Uint8Array) value = Array.from(result);
       self.postMessage({ ok: true, value });
     } catch (error) {

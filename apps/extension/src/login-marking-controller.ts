@@ -1,6 +1,6 @@
 import type { FillSource, MarkPage, MarkingMessage } from './autofill-messages';
 import { webUrl } from './autofill-policy';
-import { markKey, markScope, type LoginMark } from './login-marks';
+import { emptyLoginMarkPolicy, markKey, markScope, type LoginMark, type LoginMarkPolicy } from './login-marks';
 import { isVaultPage } from './sender-policy';
 import type { VaultController } from './vault-controller';
 
@@ -34,7 +34,7 @@ export class LoginMarkingController {
   }
 
   read(url: string) { return this.vault.handle({ type: 'login-mark', url }) as Promise<LoginMark[]>; }
-  async enabled(url: string) { return (await this.read(url)).filter(mark => mark.enabled); }
+  policy(url: string) { return this.vault.handle({ type: 'login-mark-policy', url }) as Promise<LoginMarkPolicy>; }
 
   private async checkSelection(token: string, sender: WebSender, ready = false) {
     const source = await this.contentSource(sender);
@@ -58,9 +58,10 @@ export class LoginMarkingController {
   }
 
   async handle(message: MarkingMessage, sender: WebSender) {
-    if (message.type === 'mark-get') {
+    if (message.type === 'mark-get' || message.type === 'mark-policy') {
       const source = await this.contentSource(sender);
-      return source.frameId === 0 ? this.enabled(source.url) : [];
+      const policy = source.frameId === 0 ? await this.policy(source.url) : emptyLoginMarkPolicy();
+      return message.type === 'mark-get' ? policy.enabled : policy;
     }
     if (message.type === 'mark-ready' || message.type === 'mark-cancel' || message.type === 'mark-save') {
       const { selection, source } = await this.checkSelection(message.token, sender, message.type === 'mark-ready');

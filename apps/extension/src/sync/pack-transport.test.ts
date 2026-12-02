@@ -108,6 +108,103 @@ function replacingPutServer(root = '/dav/Koofr/') {
 }
 
 describe('WebDAV encrypted packs', () => {
+  it.each([undefined, 'json'] as const)('enumerates the authenticated login-mark capability with %s package encoding', async packageEncoding => {
+    const dav = server();
+    const genesis = await preparePackVersion({ ...genesisInput, packageEncoding }, payload);
+    const writer = new PackTransport(cfg, {}, dav.fetcher);
+    await writer.create(material, genesis, payload);
+    const child = await preparePackVersion({ id: 'b'.repeat(32), vaultId, parents: [genesis.id], createdAt: 20,
+      keyEpoch: 1, packageEncoding, requiredCapability: 'login-marks-v1' }, payload);
+    await writer.publish(material, child, payload);
+
+    const readFields = (path: string) => JSON.parse(new TextDecoder().decode(dav.files.get(`/dav/vault/${path}`)!.bytes))[0];
+    const rootFields = readFields('pack-root.txt');
+    const childFields = readFields(`versions/v_${child.id}.txt`);
+    expect(rootFields).toHaveLength(9);
+    expect(childFields).toEqual([packageEncoding === 'json' ? 2 : 1, child.id, vaultId, [genesis.id],
+      child.sha256, payload.length, 20, 1, null, 'login-marks-v1']);
+
+    const start = dav.requests.length;
+    const listing = await new PackTransport(cfg, {}, dav.fetcher).list(material, vaultId);
+    expect(listing.tips[0]?.requiredCapability).toBe('login-marks-v1');
+    expect(listing.tips[0]?.packageEncoding).toBe(packageEncoding);
+    const cached = await new PackTransport(cfg, {}, dav.fetcher).list(material, vaultId, structuredClone(listing.versions));
+    expect(cached.tips).toEqual(listing.tips);
+    expect(dav.requests.slice(start).filter(row => row.path.includes('/packages/'))).toEqual([]);
+  });
+
+  it.each(['add', 'remove', 'change'] as const)('rejects unauthenticated attempts to %s a capability', async action => {
+    const dav = server(), genesis = await genesisVersion();
+    const writer = new PackTransport(cfg, {}, dav.fetcher);
+    await writer.create(material, genesis, payload);
+    const child = await preparePackVersion({ id: 'b'.repeat(32), vaultId, parents: [genesis.id], createdAt: 20, keyEpoch: 1,
+      requiredCapability: action === 'add' ? undefined : 'login-marks-v1' }, payload);
+    await writer.publish(material, child, payload);
+    const path = `/dav/vault/versions/v_${child.id}.txt`;
+    const [fields, tag] = JSON.parse(new TextDecoder().decode(dav.files.get(path)!.bytes));
+    if (action === 'remove') fields.splice(9);
+    else fields[9] = action === 'add' ? 'login-marks-v1' : 'future-feature-v1';
+    dav.files.set(path, { bytes: new TextEncoder().encode(JSON.stringify([fields, tag])), etag: '"altered"' });
+    const start = dav.requests.length;
+    const reader = new PackTransport(cfg, {}, dav.fetcher);
+    await expect(reader.list(material, vaultId)).rejects.toThrow(/无法认证/);
+    expect(dav.requests.slice(start).filter(row => row.path.includes('/packages/'))).toEqual([]);
+  });
+
+  it('rejects authenticated descendants that drop the capability and authenticates unknown declarations before refusing them', async () => {
+    const dav = server(), genesis = await genesisVersion();
+    const writer = new PackTransport(cfg, {}, dav.fetcher);
+    await writer.create(material, genesis, payload);
+    const child = await preparePackVersion({ id: 'b'.repeat(32), vaultId, parents: [genesis.id], createdAt: 20, keyEpoch: 1,
+      requiredCapability: 'login-marks-v1' }, payload);
+    await writer.publish(material, child, payload);
+    const id = 'c'.repeat(32);
+    const path = `/dav/vault/versions/v_${id}.txt`;
+    const key = Buffer.from(hkdfSync('sha256', material, vaultId, 'vault:webdav-pack:version-record:v1', 32));
+    const putRecord = (fields: unknown[], etag: string) => {
+      const stamp = createHmac('sha256', key).update(JSON.stringify(fields)).digest('base64');
+      dav.files.set(path, { bytes: new TextEncoder().encode(JSON.stringify([fields, stamp])), etag });
+    };
+    const fields = [1, id, vaultId, [child.id], child.sha256, child.bytes, 21, 1, null];
+    putRecord(fields, '"missing-capability"');
+    const reader = new PackTransport(cfg, {}, dav.fetcher);
+    await expect(reader.list(material, vaultId)).rejects.toBeInstanceOf(PackIntegrityError);
+    putRecord([...fields, 'future-feature-v1'], '"future-capability"');
+    key.fill(0);
+    await expect(reader.list(material, vaultId)).rejects.toThrow(/不支持的格式/);
+  });
+
+  it('withholds a new root capability from unauthenticated join candidates', async () => {
+    const dav = server();
+    const genesis = await preparePackVersion({ ...genesisInput, requiredCapability: 'login-marks-v1' }, payload);
+    await new PackTransport(cfg, {}, dav.fetcher).create(material, genesis, payload);
+    const reader = new PackTransport(cfg, {}, dav.fetcher);
+    const [candidate] = await reader.joinCandidates();
+    expect(candidate?.head).toEqual(genesis.head);
+    expect(candidate).not.toHaveProperty('requiredCapability');
+    expect((await reader.list(material, vaultId)).root.requiredCapability).toBe('login-marks-v1');
+  });
+
+  it('rechecks the active capability before staging a legacy fork and recognizes an earlier publication', async () => {
+    const dav = server(), genesis = await genesisVersion();
+    const writer = new PackTransport(cfg, {}, dav.fetcher);
+    await writer.create(material, genesis, payload);
+    const input = { vaultId, parents: [genesis.id], createdAt: 20, keyEpoch: 1 };
+    const legacy = await preparePackVersion({ ...input, id: 'b'.repeat(32) }, payload);
+    const active = await preparePackVersion({ ...input, id: 'c'.repeat(32), requiredCapability: 'login-marks-v1' }, payload);
+    const staged = await preparePackVersion({ ...input, id: 'd'.repeat(32) }, payload);
+    await writer.publish(material, legacy, payload);
+    await writer.publish(material, active, payload);
+
+    const peer = new PackTransport({ ...cfg, writeVerified: true }, {}, dav.fetcher);
+    const start = dav.requests.length;
+    await expect(peer.publish(material, staged, payload)).rejects.toThrow(/登录框标记/);
+    expect(dav.requests.slice(start).every(row => ['GET', 'PROPFIND'].includes(row.method) &&
+      !row.path.includes('/packages/'))).toBe(true);
+    await expect(peer.publish(material, legacy, payload, { verifyExistingPackage: true })).resolves.toMatchObject({ id: legacy.id });
+    expect(dav.requests.slice(start).every(row => ['GET', 'PROPFIND'].includes(row.method))).toBe(true);
+  });
+
   it('preserves another writer’s initial package if it appears after the preflight GET', async () => {
     const dav = replacingPutServer();
     const genesis = await preparePackVersion({ ...genesisInput, packageEncoding: 'json' }, payload);

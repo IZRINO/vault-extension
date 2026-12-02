@@ -52,6 +52,12 @@ export interface VaultFiles {
   packRules?: Uint8Array;
   /** Local preferences when this device declines the cloud rules. */
   localPackRules?: Uint8Array;
+  /** Vault-scoped, sealed decisions about which exact login mark content this device adopted. */
+  loginMarkChoices?: Uint8Array;
+  /** Set in the same durable transaction as conversion of the old sealed mark blob. */
+  loginMarksMigrated?: true;
+  /** Last mark edit, tracked independently since legacy WebDAV only covers credentials. */
+  loginMarkLastChangeCount?: number;
 }
 export interface SessionState {
   key: Uint8Array; wrap: Uint8Array; unlockedAtMs: number; lastActivityMs: number;
@@ -137,10 +143,15 @@ export async function adoptRemoteVault(source: VaultFiles, anchor: RemoteAnchor,
     tx.done,
   ]);
 }
-export async function saveVaultFiles(files: VaultFiles, change?: JournalCommit, anchor?: RemoteAnchor): Promise<void> {
+export async function saveVaultFiles(files: VaultFiles, change?: JournalCommit, anchor?: RemoteAnchor, strict = false): Promise<void> {
   const db = await database();
   const saved = { ...files, head: new Uint8Array(files.head), snap: new Uint8Array(files.snap) };
-  if (!change) { await db.put('vault', saved, 'active'); return; }
+  if (!change) {
+    if (!strict) { await db.put('vault', saved, 'active'); return; }
+    const tx = db.transaction('vault', 'readwrite', { durability: 'strict' });
+    await Promise.all([tx.store.put(saved, 'active'), tx.done]);
+    return;
+  }
   const tx = db.transaction(['vault', 'journal', 'pendingWal', 'pendingChanges', 'remoteState'], 'readwrite', { durability: 'strict' });
   await Promise.all([
     tx.objectStore('vault').put(saved, 'active'),

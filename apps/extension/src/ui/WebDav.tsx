@@ -52,9 +52,9 @@ function DomainGroupList({ groups }: { groups: string[][] }) {
     : <p className="fold-body hint">这一版没有关联域名。</p>;
 }
 
-export default function WebDav({ onboarding = false, stayLocal, onCreated, refresh, initialSyncResult }: {
+export default function WebDav({ onboarding = false, stayLocal, onCreated, refresh, initialSyncResult, onOpenMarkConflicts }: {
   onboarding?: boolean; stayLocal?(next: 'create' | 'restore'): void; onCreated?(kit: EmergencyKit): void; refresh?(): Promise<void>;
-  initialSyncResult?: SyncResult;
+  initialSyncResult?: SyncResult; onOpenMarkConflicts?(trigger: HTMLButtonElement): void;
 }) {
   const [provider, setProvider] = useState<WebDavInput['provider']>('nutstore');
   const [base, setBase] = useState('');
@@ -125,7 +125,7 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
       if (area === 'local' && ('webDavClock' in changes || 'webDavPaused' in changes || 'webDavSealed' in changes)) update();
     };
     const notified = (message?: { target?: string; type?: string }) => {
-      if (message?.target === 'vault-event' && ['sync-changed', 'webdav-pending', 'webdav-indicator'].includes(message.type ?? '')) update();
+      if (message?.target === 'vault-event' && ['sync-changed', 'webdav-pending', 'webdav-indicator', 'login-marks-changed'].includes(message.type ?? '')) update();
     };
     update();
     browser.storage.onChanged.addListener(changed);
@@ -335,9 +335,15 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
   const running = status?.indicator?.kind === 'running' || operation === 'sync';
   const readOnly = status?.linked === true && status.writeVerified === false && !status.paused;
   const canResolveSiteRules = status?.siteRulesApplied && !!status.siteRuleConflicts;
-  const primaryWriteVerification = readOnly && !status.conflicts && !canResolveSiteRules;
+  const markConflicts = status?.loginMarkConflicts ?? 0;
+  const primaryWriteVerification = readOnly && !status.conflicts && !markConflicts && !canResolveSiteRules;
   const itemConflictPrimary = hasSaved && !status.paused && !!status.conflicts;
-  const siteConflictPrimary = hasSaved && !status.paused && !status.conflicts && canResolveSiteRules;
+  const markConflictPrimary = hasSaved && !status.paused && !status.conflicts && markConflicts > 0;
+  const siteConflictPrimary = hasSaved && !status.paused && !status.conflicts && !markConflicts && canResolveSiteRules;
+  const reviewMarks = (trigger: HTMLButtonElement) => {
+    if (onOpenMarkConflicts) onOpenMarkConflicts(trigger);
+    else void openConflictReview().catch(e => setError(errorText(e)));
+  };
   const retry = status?.indicator?.action === 'retry';
   const retainedRecovery = status?.paused === 403
     ? '检查目录权限后，重测并保存连接。' : '请稍后重测并保存连接。';
@@ -406,6 +412,8 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
           onClick={() => void test('recover')}><Ico of={RotateCw} />{operation === 'test' ? '正在测试连接…' : '重测并保存连接'}</button>}
         {!status.paused && (status.conflicts ? <button className="btn btn-primary" type="button" disabled={busy || editingSaved}
           onClick={() => void openConflictReview().catch(e => setError(errorText(e)))}>处理 {status.conflicts} 项同步冲突</button>
+          : markConflictPrimary ? <button className="btn btn-primary" type="button" disabled={busy || editingSaved}
+            onClick={event => reviewMarks(event.currentTarget)}>处理 {markConflicts} 项登录框标记冲突</button>
           : canResolveSiteRules ? <button className="btn btn-primary" type="button" disabled={busy || editingSaved}
             onClick={() => void run(loadRuleConflicts)}>处理 {status.siteRuleConflicts} 项关联域名冲突</button>
           : primaryWriteVerification ? <button type="button" ref={writeTrigger} className="btn btn-primary" disabled={busy || running || editingSaved}
@@ -504,6 +512,8 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
       onClick={() => void run(loadRuleConflicts)}>处理 {status.siteRuleConflicts} 项关联域名冲突</button>}
     {!itemConflictPrimary && !!status?.conflicts && <button className="btn" type="button" disabled={busy}
       onClick={() => void openConflictReview().catch(e => setError(errorText(e)))}>处理 {status.conflicts} 项同步冲突</button>}
+    {!markConflictPrimary && markConflicts > 0 && <button className="btn" type="button" disabled={busy}
+      onClick={event => reviewMarks(event.currentTarget)}>处理 {markConflicts} 项登录框标记冲突</button>}
     {!status?.checkFailed && syncDisplay && !['synced', 'unchanged', 'deferred', 'conflicts', 'read-only'].includes(syncDisplay) && <p className="banner banner-warn"
       role="status">{syncText[syncDisplay]}</p>}
     {latestResult?.kind === 'confirm-deletion' && <form className="form" onSubmit={event => { event.preventDefault(); if (!busy) void sync(true); }}>

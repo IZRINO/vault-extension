@@ -3,7 +3,8 @@ import type { RemoteAnchor, SessionState, VaultFiles } from '../vault-storage';
 import type { RemoteHeadInfo, ReplayOutput } from './bootstrap';
 import { openPackContent, sealPackContent, type PackContent } from './pack-content';
 import { mergePackRules, openPackRules } from './pack-settings';
-import { newPackVersionId, preparePackVersion, sameVersion, type PackListing, type PackTransport, type PackVersion } from './pack-transport';
+import { invalidLocalPack, LOGIN_MARKS_CAPABILITY, newPackVersionId, PackIntegrityError, packRequiresLoginMarks, preparePackVersion, sameVersion,
+  type PackListing, type PackTransport, type PackVersion } from './pack-transport';
 import type { SyncResult } from './run';
 
 export interface WholePackState {
@@ -16,23 +17,26 @@ export interface WholePackState {
   baseRules: Uint8Array;
   baseConflicts: Uint8Array;
   ruleConflicts?: number;
-  /** Remote branches already composed on this read-only device. */
+  loginMarkConflicts?: number;
+  /** Remote branches already composed into the local snapshot. */
   integrated?: string[];
   outbox?: { version: PackVersion; ciphertext: Uint8Array<ArrayBuffer> };
 }
 
-export interface PackView extends PackContent { count: number; conflictCount: number; draftCount: number; ruleConflicts?: number }
-type Counts = Pick<PackView, 'count' | 'conflictCount' | 'draftCount'>;
+type Counts = Pick<ReplayOutput, 'count' | 'conflictCount' | 'draftCount' | 'loginMarksSupported' | 'loginMarkConflicts'>;
+export interface PackView extends PackContent, Counts { ruleConflicts?: number }
 export type PackGuard = { before: number; after: number; removed: number; stamp: string; blocked: boolean };
 type PackSyncTransport = Pick<PackTransport, 'list' | 'download' | 'publish'>;
 const missingBase = () => new Error('没有可验证的共同版本。本机编辑仍保留，请先恢复可信的同步历史。');
 const invalidWrap = () => new Error('远端主密码包装存在分歧，请重新验证。本机编辑仍保留。');
+const capabilityMismatch = () => new PackIntegrityError('登录框标记能力声明与整包内容不符。已保留本机修改。');
+const viewCapability = (view: Counts) => view.loginMarksSupported === true ? LOGIN_MARKS_CAPABILITY : undefined;
 const nothing = new Uint8Array();
 export const equalPackBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((value, i) => value === b[i]);
 
 export function hasPendingPackWork(anchor: RemoteAnchor) {
   const state = anchor.pack!;
-  if (state.dirty || state.outbox || state.integrated?.length || state.ruleConflicts || state.checkFailed ||
+  if (state.dirty || state.outbox || state.integrated?.length || state.ruleConflicts || state.loginMarkConflicts || state.checkFailed ||
       anchor.conflictCount || anchor.draftCount || anchor.observedHead) return true;
   // The acknowledged local publication is only settled if it is the sole known tip.
   const parents = new Set(state.known.flatMap(version => version.parents));
@@ -50,15 +54,17 @@ export function storedPack(files: VaultFiles, anchor: RemoteAnchor): PackContent
   return { head: files.head, snap: files.snap, conflicts: anchor.conflicts ?? nothing, rules: files.packRules };
 }
 
-export async function inspectPack(session: SessionState, content: PackContent): Promise<PackView> {
+export async function inspectPack(session: SessionState, content: PackContent, version?: PackVersion): Promise<PackView> {
   const counts = await derive<Counts>('sync:pack-inspect', [session.key, session.wrap, content.head, content.snap, content.conflicts]);
+  if (version && version.requiredCapability !== viewCapability(counts)) throw capabilityMismatch();
   const rules = await openPackRules(session, content.rules);
   return { ...content, ...counts, ruleConflicts: rules.domainConflicts?.length ?? 0 };
 }
 
 export function fromPackMerge(output: ReplayOutput, rules: Uint8Array): PackView {
   return { head: new Uint8Array(output.head), snap: new Uint8Array(output.snap), conflicts: new Uint8Array(output.conflicts), rules,
-    count: output.count, conflictCount: output.conflictCount, draftCount: output.draftCount };
+    count: output.count, conflictCount: output.conflictCount, draftCount: output.draftCount,
+    loginMarksSupported: output.loginMarksSupported, loginMarkConflicts: output.loginMarkConflicts };
 }
 
 export async function loadPackContent(
@@ -74,7 +80,7 @@ export async function loadPackContent(
     ]));
   }
   check();
-  const view = await inspectPack(session, content);
+  const view = await inspectPack(session, content, version);
   check();
   return view;
 }
@@ -174,7 +180,10 @@ export function applyPackFiles(files: VaultFiles, view: PackView): VaultFiles {
 
 export function applyPackView(anchor: RemoteAnchor, view: PackView): RemoteAnchor {
   return { ...anchor, conflicts: view.conflicts, conflictCount: view.conflictCount, draftCount: view.draftCount,
-    ...(anchor.pack && view.ruleConflicts !== undefined && { pack: { ...anchor.pack, ruleConflicts: view.ruleConflicts } }),
+    ...(anchor.pack && { pack: { ...anchor.pack,
+      ...(view.ruleConflicts !== undefined && { ruleConflicts: view.ruleConflicts }),
+      ...(view.loginMarkConflicts !== undefined && { loginMarkConflicts: view.loginMarkConflicts }),
+    } }),
     hasRecords: anchor.hasRecords || view.count > 0 };
 }
 
@@ -224,7 +233,8 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
   let state = anchor.pack!;
   let listing = await transport.list(material, files.vaultId, state.known);
   check();
-  const discovered = packGraph(listing).versions;
+  const graph = packGraph(listing);
+  const discovered = graph.versions;
   if (discovered.length !== state.known.length || discovered.some(record =>
     state.known.find(known => known.id === record.id)?.recordAuth?.etag !== record.recordAuth?.etag)) {
     state = { ...state, known: discovered };
@@ -245,30 +255,43 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
     await options.commit({ ...anchor, observedHead: wrap.head, observedKeyEpoch: wrap.info.keyEpoch }, files);
     return { kind: 'key-update', epoch: wrap.info.keyEpoch, pending };
   }
+  const loginMarksActive = packRequiresLoginMarks(listing);
   if (state.outbox) {
     const { version, ciphertext } = state.outbox;
-    const found = packGraph(listing).byId.get(version.id);
-    if (!found) {
-      if (!writable) return { kind: 'read-only', pending: true };
-      await transport.publish(material, version, ciphertext, { verifyExistingPackage: true });
-      listing = await transport.list(material, files.vaultId, [...state.known, version]);
+    const found = graph.byId.get(version.id);
+    if (found && !sameVersion(found, version)) throw missingBase();
+    if (!found && (!writable || anchor.localRestoreHeld)) return { kind: 'read-only', pending: true };
+    const staged = await openPackContent(material, version, ciphertext).catch(cause => {
       check();
-    } else {
-      if (!sameVersion(found, version)) throw missingBase();
-      await transport.download(found);
-      check();
-    }
-    const staged = await openPackContent(material, version, ciphertext);
+      throw invalidLocalPack(cause);
+    });
     if (version.keyEpoch !== files.keyEpoch) staged.head = new Uint8Array(await derive<number[]>('sync:rebase-wrap',
       [session.key, session.wrap, files.head, staged.head, staged.snap]));
     check();
-    const clean = !state.dirty && listing.tips.length === 1 && listing.tips[0]!.id === version.id;
-    const activeWrap = version.head && version.keyEpoch >= wrap.info.keyEpoch ? version.head : wrap.head;
-    const confirmed = confirmedPack(anchor, listing, version, await inspectPack(session, staged), activeWrap, state.dirty);
-    return commitVerified(confirmed, files, clean ? settled(confirmed, 'synced') : { kind: 'deferred', pending: true });
+    const stagedView = await inspectPack(session, staged);
+    check();
+    if (version.requiredCapability !== viewCapability(stagedView)) throw invalidLocalPack();
+    if (!found && loginMarksActive && version.requiredCapability !== LOGIN_MARKS_CAPABILITY) {
+      // The files committed with the outbox already include these parents.
+      // Preserve that baseline for later edits and keep the old queue until
+      // an authenticated merge passes the guard and stages its replacement.
+      if (version.vaultId !== files.vaultId || version.packageEncoding !== listing.root.packageEncoding ||
+          !version.parents.length || version.parents.some(id => !graph.byId.has(id))) throw missingBase();
+      state = { ...state, dirty: true, integrated: [...new Set([...(state.integrated ?? []), ...version.parents])] };
+    } else {
+      if (found) await transport.download(found);
+      else {
+        await transport.publish(material, version, ciphertext, { verifyExistingPackage: true });
+        listing = await transport.list(material, files.vaultId, [...state.known, version]);
+      }
+      check();
+      const clean = !state.dirty && listing.tips.length === 1 && listing.tips[0]!.id === version.id;
+      const activeWrap = version.head && version.keyEpoch >= wrap.info.keyEpoch ? version.head : wrap.head;
+      const confirmed = confirmedPack(anchor, listing, version, stagedView, activeWrap, state.dirty);
+      return commitVerified(confirmed, files, clean ? settled(confirmed, 'synced') : { kind: 'deferred', pending: true });
+    }
   }
 
-  const graph = packGraph(listing);
   const base = graph.byId.get(state.base);
   if (!base) throw missingBase();
   const [tip] = listing.tips;
@@ -310,12 +333,13 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
   if (base.keyEpoch !== files.keyEpoch) prior.head = new Uint8Array(await derive<number[]>('sync:rebase-wrap',
     [session.key, session.wrap, files.head, prior.head, prior.snap]));
   check();
-  const previous = await inspectPack(session, prior);
+  const previous = await inspectPack(session, prior, base);
   cached.set(base.id, Promise.resolve(previous));
   // Normalize local hard deletions even if the only remote tip is unchanged.
   const tracked = state.dirty || state.integrated?.length
     ? await mergePackViews(session, prior, local, prior, check, options.device) : previous;
   const view = await combinePacks(listing, tracked, base.id, listing.tips, load, session, check, options.device, state.integrated);
+  if (loginMarksActive && view.loginMarksSupported !== true) throw capabilityMismatch();
   if (!writable) {
     if (!view.count && anchor.hasRecords) return { kind: 'empty', pending: true };
     const next = applyPackView({ ...anchor, pack: { ...state, known: graph.versions, integrated: tipIds } }, view);
@@ -334,6 +358,7 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
   const identity = { id: newPackVersionId(), vaultId: files.vaultId };
   const ciphertext = await sealPackContent(material, identity, view);
   const version = await preparePackVersion({ ...identity, packageEncoding: listing.root.packageEncoding,
+    requiredCapability: viewCapability(view),
     parents: tipIds, keyEpoch: files.keyEpoch, createdAt: Date.now(), head }, ciphertext);
   check();
   const ready = applyPackView({ ...anchor, pack: { ...state, known: graph.versions, dirty: false, outbox: { version, ciphertext } } }, view);
@@ -350,7 +375,7 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
 }
 
 function settled(anchor: RemoteAnchor, kind: 'synced' | 'unchanged' | 'read-only', pending = false): SyncResult {
-  const count = (anchor.conflictCount ?? 0) + (anchor.pack?.ruleConflicts ?? 0);
+  const count = (anchor.conflictCount ?? 0) + (anchor.pack?.ruleConflicts ?? 0) + (anchor.pack?.loginMarkConflicts ?? 0);
   if (count) return { kind: 'conflicts', count, pending: true };
   return { kind, pending: pending || !!anchor.draftCount };
 }

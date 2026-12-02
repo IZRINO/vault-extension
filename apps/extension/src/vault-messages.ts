@@ -74,9 +74,20 @@ export interface ConflictRule {
   title?: string; note?: string; password?: string;
 }
 export interface SyncHistoryEntry { id: string; time: number; epoch: number; count: number; current: boolean }
-export interface SyncRestorePreview { id: string; before: number; after: number; removed: number; blocked: boolean; bulk: boolean; stamp: string; readOnly?: boolean }
+export interface HistoryLoginMarks { present: boolean; added: number; changed: number; removed: number; conflicts: number; unavailable?: boolean }
+export interface SyncRestorePreview {
+  id: string; before: number; after: number; removed: number; blocked: boolean; bulk: boolean; stamp: string;
+  readOnly?: boolean; loginMarks?: HistoryLoginMarks;
+}
 export type SyncRestoreResult = number | { kind: 'local-saved-pending' };
-export interface VaultPackPreview { added: number; updated: number; skipped: number; stamp: string }
+export interface ImportedLoginMarks {
+  present: boolean; added: number; identical: number; conflicts: number; removed: number; changed: boolean; unavailable?: boolean;
+}
+export interface VaultPackPreview {
+  added: number; updated: number; skipped: number; stamp: string; loginMarks?: ImportedLoginMarks; marksStamp?: string;
+}
+export interface VaultPackImportResult { count: number; loginMarks: ImportedLoginMarks }
+export type LoginMarkConflictReview = Pick<import('./login-marks').LoginMarkState, 'rows' | 'conflicts'>;
 export interface SyncDevice { id: string; name: string; system: string; browser: string; version: string; created: number; lastSeen: number; lastEditCount: number | null }
 export interface SyncDevices { active?: string; rows: SyncDevice[]; system: string; browser: string; suggestedName: string; registered: boolean }
 export function capacityErrorText(error: unknown): string | undefined {
@@ -103,8 +114,8 @@ export type VaultMessage =
   | { type: 'webdav-resolve-preview'; stamp: string; rules: ConflictRule[]; reveal?: Proof }
   | { type: 'webdav-resolve'; stamp: string; rules: ConflictRule[]; proof: Proof }
   | { type: 'webdav-history' }
-  | { type: 'webdav-history-preview'; id: string }
-  | { type: 'webdav-history-restore'; id: string; stamp: string; proof: Proof; destination: 'local' | 'remote' }
+  | { type: 'webdav-history-preview'; id: string; includeMarks?: boolean }
+  | { type: 'webdav-history-restore'; id: string; stamp: string; proof: Proof; destination: 'local' | 'remote'; includeMarks?: boolean }
   | { type: 'webdav-devices' }
   | { type: 'webdav-device-change'; action: 'register' | 'claim' | 'rename' | 'remove'; id?: string; name?: string; proof: Proof }
   | { type: 'webdav-scheduled'; reason?: DavScheduledReason }
@@ -123,6 +134,9 @@ export type VaultMessage =
   | { type: 'autofill-read'; id: string; url: string; kind: import('./autofill-messages').FillKind; groups: string[][]; fields?: string[]; proof?: Proof }
   | { type: 'set-equivalent-domains'; groups: string[][] }
   | { type: 'login-mark'; url: string; change?: import('./login-marks').MarkChange }
+  | { type: 'login-mark-policy'; url: string }
+  | { type: 'login-mark-conflicts' }
+  | { type: 'login-mark-resolve'; token: string; keep: { id: string; index: number } | null; adopt?: true }
   | { type: 'autofill-settings' }
   | { type: 'set-autofill-site'; origin: string; flags: Partial<import('./autofill-settings').SiteFlags> }
   | { type: 'status' | 'open' | 'lock' | 'list' | 'audit' | 'remove-pin' | 'remove-prf' }
@@ -143,8 +157,8 @@ export type VaultMessage =
   | { type: 'copy-sensitive'; value: string }
   | { type: 'export'; password: string; proof: Proof }
   | { type: 'backup-saved'; receipt: BackupReceipt }
-  | { type: 'preview-vaultpack'; bytes: number[]; password: string; proof: BackupImportProof }
-  | { type: 'import'; bytes: number[]; password: string; proof: BackupImportProof; stamp: string }
+  | { type: 'preview-vaultpack'; bytes: number[]; password: string; proof: BackupImportProof; includeMarks?: boolean }
+  | { type: 'import'; bytes: number[]; password: string; proof: BackupImportProof; stamp: string; includeMarks?: boolean }
   | { type: 'preview-browser-csv'; bytes: number[] }
   | { type: 'import-browser-csv'; bytes: number[]; stamp: string; proof: Proof }
   | { type: 'preview-ente'; bytes: number[]; password?: string }

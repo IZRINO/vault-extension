@@ -30,12 +30,15 @@ export interface FillDiagnosisPage { tabId: number; windowId: number; origin: st
 export interface FillDiagnosisProbe {
   fields: 'none' | 'username' | 'password';
   embedded: boolean;
+  conflict?: string;
 }
 export type FillDiagnosis =
   | { state: 'disabled'; inherited: boolean }
+  | { state: 'mark-conflict'; conflict: string }
   | { state: 'locked' | 'stale' | 'unavailable' | 'embedded' | 'no-match' | 'username-only' | 'no-form' | 'undetermined' };
 export type MarkingMessage =
   | { type: 'mark-get' }
+  | { type: 'mark-policy' }
   | { type: 'mark-manage'; page: MarkPage }
   | { type: 'mark-match'; page: MarkPage }
   | { type: 'mark-start'; key?: string; page: MarkPage }
@@ -47,7 +50,7 @@ export type MarkingMessage =
 export type AutofillMessage =
   | MarkingMessage
   | { type: 'diagnose'; page: FillDiagnosisPage }
-  | { type: 'begin'; kind: FillKind; manual?: true; markId?: string; markSet?: string; staged?: true }
+  | { type: 'begin'; kind: FillKind; manual?: true; markId?: string; markSet?: string; generic?: true; staged?: true }
   | { type: 'locked-open' | 'locked-ready' | 'locked-ping'; token: string }
   | { type: 'locked-cancel'; token: string; windowId?: number }
   | { type: 'locked-current'; windowId?: number }
