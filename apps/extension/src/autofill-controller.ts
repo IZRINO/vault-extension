@@ -1,7 +1,7 @@
 import type { VaultController } from './vault-controller';
-import { STAGED_LOGIN_MS, type AutofillMessage, type CaptureTarget, type FillKind, type FillOpening, type FillPayload, type FillSource, type LockedFillPrompt, type MarkingMessage, type MenuState } from './autofill-messages';
-import type { VaultStatus } from './vault-messages';
-import { defaultFlags, resolveSiteFlags, sameSite, siteRuleMatches, siteRulesFor, validateSiteRule, webUrl, type AutofillSettings, type SiteFlags } from './autofill-policy';
+import { STAGED_LOGIN_MS, type AutofillMessage, type CaptureTarget, type FillKind, type FillOpening, type FillPayload, type FillSource, type InlineAction, type LockedFillPrompt, type MarkingMessage, type MenuState } from './autofill-messages';
+import { clearItemProof, type ItemProof, type VaultStatus } from './vault-messages';
+import { defaultFlags, insecureAutofill, resolveSiteFlags, siteRuleMatches, siteRulesFor, validateSiteRule, webUrl, type AutofillSettings, type SiteFlags } from './autofill-policy';
 import { diagnoseCurrentPage } from './autofill-diagnostics';
 import { isVaultPage } from './sender-policy';
 import { LoginMarkingController, type WebSender } from './login-marking-controller';
@@ -15,10 +15,16 @@ interface Grant {
   markSet?: string;
   continuedWindow?: number;
   stagedWindow?: number;
+  inlineWindow?: number;
+  inlinePort?: InlinePort;
+  lockedMenu?: { vaultId: string; keyEpoch: number; selection?: { id?: string; confirmed: boolean } };
+  selectedId?: string;
+  identity?: { vaultId: string; keyEpoch: number };
   staging?: true;
   capture?: { username: string; password: string; submittedUrl: string; target?: CaptureTarget };
 }
 type Sender = WebSender & { documentLifecycle?: string; tab?: WebSender['tab'] & { active?: boolean; windowId?: number } };
+type InlinePort = Parameters<Parameters<typeof browser.runtime.onConnect.addListener>[0]>[0];
 interface LockedFill extends LockedFillPrompt {
   source: FillSource;
   windowId: number;
@@ -100,7 +106,7 @@ export class AutofillController {
     const pending = this.locked.get(tabId);
     if (pending) this.endLocked(pending);
     for (const [token, grant] of this.grants) {
-      if (grant.continuedWindow !== undefined && grant.source.tabId === tabId) this.retireContinuedMenu(token, grant);
+      if ((grant.continuedWindow !== undefined || grant.inlineWindow !== undefined) && grant.source.tabId === tabId) this.retireContinuedMenu(token, grant);
       else if (grant.stagedWindow !== undefined && grant.source.tabId === tabId) this.consume(token);
     }
   }
@@ -112,7 +118,7 @@ export class AutofillController {
       if (request.windowId === windowId && request.source.tabId !== tabId) this.endLocked(request);
     }
     for (const [token, grant] of this.grants) {
-      if (grant.continuedWindow === windowId && grant.source.tabId !== tabId) this.retireContinuedMenu(token, grant);
+      if ((grant.continuedWindow === windowId || grant.inlineWindow === windowId) && grant.source.tabId !== tabId) this.retireContinuedMenu(token, grant);
       else if (grant.stagedWindow === windowId && grant.source.tabId !== tabId) this.consume(token);
     }
   }
@@ -125,7 +131,7 @@ export class AutofillController {
       if (affected(request.windowId)) this.endLocked(request);
     }
     for (const [token, grant] of this.grants) {
-      if (affected(grant.continuedWindow)) this.retireContinuedMenu(token, grant);
+      if (affected(grant.continuedWindow) || affected(grant.inlineWindow)) this.retireContinuedMenu(token, grant);
       else if (affected(grant.stagedWindow)) this.consume(token);
     }
   }
@@ -279,11 +285,113 @@ export class AutofillController {
     this.grants.delete(token);
     if (grant?.staging) void this.sendStage(grant, token, 'stage-end').catch(() => undefined);
   }
+  connectInline(token: string, port: InlinePort, ready: Promise<unknown>) {
+    const sender = port.sender;
+    if (!sender || !/^[a-f0-9-]{72}$/.test(token) || !sender.frameId ||
+        sender.documentLifecycle && sender.documentLifecycle !== 'active') { port.disconnect(); return; }
+    let bound: Grant | undefined, disconnected = false;
+    port.onDisconnect.addListener(() => {
+      disconnected = true;
+      if (bound && !bound.staging && this.grants.get(token) === bound) this.consume(token);
+    });
+    const connection = ready.then(async () => {
+      const grant = await this.grant(token, sender);
+      if (disconnected || grant.inlinePort || sender.frameId === grant.source.frameId) throw new Error('填充窗口已失效。');
+      grant.inlinePort = port;
+      bound = grant;
+      return grant;
+    });
+    void connection.then(() => {
+      if (!disconnected) port.postMessage({ type: 'connected' });
+    }).catch(() => { if (!disconnected) port.disconnect(); });
+    port.onMessage.addListener((message: InlineAction & { request: number }) => {
+      if (!message || !Number.isSafeInteger(message.request) || !['select', 'unlock'].includes(message.type)) return;
+      const reply = (value: object) => { if (!disconnected) port.postMessage({ request: message.request, ...value }); };
+      void connection.then(async grant => {
+        if (disconnected || grant.inlinePort !== port) throw new Error('填充窗口已失效。');
+        return this.inlineAction(token, sender, message);
+      }).then(value => reply({ ok: true, value }), error => reply({
+        ok: false, error: error instanceof Error ? error.message : '操作失败，请重试。',
+      })).finally(() => {
+        if (message.type === 'unlock') {
+          const proof = message.proof;
+          if (proof?.method === 'prf' && Array.isArray(proof.output)) proof.output.fill(0);
+          else if (proof && 'secret' in proof) proof.secret = '';
+        }
+      }).catch(() => undefined);
+    });
+  }
+  private async inlineAction(token: string, sender: Sender, action: InlineAction) {
+    const grant = await this.grant(token, sender);
+    const locked = grant.lockedMenu;
+    if (!locked || grant.performing) throw new Error('解锁请求已失效。');
+    const source = webUrl(grant.source.url), top = webUrl(grant.source.topUrl);
+    const verifyForm = async (type: 'probe' | 'inline-refresh') => {
+      await this.grant(token, sender);
+      const result = await this.sendStage(grant, token, type);
+      if (!result?.ready || result.url !== source.href) throw new Error('登录框已变化，请重新选择。');
+      await this.grant(token, sender);
+      return result;
+    };
+    grant.performing = true;
+    try {
+      if (action.type === 'select') {
+        if ((source.origin !== top.origin || insecureAutofill(source) || insecureAutofill(top)) && action.confirmCrossOrigin !== true)
+          throw new Error('请确认网页来源风险。');
+        const status = await this.vault.handle({ type: 'status' }) as VaultStatus;
+        if (status.unlocked || status.remoteKeyUpdate || status.vaultId !== locked.vaultId || status.keyEpoch !== locked.keyEpoch)
+          throw new Error('密码库状态已变化，请重新选择。');
+        if (action.id !== undefined) {
+          if (typeof action.id !== 'string' || !(await this.vault.lockedFillCandidates(source, grant.kind))
+            ?.some(candidate => candidate.id === action.id)) throw new Error('账号已变化，请重新选择。');
+        }
+        await verifyForm('probe');
+        locked.selection = { id: action.id, confirmed: action.confirmCrossOrigin === true };
+        return null;
+      }
+      const selection = locked.selection;
+      if (!selection) throw new Error('请先选择账号或解锁入口。');
+      const proof = action.proof;
+      if (!proof || !['master', 'pin', 'prf'].includes(proof.method) ||
+          (proof.method === 'prf' ? !Array.isArray(proof.output) || proof.output.length !== 32 ||
+            !proof.output.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)
+            : typeof proof.secret !== 'string' || proof.secret.length < 1 || proof.secret.length > 1024)) {
+        throw new Error('解锁凭据格式无效。');
+      }
+      const message = proof.method === 'prf' ? { type: 'unlock-prf', output: proof.output } as const
+        : proof.method === 'pin' ? { type: 'unlock-pin', pin: proof.secret } as const
+          : { type: 'unlock', password: proof.secret } as const;
+      const status = await this.vault.unlockFromInline(message, locked, () => verifyForm('probe'));
+      if (!status.unlocked || status.keyEpoch !== locked.keyEpoch || status.vaultId !== locked.vaultId)
+        throw new Error('密码库状态已变化，请重新选择。');
+      try {
+        const refreshed = await verifyForm('inline-refresh');
+        grant.markId = refreshed.markId;
+        grant.markSet = refreshed.markSet;
+        grant.lockedMenu = undefined;
+        grant.selectedId = selection.id;
+        grant.identity = { vaultId: locked.vaultId, keyEpoch: locked.keyEpoch };
+        grant.stagedWindow = grant.kind === 'username' && refreshed.staged === true ? grant.inlineWindow : undefined;
+        const state = await this.dispatch({ type: 'menu', token }, sender) as MenuState;
+        if (!selection.id) return state;
+        const candidate = state.candidates.find(item => item.id === selection.id);
+        if (!candidate) throw new Error('所选账号不再匹配，请重新选择。');
+        if (candidate.requireReprompt) return { ...state, candidates: [candidate] };
+        grant.performing = false;
+        await this.dispatch({ type: 'fill', token, id: candidate.id, confirmCrossOrigin: selection.confirmed }, sender);
+        return null;
+      } catch (error) {
+        this.retireContinuedMenu(token, grant);
+        throw error;
+      }
+    } finally { grant.performing = false; }
+  }
   private sendStage(grant: Grant, token: string, type: string, data?: Record<string, unknown>) {
     return browser.tabs.sendMessage(grant.source.tabId, { target: 'vault-fill', type, token, ...data },
       { documentId: grant.source.documentId });
   }
-  private async stageLogin(token: string, grant: Grant, sender: Sender, id: string, settings: AutofillSettings, deadline: number) {
+  private async stageLogin(token: string, grant: Grant, sender: Sender, id: string, settings: AutofillSettings, deadline: number,
+    proof?: ItemProof) {
     const url = grant.source.url;
     const expires = Math.min(grant.expires, deadline);
     const check = async () => {
@@ -297,15 +405,17 @@ export class AutofillController {
     }
     const candidates = await this.vault.handle({ type: 'autofill-candidates', url, kind: 'username',
       groups: settings.equivalentDomains }) as MenuState['candidates'];
-    if (!candidates.some(candidate => candidate.id === id && !candidate.requireReprompt && !!candidate.account)) {
+    if (!candidates.some(candidate => candidate.id === id && (!candidate.requireReprompt || proof !== undefined) && !!candidate.account)) {
       throw new Error('此凭证不能分步填充，请在密码框重新选择。');
     }
     await check();
     const target = await this.sendStage(grant, token, 'probe');
     if (!target?.ready || target.url !== url || target.staged !== true) throw new Error('登录框已变化，请重新选择。');
     await check();
-    const payload = await this.vault.handle({ type: 'autofill-read', id, url, kind: 'username',
-      groups: settings.equivalentDomains }) as FillPayload;
+    const read = { type: 'autofill-read', id, url, kind: 'username', groups: settings.equivalentDomains, proof } as const;
+    const payload = grant.identity ? await this.vault.deliverInlineFill(read, {
+      ...grant.identity, frameId: grant.source.frameId, manual: grant.manual, markSet: grant.markSet,
+    }, check, async value => value) : await this.vault.handle(read) as FillPayload;
     const account = payload.values.username;
     if (!account) throw new Error('凭证没有可填写的账号。');
     await check();
@@ -313,11 +423,11 @@ export class AutofillController {
     if (this.grants.get(token) !== grant) throw new Error('填充请求已失效，请重新点击。');
     grant.staging = true;
     const ready = await this.sendStage(grant, token, 'stage-account', { url, account, expires });
-    if (ready?.ready !== true || ready.url !== url) return;
+    if (ready?.ready !== true || ready.url !== url) return false;
     await check();
     await this.vault.deliverStagedPassword({
       id, url, account, manual: grant.manual, vaultId: status.vaultId, keyEpoch: status.keyEpoch,
-      frameId: grant.source.frameId, markSet: grant.markSet,
+      frameId: grant.source.frameId, markSet: grant.markSet, proof,
     }, async () => {
       await check();
       const current = await this.sendStage(grant, token, 'stage-probe', { url });
@@ -328,6 +438,12 @@ export class AutofillController {
       const result = await this.sendStage(grant, token, 'stage-fill', { url, password });
       if (result?.filled !== true) throw new Error('密码框已变化，请重新选择。');
     });
+    return true;
+  }
+  private async copyTimeCode(id: string, url: string, settings: AutofillSettings, proof?: ItemProof) {
+    if (await this.vault.shouldCopyAutofillOtp().catch(() => false)) {
+      await this.vault.handle({ type: 'autofill-copy-otp', id, url, groups: settings.equivalentDomains, proof }).catch(() => undefined);
+    }
   }
   private async settings(): Promise<AutofillSettings> {
     return await this.vault.handle({ type: 'autofill-settings' }) as AutofillSettings;
@@ -353,6 +469,10 @@ export class AutofillController {
     if (top.href !== webUrl(sender.tab.url).href || (sender.frameId === 0 && top.href !== url.href)) throw new Error('网页已导航，请重新点击填充。');
     return { tabId: tab.id!, frameId: sender.frameId!, documentId: sender.documentId, url: url.href, topUrl: top.href };
   }
+  private sameSource(a: FillSource, b: FillSource) {
+    return a.tabId === b.tabId && a.frameId === b.frameId && a.documentId === b.documentId &&
+      a.url === b.url && a.topUrl === b.topUrl;
+  }
   private async grant(token: string, sender: Sender) {
     for (const [key, grant] of this.grants) {
       if (grant.expires <= Date.now()) { if (grant.capture) grant.capture.password = ''; this.grants.delete(key); }
@@ -361,12 +481,14 @@ export class AutofillController {
     if (!grant || sender.id !== browser.runtime.id || sender.tab?.id !== grant.source.tabId || !sender.documentId ||
       sender.origin !== 'chrome-extension://' + browser.runtime.id ||
       sender.url !== browser.runtime.getURL('/inline-menu.html') ||
+      grant.inlineWindow !== undefined && (!sender.frameId || sender.frameId === grant.source.frameId ||
+        sender.documentLifecycle && sender.documentLifecycle !== 'active') ||
       (grant.menuDocument && grant.menuDocument !== sender.documentId)) throw new Error('填充窗口已失效，请重新点击网页中的锁图标。');
     const source = grant.source;
     const tab = await browser.tabs.get(source.tabId);
     if (this.grants.get(token) !== grant || grant.source !== source || grant.expires <= Date.now() ||
         (grant.menuDocument && grant.menuDocument !== sender.documentId)) throw new Error('填充窗口已失效，请重新点击网页中的锁图标。');
-    const windowId = grant.continuedWindow ?? grant.stagedWindow;
+    const windowId = grant.inlineWindow ?? grant.continuedWindow ?? grant.stagedWindow;
     if (webUrl(tab.url).href !== grant.source.topUrl || windowId !== undefined && (tab.windowId !== windowId || !tab.active)) {
       this.consume(token);
       throw new Error('网页已导航或切换，已取消填充。');
@@ -376,10 +498,9 @@ export class AutofillController {
   }
   async handle(message: AutofillMessage, sender: Sender, ready: Promise<unknown> = Promise.resolve()): Promise<unknown> {
     if (message.type === 'locked-open') return this.openLocked(message.token, sender);
-    const opening = message.type === 'begin' ? this.openOnLockedGesture(message.kind, sender) : undefined;
-    const stageDeadline = message.type === 'fill' && message.continueLogin === true ? Date.now() + STAGED_LOGIN_MS : undefined;
+    const opening = message.type === 'begin' && !message.inline ? this.openOnLockedGesture(message.kind, sender) : undefined;
     await ready;
-    if (message.type !== 'capture') return this.dispatch(message, sender, opening, stageDeadline);
+    if (message.type !== 'capture') return this.dispatch(message, sender, opening);
     if (sender.id !== browser.runtime.id || sender.frameId !== 0 || sender.tab?.id == null) {
       try { return await this.dispatch(message, sender); } finally { message.password = ''; }
     }
@@ -391,7 +512,8 @@ export class AutofillController {
     try { return await result; }
     finally { message.password = ''; if (this.capturing.get(tabId) === done) this.capturing.delete(tabId); }
   }
-  private async dispatch(message: AutofillMessage, sender: Sender, opening?: Promise<boolean>, stageDeadline?: number): Promise<unknown> {
+  private async dispatch(message: AutofillMessage, sender: Sender, opening?: Promise<boolean>): Promise<unknown> {
+    const stageDeadline = Date.now() + STAGED_LOGIN_MS;
     if (message.type === 'diagnose') return this.diagnose(message, sender);
     if (message.type.startsWith('mark-')) return this.marking.handle(message as MarkingMessage, sender);
     if (message.type === 'locked-current') {
@@ -455,7 +577,8 @@ export class AutofillController {
         typeof message.password !== 'string' || !message.password || message.password.length > 4096)) throw new Error('捕获的凭证无效。');
       if (!capturing && !kinds.has(message.kind)) throw new Error('不支持的填充类型。');
       const status = await this.vault.handle({ type: 'status' }) as VaultStatus;
-      if (!status.unlocked) {
+      const inline = message.type === 'begin' && message.inline === true;
+      if (!status.unlocked && !inline) {
         if (capturing || !status.configured || !status.vaultId || status.keyEpoch === undefined || status.remoteKeyUpdate ||
             sender.tab?.windowId == null) throw new Error('请先打开 Vault 解锁密码库，然后重新点击。');
         const tab = await browser.tabs.get(source.tabId);
@@ -472,6 +595,23 @@ export class AutofillController {
         if (!this.available(request)) throw new Error('本次填充已取消。请在原网页重试。');
         request.panelOpened = panelOpened;
         return { unlockToken: request.token, expires: request.expires, panelOpened } satisfies FillOpening;
+      }
+      let inlineWindow: number | undefined, lockedMenu: Grant['lockedMenu'];
+      if (inline) {
+        const tab = await browser.tabs.get(source.tabId);
+        if (!tab.active || tab.windowId == null || tab.windowId !== sender.tab?.windowId ||
+            webUrl(tab.url).href !== source.topUrl || sender.documentLifecycle && sender.documentLifecycle !== 'active') {
+          throw new Error('网页已变化，请重新选择。');
+        }
+        inlineWindow = tab.windowId;
+        if (!status.unlocked) {
+          if (!status.configured || !status.vaultId || status.keyEpoch === undefined) return null;
+          if (!status.remoteKeyUpdate && loginFillKind(message.kind)) {
+            const entries = await this.vault.lockedFillCandidates(webUrl(source.url), message.kind);
+            if (entries === null && message.automatic) return null;
+          }
+          lockedMenu = { vaultId: status.vaultId, keyEpoch: status.keyEpoch };
+        }
       }
       let markId: string | undefined, markSet: string | undefined, markRevision: number | undefined;
       if (!capturing && source.frameId === 0 && loginFillKind(message.kind)) {
@@ -499,21 +639,28 @@ export class AutofillController {
       this.clear(source.tabId);
       if (this.grants.size >= 20) this.clear();
       const token = crypto.randomUUID() + crypto.randomUUID();
-      const stagedWindow = !capturing && message.kind === 'username' && message.staged === true && !markId &&
-        webUrl(source.url).origin === webUrl(source.topUrl).origin && sender.tab?.active === true
-        ? sender.tab.windowId : undefined;
-      this.grants.set(token, { source, kind: capturing ? 'login' : message.kind, expires, manual, markId, markSet,
-        stagedWindow,
+      const stagedWindow = !capturing && message.kind === 'username' && message.staged === true
+        ? inlineWindow ?? (sender.tab?.active === true ? sender.tab.windowId : undefined) : undefined;
+      const deadline = lockedMenu ? Math.min(expires, Date.now() + LOCKED_FILL_MS) : expires;
+      this.grants.set(token, { source, kind: capturing ? 'login' : message.kind, expires: deadline, manual, markId, markSet,
+        stagedWindow, inlineWindow, lockedMenu,
         capture: capturing ? { username: message.username, password: message.password, submittedUrl: source.url } : undefined });
       setTimeout(() => {
         const grant = this.grants.get(token);
         if (!grant || grant.expires > Date.now()) return;
-        if (grant.capture) grant.capture.password = '';
-        this.grants.delete(token);
-      }, Math.max(0, expires - Date.now()) + 1);
+        this.retireContinuedMenu(token, grant);
+      }, Math.max(0, deadline - Date.now()) + 1);
       return { token };
     }
     if (!('token' in message) || typeof message.token !== 'string') throw new Error('无效操作。');
+    if (message.type === 'menu-key') {
+      const source = await this.source(sender);
+      const grant = this.grants.get(message.token);
+      if (grant?.inlinePort && this.sameSource(grant.source, source) && grant.expires > Date.now() &&
+          webUrl(source.url).origin === webUrl(source.topUrl).origin && !insecureAutofill(webUrl(source.url)) &&
+          ['ArrowUp', 'ArrowDown', 'Enter'].includes(message.key)) grant.inlinePort.postMessage({ type: 'key', key: message.key });
+      return null;
+    }
     if (message.type === 'close' && sender.origin !== 'chrome-extension://' + browser.runtime.id) {
       const source = await this.source(sender);
       const grant = this.grants.get(message.token);
@@ -526,9 +673,18 @@ export class AutofillController {
       await browser.tabs.sendMessage(grant.source.tabId, { target: 'vault-fill', type: 'close', token: message.token }, { documentId: grant.source.documentId }).catch(() => undefined);
       return null;
     }
+    if (message.type === 'menu-ready') {
+      const source = webUrl(grant.source.url), top = webUrl(grant.source.topUrl);
+      const keyboard = message.keyboard === true && !grant.capture && source.origin === top.origin && !insecureAutofill(source);
+      if (grant.inlinePort) {
+        await this.sendStage(grant, message.token, 'menu-ready', { keyboard, expanded: message.expanded === true });
+      }
+      return null;
+    }
     const settings = await this.settings();
     const source = webUrl(grant.capture?.submittedUrl ?? grant.source.url), top = webUrl(grant.source.topUrl);
-    const crossOrigin = (grant.continuedWindow !== undefined && source.origin !== top.origin) || !sameSite(source, top, settings.equivalentDomains);
+    const crossOrigin = source.origin !== top.origin;
+    const insecure = insecureAutofill(source) || insecureAutofill(top);
     const flags = resolveSiteFlags(settings.sites, source);
     if (grant.capture ? flags.saveDisabled : !grant.manual && flags.inlineDisabled) {
       this.consume(message.token);
@@ -536,7 +692,9 @@ export class AutofillController {
     }
     if (message.type === 'menu') {
       const status = await this.vault.handle({ type: 'status' }) as VaultStatus;
-      const candidates = grant.capture ? [] : await this.vault.handle({ type: 'autofill-candidates', url: source.href, kind: grant.kind, groups: settings.equivalentDomains }) as MenuState['candidates'];
+      const candidates = grant.capture ? [] : grant.lockedMenu
+        ? status.unlocked || status.remoteKeyUpdate ? [] : await this.vault.lockedFillCandidates(source, grant.kind) ?? []
+        : await this.vault.handle({ type: 'autofill-candidates', url: source.href, kind: grant.kind, groups: settings.equivalentDomains }) as MenuState['candidates'];
       let capture: MenuState['capture'];
       if (grant.capture) {
         const { username } = grant.capture;
@@ -546,47 +704,58 @@ export class AutofillController {
         capture = { account: username, updating: target.kind === 'update', ambiguous: target.kind === 'ambiguous',
           requireReprompt: target.kind === 'update' && target.requireReprompt };
       }
-      return { site: source.host, topSite: top.host, crossOrigin, insecure: source.protocol === 'http:',
-        pinEnabled: status.pinEnabled, kind: grant.kind, candidates, capture,
+      await this.grant(message.token, sender);
+      return { site: source.host, topSite: top.host, crossOrigin, insecure,
+        pinEnabled: status.pinEnabled && !status.remoteKeyUpdate, systemUnlock: status.prf,
+        kind: grant.kind, candidates, capture, ...(grant.lockedMenu && { locked: true as const }),
+        ...(status.remoteKeyUpdate && { remoteKeyUpdate: true as const }),
         ...(grant.stagedWindow !== undefined && { staged: true as const }) } satisfies MenuState;
     }
     if (message.type !== 'fill' && message.type !== 'save') throw new Error('无效操作。');
     if (grant.performing) throw new Error('正在处理本次请求，请稍候。');
-    if ((crossOrigin || source.protocol === 'http:') && message.confirmCrossOrigin !== true) throw new Error('请先确认网页来源风险。');
+    if ((crossOrigin || insecure) && message.confirmCrossOrigin !== true) throw new Error('请确认网页来源风险。');
     grant.performing = true;
     try {
     if (message.type === 'fill') {
       if (grant.capture) throw new Error('此填充请求已失效。');
+      if (grant.lockedMenu) throw new Error('请先解锁密码库。');
+      if (grant.selectedId !== undefined && grant.selectedId !== message.id) throw new Error('所选账号已变化，请重新选择。');
       await this.checkLoginMarkGrant(grant);
       if (this.grants.get(message.token) !== grant) throw new Error('填充请求已失效，请重新点击。');
-      if (stageDeadline !== undefined) {
-        if (grant.stagedWindow === undefined || crossOrigin || message.proof !== undefined) throw new Error('此登录框不能分步填充。');
-        try { await this.stageLogin(message.token, grant, sender, message.id, settings, stageDeadline); }
-        finally { this.consume(message.token); }
-        return null;
-      }
       // Ask the original document to revalidate its live target before decrypting.
       const valid = await browser.tabs.sendMessage(grant.source.tabId, { target: 'vault-fill', type: 'probe', token: message.token }, { documentId: grant.source.documentId });
       if (!valid?.ready || valid.url !== grant.source.url || valid.markId !== grant.markId) {
         throw new Error(grant.markId ? '已标记的输入框找不到或不唯一，请重新标记。' : '输入框或网页已改变，请重新点击。');
       }
-      const payload = await this.vault.handle({ type: 'autofill-read', id: message.id, url: source.href,
-        kind: grant.kind, groups: settings.equivalentDomains, fields: valid.fields, proof: message.proof });
-      // Proof may take long enough for navigation to happen.
-      await this.grant(message.token, sender);
-      await this.checkLoginMarkGrant(grant);
-      if (this.grants.get(message.token) !== grant) throw new Error('填充请求已失效，请重新点击。');
-      const result = await browser.tabs.sendMessage(grant.source.tabId, { target: 'vault-fill', type: 'fill',
+      if (valid.staged === true && grant.stagedWindow !== undefined) {
+        let filled: boolean;
+        try { filled = await this.stageLogin(message.token, grant, sender, message.id, settings, stageDeadline, message.proof); }
+        finally { if (grant.staging) this.consume(message.token); }
+        if (filled) await this.copyTimeCode(message.id, source.href, settings, message.proof);
+        return null;
+      }
+      const read = { type: 'autofill-read', id: message.id, url: source.href,
+        kind: grant.kind, groups: settings.equivalentDomains, fields: valid.fields, proof: message.proof } as const;
+      const confirm = async () => {
+        await this.grant(message.token, sender);
+        const current = await this.sendStage(grant, message.token, 'probe');
+        if (!current?.ready || current.url !== source.href || current.markId !== grant.markId ||
+            this.grants.get(message.token) !== grant) throw new Error('登录框已变化，请重新选择。');
+      };
+      const deliver = (payload: unknown) => browser.tabs.sendMessage(grant.source.tabId, { target: 'vault-fill', type: 'fill',
         token: message.token, url: source.href, kind: grant.kind, payload }, { documentId: grant.source.documentId });
+      const result = grant.identity ? await this.vault.deliverInlineFill(read, {
+        ...grant.identity, frameId: grant.source.frameId, manual: grant.manual, markSet: grant.markSet,
+      }, confirm, deliver) : await (async () => {
+        const payload = await this.vault.handle(read);
+        await this.checkLoginMarkGrant(grant);
+        await confirm();
+        return deliver(payload);
+      })();
       this.consume(message.token);
       if (!result?.filled) throw new Error(grant.markId ? '已标记的输入框不再可用，请重新标记。' : '没有可安全填写的输入框。');
-      if (grant.kind === 'login' && message.copyOtp === true && !result.needsRemark) {
-        const copied = await this.vault.handle({ type: 'autofill-copy-otp', id: message.id, url: source.href,
-          groups: settings.equivalentDomains, proof: message.proof }).catch(() => false);
-        await browser.tabs.sendMessage(grant.source.tabId, { target: 'vault-fill', type: 'notice',
-          text: copied ? '已填入密码，时间验证码已复制，30 秒后自动清理。' : '密码已填入。未能复制时间验证码，请在密码库中查看。' },
-        { documentId: grant.source.documentId }).catch(() => undefined);
-      }
+      if (grant.kind === 'login' && result.passwordFilled && !result.needsRemark)
+        await this.copyTimeCode(message.id, source.href, settings, message.proof);
       return null;
     }
     if (!grant.capture?.target || flags.saveDisabled) throw new Error('保存请求已失效。');
@@ -596,8 +765,8 @@ export class AutofillController {
       await this.grant(message.token, sender);
       if (grant.capture?.target !== target) throw new Error('保存请求已变化，请重新确认。');
     });
-    this.consume(message.token);
+    this.retireContinuedMenu(message.token, grant);
     return null;
-    } finally { grant.performing = false; }
+    } finally { grant.performing = false; clearItemProof(message.proof); }
   }
 }

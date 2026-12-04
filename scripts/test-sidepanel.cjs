@@ -13,6 +13,7 @@ const executables = {
   helium: 'C:/Program Files/imput/Helium/Application/chrome.exe',
 };
 const master = 'Native-Sidepanel-Fixture#2026';
+const pin = '734928';
 const title = 'Sidepanel test login';
 const password = 'Fixture-Credential#2026';
 
@@ -152,7 +153,8 @@ async function exercise(panel, stopBackground) {
   const count = selector => panel.evaluate(selector => document.querySelectorAll(selector).length, selector);
   const button = (label, scope = '') => panel.click(scope + 'button', label);
   const verify = async secret => {
-    await panel.fill('dialog input', '主密码', secret);
+    await expect.poll(() => panel.evaluate(() => document.activeElement?.labels?.[0]?.textContent)).toBe('本机 PIN');
+    await panel.fill('dialog input', '本机 PIN', secret);
     await button('验证', 'dialog ');
   };
 
@@ -173,19 +175,19 @@ async function exercise(panel, stopBackground) {
   await button('取消', 'dialog ');
   assert.equal(await count('.identity'), 0);
   await panel.click('.row-main');
-  await verify('Wrong-Sidepanel-Fixture#2026');
+  await verify('111111');
   await expect.poll(() => text('[role="alert"]')).toContain('验证失败');
   assert.equal(await count('.identity'), 0);
   await panel.click('.row-main');
-  await verify(master);
+  await verify(pin);
   await expect.poll(() => text('.identity h2')).toBe(title);
 
   await button('编辑');
-  await verify(master);
+  await verify(pin);
   const edited = title + ' edited';
   await panel.fill('input', '名称', edited);
   await button('保存凭证');
-  await verify(master);
+  await verify(pin);
   await expect.poll(() => text('.row-title')).toContain(edited);
 
   await button('复制“' + edited + '”的密码');
@@ -196,7 +198,7 @@ async function exercise(panel, stopBackground) {
   const clipboard = stopBackground ? await exerciseClipboard(panel, edited, async () => {
     await button('复制“' + edited + '”的密码');
     await expect.poll(() => text('dialog h2')).toBe('再次验证身份');
-    await verify(master);
+    await verify(pin);
     await expect.poll(() => text('.toast'), { timeout: 15000 }).toContain('已复制');
   }, stopBackground) : undefined;
 
@@ -260,6 +262,7 @@ async function exercise(panel, stopBackground) {
   }), { value: true, granted: false });
   await button('锁定密码库');
   await expect.poll(() => text('.lamp')).toBe('已锁定');
+  await expect.poll(() => panel.evaluate(() => document.activeElement?.labels?.[0]?.textContent)).toBe('本机 PIN');
   return clipboard;
 }
 
@@ -287,10 +290,13 @@ async function run(name, artifact, useClipboard) {
     const monitor = useClipboard ? await context.newCDPSession(await context.newPage()) : undefined;
     const popup = await context.newPage();
     await popup.goto(origin + '/popup.html');
-    await popup.evaluate(async masterPassword => {
+    await popup.evaluate(async ({ masterPassword, pin }) => {
       const reply = await chrome.runtime.sendMessage({ target: 'vault', type: 'create', masterPassword });
       if (!reply?.ok) throw new Error(reply?.error ?? 'Vault did not reply');
-    }, master);
+      const enabled = await chrome.runtime.sendMessage({ target: 'vault', type: 'create-pin', pin,
+        proof: { method: 'master', secret: masterPassword } });
+      if (!enabled?.ok) throw new Error(enabled?.error ?? 'Vault did not enable the PIN fixture');
+    }, { masterPassword: master, pin });
     await popup.reload();
     await popup.getByRole('button', { name: '打开浏览器侧栏', exact: true }).click();
 
@@ -326,7 +332,7 @@ async function run(name, artifact, useClipboard) {
     assert.deepEqual(panel.errors, []);
     const result = {
       browser: name, version: context.browser().version(), extension: path.relative(root, extension), buildSha256: artifact,
-      contextType: 'SIDE_PANEL', createSearchEdit: true, reprompt: true, cancelCopy: true,
+      contextType: 'SIDE_PANEL', createSearchEdit: true, reprompt: true, pinFocused: true, cancelCopy: true,
       platformAuthenticatorAvailable, protectedCopyClipboard: clipboard,
       privacyOptional: true, privacyPolicyAndRevocationSimulated: true,
       manualVaultLock: true, consoleErrors: panel.errors,

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { request, type HotpCode, type TimedOtpCode } from '../vault-messages';
+import { request, type HotpCode, type ItemProof, type TimedOtpCode } from '../vault-messages';
 import { CodeCells, CopyButton } from './components';
 import { useDialogs } from './dialogs';
 import { useOps } from './Main';
@@ -85,11 +85,9 @@ export function HotpSection({ id, requireReprompt, used }: { id: string; require
       <span className="fact-label">本次计数 {code.counter}</span>
     </div><CopyButton label="复制验证码" disabled={busy} onCopy={() => copy(code.value)} /></div></div>}
     <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void work(async () => {
-      const proof = requireReprompt ? await dialogs.proof() : undefined;
-      try {
-        setCode(await request<HotpCode>({ type: 'next-hotp', id, proof }));
-        used();
-      } finally { if (proof) proof.secret = ''; }
+      const next = (proof?: ItemProof) => request<HotpCode>({ type: 'next-hotp', id, proof });
+      setCode(await (requireReprompt ? dialogs.itemProof(next) : next()));
+      used();
     })}>{code ? '生成下一个验证码' : '生成验证码'}</button>
   </section>;
 }

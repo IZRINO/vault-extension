@@ -61,60 +61,36 @@ async function load(page, origin, mode, query = '') {
 }
 
 async function openMenu(page, label) {
-  await page.getByLabel(label, { exact: true }).click();
-  const icon = page.locator('[data-vault-ui]');
-  await expect(icon).toBeVisible();
-  assert(!getFrame(page), 'Focusing an input must not open the account list');
-  const box = await icon.boundingBox();
-  assert(box, 'A visible Vault button needs a click target');
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  await expect.poll(() => !!getFrame(page), { message: 'Explicit click opened the account list' }).toBe(true);
+  const field = page.getByLabel(label, { exact: true });
+  await field.click();
+  await expect.poll(() => !!getFrame(page), { message: 'Focusing the field opens the account list' }).toBe(true);
   const frame = getFrame(page);
   const item = frame.getByRole('button', { name: new RegExp('^' + title) });
   await expect(item).toBeVisible();
+  await expect(field).toBeFocused();
   await expect(frame.getByRole('button', { name: new RegExp('^' + secondTitle) })).toBeVisible();
-  const confirmation = frame.getByRole('checkbox', { name: '我确认网站来源，允许本次操作', exact: true });
-  await expect(confirmation).toBeVisible();
-  await expect(item).toBeDisabled();
-  await confirmation.check();
-  // Every fixture is HTTP loopback; the risk confirmation is still required.
+  await expect(frame.getByRole('checkbox')).toHaveCount(0);
+  await expect(frame.getByText('未加密连接。', { exact: true })).toHaveCount(0);
   await expect(item).toBeEnabled();
   return { frame, item };
 }
 
-async function chooseAccount(page, mode) {
+async function chooseAccount(page) {
   const { frame, item } = await openMenu(page, 'Account');
-  let state = await observe(page);
+  const state = await observe(page);
   assert(state.accountEmpty && state.passwordEmpty && state.passwordWrites === 0, 'Opening the list does not fill');
   await item.click();
-  const only = action(frame, '仅填账号');
-  const continueButton = action(frame, '填入并继续');
-  if (mode === 'no-continue') {
-    const stillVisible = async locator => {
-      try { return !frame.isDetached() && await locator.isVisible(); }
-      catch (error) { if (frame.isDetached()) return false; throw error; }
-    };
-    await expect.poll(async () => (await observe(page)).accountAccepted ||
-      await stillVisible(only) || await stillVisible(continueButton)).toBe(true);
-    assert(!await stillVisible(continueButton), 'An unsupported form must not offer password continuation');
-    if (await stillVisible(only)) await only.click();
-    await poll(page, 'accountAccepted', 'Normal account action fills the selected account').toBe(true);
-  } else {
-    await expect(only).toBeVisible();
-    await expect(continueButton).toBeVisible();
-    state = await observe(page);
-    assert(state.accountEmpty && state.passwordEmpty && state.passwordWrites === 0, 'Selecting an account card does not apply either action');
-    await (mode === 'continue' ? continueButton : only).click();
-    await expect.poll(async () => {
-      if ((await observe(page)).accountAccepted) return 'filled';
-      try {
-        const error = await frame.getByRole('alert').filter({ hasText: /失效|已变化|已改变|过期|解锁|取消|已停用|正在处理/ })
-          .allTextContents();
-        if (error.length) return error.join(' ');
-      } catch (error) { if (!frame.isDetached()) throw error; }
-      return 'account still empty';
-    }, { message: 'Explicit action fills the selected account' }).toBe('filled');
-  }
+  await expect.poll(async () => {
+    if ((await observe(page)).accountAccepted) return 'filled';
+    try {
+      if (!frame.isDetached()) {
+        const errors = await frame.getByRole('alert').allTextContents();
+        if (errors.length) return errors.join(' ');
+      }
+    } catch (error) { if (!frame.isDetached()) throw error; }
+    return 'account still empty';
+  }, { message: 'Selecting the account fills it in one step' }).toBe('filled');
+  await expect.poll(() => frame.isDetached()).toBe(true);
   const after = await observe(page);
   assert.equal(after.accountInput, 1, 'Account assigned exactly once');
   assert.equal(after.accountChange, 1, 'Account change delivered exactly once');
@@ -125,8 +101,16 @@ async function chooseAccount(page, mode) {
 async function choosePassword(page) {
   const { item } = await openMenu(page, 'Password');
   assert((await observe(page)).passwordEmpty, 'Opening the menu does not write a password');
-  await item.click();
+  const initial = await item.getAttribute('data-active');
+  await expect.poll(async () => {
+    if (await item.getAttribute('data-active') === initial) await page.keyboard.press('ArrowDown');
+    return item.getAttribute('data-active');
+  }, { message: 'ArrowDown moves account selection while the form field retains focus' }).toBe(initial === 'true' ? 'false' : 'true');
+  if (initial === 'true') await page.keyboard.press('ArrowUp');
+  await expect(item).toHaveAttribute('data-active', 'true');
+  await page.keyboard.press('Enter');
   await poll(page, 'passwordAccepted', 'Selected password reaches the field and the React state').toBe(true);
+  await expect.poll(() => !!getFrame(page)).toBe(false);
   assert((await observe(page)).accountAccepted, 'Selected account is preserved alongside the password');
 }
 
@@ -256,25 +240,29 @@ async function run(browser, origins, build, selection) {
     });
     for (const mode of ['readonly-on-focus', 'type-switch-on-focus']) await exercise(mode, async page => {
       await load(page, primary, mode);
-      await page.getByLabel('Account').click();
-      await expect(page.locator('[data-vault-ui]')).toBeVisible();
+      await openMenu(page, 'Account');
+      await page.keyboard.press('Escape');
+      await expect.poll(() => !!getFrame(page)).toBe(false);
       await choosePassword(page); // The only focus on Password; the page itself enables or reclassifies it.
       await expectPassword(page);
     });
     await exercise('account-only', async page => {
-      await load(page, primary, 'late-password');
-      await chooseAccount(page, 'only');
-      await poll(page, 'passwordReady', 'The website independently mounts a usable password after receiving its account').toBe(true);
+      await load(page, primary, 'deferred');
+      await chooseAccount(page);
+      await page.keyboard.press('Escape');
+      await page.evaluate(() => window.formFixture.mountPassword());
+      await poll(page, 'passwordReady', 'The password arrives after cancelling continuation').toBe(true);
       await expectNoPassword(page);
+      assert((await observe(page)).accountAccepted, 'Cancelling password continuation preserves the written account');
     });
     for (const mode of ['late-password', 'shadow-late', 'replace-before-write']) await exercise(mode, async page => {
       await load(page, primary, mode);
-      await chooseAccount(page, 'continue');
+      await chooseAccount(page);
       await expectPassword(page, mode === 'replace-before-write' ? 1 : 0);
     });
     for (const [name, method] of [['replace-after-write', 'replacePassword'], ['clear-after-write', 'clearPassword']]) await exercise(name, async page => {
       await load(page, primary, 'late-password');
-      await chooseAccount(page, 'continue');
+      await chooseAccount(page);
       await expectPassword(page);
       await page.evaluate(method => window.formFixture[method](), method);
       await expectNoPassword(page, 1);
@@ -285,45 +273,47 @@ async function run(browser, origins, build, selection) {
     });
     await exercise('already-ready', async page => {
       await load(page, primary, 'plain');
-      await chooseAccount(page, 'no-continue');
-      await expectNoPassword(page);
+      await chooseAccount(page);
+      await expectPassword(page);
     });
     await exercise('div-account-only', async page => {
       await load(page, primary, 'div-login');
-      await chooseAccount(page, 'no-continue');
+      await chooseAccount(page);
       await poll(page, 'passwordReady', 'The form-less region mounted its password').toBe(true);
       await expectNoPassword(page);
     });
     await exercise('replace-entire-form', async page => {
       await load(page, primary, 'deferred');
-      await chooseAccount(page, 'continue');
+      await chooseAccount(page);
       await page.evaluate(() => window.formFixture.swapForm());
       await poll(page, 'formVersion', 'The website replaced the entire form in the same document').toBe('1');
       await expectNoPassword(page);
     });
     await exercise('changed-submit-target', async page => {
       await load(page, primary, 'deferred');
-      await chooseAccount(page, 'continue');
+      await chooseAccount(page);
       await page.evaluate(() => window.formFixture.changeSubmitTarget());
       await poll(page, 'passwordReady', 'The original form presents a password with a different submit target').toBe(true);
       await expectNoPassword(page);
     });
     await exercise('confirmation-field', async page => {
       await load(page, primary, 'confirm-field');
-      await chooseAccount(page, 'continue');
+      await chooseAccount(page);
       await page.evaluate(() => window.formFixture.mountPassword());
       await poll(page, 'passwordReady', 'The confirmation field appears with conflicting autocomplete metadata').toBe(true);
       await expectNoPassword(page);
     });
     await exercise('navigation', async page => {
       await load(page, primary, 'deferred');
-      await chooseAccount(page, 'continue');
+      await chooseAccount(page);
       await load(page, primary, 'plain');
       await expectNoPassword(page);
+      await choosePassword(page);
+      await expectPassword(page);
     });
     await exercise('expired', async page => {
       await load(page, primary, 'deferred');
-      await chooseAccount(page, 'continue');
+      await chooseAccount(page);
       await delay(authorizationMs + 200);
       await page.evaluate(() => window.formFixture.mountPassword());
       await poll(page, 'passwordReady', 'Password appears after the short grant expires').toBe(true);
@@ -331,7 +321,7 @@ async function run(browser, origins, build, selection) {
     });
     await exercise('separate-frame', async page => {
       await load(page, primary, 'frame', '?frame=' + encodeURIComponent(`${unmatched}/plain`));
-      await chooseAccount(page, 'continue');
+      await chooseAccount(page);
       await page.evaluate(() => window.formFixture.mountFrame());
       const child = page.frameLocator('iframe[title="Embedded login fixture"]');
       await expect(child.getByLabel('Password')).toBeVisible();

@@ -16,6 +16,7 @@ const browsers = {
   helium: 'C:/Program Files/imput/Helium/Application/chrome.exe',
 };
 const master = 'Synthetic-Marking-Master#217';
+const pin = '640215';
 const username = 'fixture-operator';
 const password = 'Synthetic-Website-Password#880';
 const markHost = '[data-vault-mark-picker]';
@@ -26,6 +27,7 @@ const nativeMarkLabel = '标记此登录框';
 const nativeField = 'Vault 标记测试输入框';
 const embeddedField = 'Vault 内嵌标记测试输入框';
 const embeddedNotice = '内嵌页面暂不支持标记登录框。请打开 Vault，在「当前网站」查看「填充诊断」。';
+const stagedAuthorizationMs = 5000;
 
 async function fixture(embeddedOrigin) {
   const server = http.createServer((request, response) => {
@@ -43,12 +45,32 @@ async function fixture(embeddedOrigin) {
     if (pathname === '/steps') {
       response.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>同址分步登录</title>
         <style>body{margin:32px;font:16px system-ui}form{margin:16px 0}input{padding:6px}</style>
-        <form id="shared"><label>第一步<input id="step-one" autocomplete="off"></label></form>
+        <form id="shared"><label>第一步<input id="step-one" autocomplete="${scenario === 'locked' ? 'username' : 'off'}"></label></form>
         <button id="next" type="button">下一步</button>
         <template id="second"><label>第二步<input id="step-two" type="password" autocomplete="new-password"></label></template>
         <form id="other"><label>另一张表单<input id="other-badge" autocomplete="off"></label></form>
-        <script>document.querySelector('#next').onclick = () => document.querySelector('#shared')
-          .replaceChildren(document.querySelector('#second').content.cloneNode(true));</script></html>`);
+        <script>
+          const scenario = new URL(location.href).searchParams.get('scenario');
+          const form = document.querySelector('#shared');
+          const next = () => {
+            const step = document.querySelector('#second').content.cloneNode(true);
+            if (scenario === 'other-form') {
+              document.querySelector('#other').append(step);
+            } else {
+              if (scenario === 'changed-action') form.action = '/changed-submit';
+              if (scenario === 'duplicate') step.append(step.firstElementChild.cloneNode(true));
+              form.replaceChildren(step);
+            }
+          };
+          document.querySelector('#next').onclick = next;
+          if (scenario === 'locked') form.addEventListener('input', event => {
+            if (event.target.id === 'step-one' && event.target.value) next();
+          });
+          document.addEventListener('submit', event => {
+            event.preventDefault();
+            document.body.dataset.submitCount = (Number(document.body.dataset.submitCount) || 0) + 1;
+          });
+        </script></html>`);
       return;
     }
     const fieldName = pathname === '/embedded-input' ? embeddedField : nativeField;
@@ -278,18 +300,13 @@ async function pickerButton(page, cdp, label, click = true) {
 }
 
 async function openMenu(page, field) {
-  await page.locator(field).click();
-  const icon = page.locator(fillHost);
-  await expect(icon).toBeVisible();
-  const box = await icon.boundingBox();
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  const target = page.locator(field);
+  await target.click();
   await expect.poll(() => page.frames().filter(frame => frame.url().endsWith('/inline-menu.html')).length).toBe(1);
   const menu = page.frames().find(frame => frame.url().endsWith('/inline-menu.html'));
-  await expect(menu.getByRole('heading')).toBeVisible();
-  const clipboard = menu.getByRole('checkbox', { name: '填充后复制时间验证码，30 秒后清理', exact: true });
-  if (await clipboard.count()) await clipboard.uncheck();
-  const confirmation = menu.getByRole('checkbox', { name: '我确认网站来源，允许本次操作' });
-  if (await confirmation.count()) await confirmation.check();
+  await expect(menu.getByRole('button', { name: /Fixture primary/ })).toBeVisible();
+  await expect(target).toBeFocused();
+  await expect(menu.getByRole('checkbox')).toHaveCount(0);
   return menu;
 }
 
@@ -337,6 +354,8 @@ async function run(name, primary, secondary, buildHash) {
       return reply.value;
     }, message);
     await send({ type: 'create', masterPassword: master });
+    await send({ type: 'create-pin', pin, proof: { method: 'master', secret: master } });
+    await send({ type: 'set-autofill-copy-otp', enabled: false });
     for (const [title, guarded] of [['Fixture primary', false], ['Fixture protected', true]]) {
       await send({ type: 'upsert', itemJson: JSON.stringify({ title, requireReprompt: guarded, data: {
         kind: 'login', username, password, uris: [{ uri: primary.origin }], totpUri: 'JBSWY3DPEHPK3PXP',
@@ -398,12 +417,13 @@ async function run(name, primary, secondary, buildHash) {
     for (const field of ['#badge', '#new-pin', '#stamp']) await expect(page.locator(field)).toHaveValue('');
     const menu = await openMenu(page, '#new-pin');
     await menu.getByRole('button', { name: /Fixture protected/ }).click();
-    await expect(menu.getByLabel('主密码', { exact: true })).toBeVisible();
+    await expect(menu.getByLabel('本机 PIN', { exact: true })).toBeFocused();
     await expect(page.locator('#new-pin')).toHaveValue('');
-    await menu.getByLabel('主密码', { exact: true }).fill(master);
-    await menu.getByRole('button', { name: '验证并填充', exact: true }).click();
+    await menu.getByLabel('本机 PIN', { exact: true }).fill(pin);
+    await menu.getByLabel('本机 PIN', { exact: true }).press('Enter');
     await expect(page.locator('#badge')).toHaveValue(username);
     await expect(page.locator('#new-pin')).toHaveValue(password);
+    await expect.poll(() => menu.isDetached()).toBe(true);
     for (const field of ['#stamp', '#spare-pass', '#spare-user']) await expect(page.locator(field)).toHaveValue('');
 
     const otp = await openMenu(page, '#stamp');
@@ -439,6 +459,17 @@ async function run(name, primary, secondary, buildHash) {
     }
     stage('two forms and two login steps at the same URL');
     await page.goto(`${primary.origin}/steps`);
+    const fillPrimary = async field => {
+      const menu = await openMenu(page, field);
+      await menu.getByRole('button', { name: /Fixture primary/ }).click();
+      return menu;
+    };
+    const filledFirstStep = async () => {
+      await fillPrimary('#step-one');
+      await expect(page.locator('#step-one')).toHaveValue(username);
+      await expect(page.locator(fillHost)).toHaveCount(0);
+    };
+    const noSubmittedForm = () => expect(page.locator('body')).not.toHaveAttribute('data-submit-count', /.*/);
     const saveField = async (field, role) => {
       await openPicker();
       if (role !== '用户名') await clickPicker(role);
@@ -449,23 +480,55 @@ async function run(name, primary, secondary, buildHash) {
     };
     await saveField('#step-one', '用户名');
     await saveField('#other-badge', '用户名');
-    await page.locator('#next').click();
-    await saveField('#step-two', '密码');
+    stage('marked username alone does not authorize an unmarked password');
     await page.reload();
-    const fillPrimary = async field => {
-      const menu = await openMenu(page, field);
-      await menu.getByRole('button', { name: /Fixture primary/ }).click();
-    };
-    await fillPrimary('#step-one');
-    await expect(page.locator('#step-one')).toHaveValue(username);
+    await filledFirstStep();
+    await page.locator('#next').click();
+    await noMenu(page, '#step-two');
+    await noSubmittedForm();
+    await saveField('#step-two', '密码');
+
+    stage('marked password continues in the original form in the same authorization');
+    await page.reload();
+    await filledFirstStep();
     await expect(page.locator('#step-two')).toHaveCount(0);
     await expect(page.locator('#other-badge')).toHaveValue('');
     await page.locator('#next').click();
-    await fillPrimary('#step-two');
     await expect(page.locator('#step-two')).toHaveValue(password);
+    await expect(page.locator('#step-one')).toHaveCount(0);
+    await expect(page.locator(fillHost)).toHaveCount(0);
+    await noSubmittedForm();
     await expect(page.locator('#other-badge')).toHaveValue('');
     await fillPrimary('#other-badge');
     await expect(page.locator('#other-badge')).toHaveValue(username);
+
+    for (const scenario of ['other-form', 'changed-action', 'duplicate']) {
+      stage(`marked password does not continue with ${scenario}`);
+      await page.goto(`${primary.origin}/steps?scenario=${scenario}`);
+      await filledFirstStep();
+      await page.locator('#next').click();
+      const second = page.locator('[id="step-two"]');
+      await expect(second).toHaveCount(scenario === 'duplicate' ? 2 : 1);
+      if (scenario === 'other-form') await new Promise(resolve => setTimeout(resolve, stagedAuthorizationMs));
+      else await expect.poll(() => cdp.send('Accessibility.getFullAXTree').then(({ nodes }) =>
+        nodes.some(node => node.name?.value === '未能继续填入密码。请在密码框重新选择凭证。'))).toBe(true);
+      assert((await second.evaluateAll(fields => fields.map(field => field.value))).every(value => value === ''));
+      await noSubmittedForm();
+    }
+
+    stage('locked username gesture continues with its authenticated mark after inline PIN');
+    await send({ type: 'lock' });
+    await page.goto(`${primary.origin}/steps?scenario=locked`);
+    const lockedMenu = await fillPrimary('#step-one');
+    const pinInput = lockedMenu.getByLabel('本机 PIN', { exact: true });
+    await expect(pinInput).toBeFocused();
+    await expect(page.locator('#step-one')).toHaveValue('');
+    await expect(page.locator('#step-two')).toHaveCount(0);
+    await pinInput.fill(pin);
+    await pinInput.press('Enter');
+    await expect(page.locator('#step-two')).toHaveValue(password);
+    await expect(page.locator(fillHost)).toHaveCount(0);
+    await noSubmittedForm();
     if (!headless) {
       stage('native SidePanel marking entry');
       await page.goto(`${primary.origin}/gate`);
@@ -478,9 +541,10 @@ async function run(name, primary, secondary, buildHash) {
     const report = { browser: name, buildHash, nativeContextMenu: nativeMenu, nativeEmbeddedContextMenu: nativeMenu,
       nativeSidePanel: !headless,
       popupEntry: true, noMatchGuidance: true, cancelledWithoutSaving: true, persistedAfterUnlockAndReload: true,
-      selectedRoles: ['username', 'password', 'otp'], noAutofillBeforeUse: true, protectedFill: true,
+      selectedRoles: ['username', 'password', 'otp'], noAutofillBeforeUse: true, protectedFill: true, protectedPinFocused: true,
       unmarkedFieldsUntouched: true, firstFocusAfterNavigation: true, ambiguityRejected: true, hiddenFallbackRejected: true,
-      routeAndPortIsolated: true, partialFillWarned: true, separateFormsAndSteps: true, errors };
+      routeAndPortIsolated: true, partialFillWarned: true, separateFormsAndSteps: true,
+      markedSameFormContinuation: true, lockedThenMarkedContinuation: true, changedOrUnmarkedTargetsRejected: true, errors };
     await fs.writeFile(path.join(output, `login-marks-${name}.json`), JSON.stringify(report, null, 2) + '\n');
     console.log(JSON.stringify(report));
   } catch (error) {

@@ -40,7 +40,8 @@ async function observeOtpMessages(pages) {
       vault: { open: [], status: [], list: [], get: ['id', 'proof'], 'read-otp': ['id', 'handle'],
         'next-hotp': ['id', 'proof'], 'copy-sensitive': ['value'], 'webdav-status': [], 'webdav-indicator': [], 'autofill-settings': [] },
       'vault-autofill': { flags: [], pending: [], 'mark-get': [], 'mark-policy': [], 'mark-manage': ['page'], 'mark-match': ['page'], 'site-rules': ['origin'],
-        begin: ['kind', 'manual', 'generic'], menu: ['token'], close: ['token'], fill: ['token', 'id', 'confirmCrossOrigin', 'copyOtp', 'proof'] },
+        begin: ['kind', 'manual', 'generic', 'inline', 'automatic'], menu: ['token'], 'menu-ready': ['token', 'keyboard', 'expanded'],
+        close: ['token'], fill: ['token', 'id', 'confirmCrossOrigin', 'proof'] },
       'vault-event': { locked: [], 'sync-changed': [], 'webdav-indicator': [], 'login-marks-changed': [] },
     };
     const field = (name, value) => {

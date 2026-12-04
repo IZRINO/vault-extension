@@ -1,6 +1,13 @@
 import { readDavDiagnostic, type DavDiagnosticReport } from './sync/dav-diagnostics';
 
 export type Proof = { method: 'master' | 'pin'; secret: string };
+export type ItemProof = Proof | { method: 'prf'; output: number[] };
+export function clearItemProof(proof: ItemProof | undefined) {
+  if (!proof) return;
+  if (proof.method === 'prf') {
+    if (Array.isArray(proof.output)) proof.output.fill(0);
+  } else proof.secret = '';
+}
 export type DavScheduledReason = 'startup' | 'focus' | 'interval' | 'unlock' | 'legacy-interval';
 export interface DavSiteRulesPreview {
   stamp: string;
@@ -129,9 +136,9 @@ export type VaultMessage =
   | { type: 'autofill-has-login'; url: string }
   | { type: 'autofill-current'; url: string; username: string; password: string; groups: string[][] }
   | { type: 'autofill-save-target'; url: string; username: string }
-  | { type: 'autofill-save'; url: string; username: string; password: string; expected: import('./autofill-messages').CaptureTarget; proof?: Proof }
-  | { type: 'autofill-copy-otp'; id: string; url: string; groups: string[][]; proof?: Proof }
-  | { type: 'autofill-read'; id: string; url: string; kind: import('./autofill-messages').FillKind; groups: string[][]; fields?: string[]; proof?: Proof }
+  | { type: 'autofill-save'; url: string; username: string; password: string; expected: import('./autofill-messages').CaptureTarget; proof?: ItemProof }
+  | { type: 'autofill-copy-otp'; id: string; url: string; groups: string[][]; proof?: ItemProof }
+  | { type: 'autofill-read'; id: string; url: string; kind: import('./autofill-messages').FillKind; groups: string[][]; fields?: string[]; proof?: ItemProof }
   | { type: 'set-equivalent-domains'; groups: string[][] }
   | { type: 'login-mark'; url: string; change?: import('./login-marks').MarkChange }
   | { type: 'login-mark-policy'; url: string }
@@ -145,13 +152,14 @@ export type VaultMessage =
   | { type: 'unlock-pin'; pin: string; continuation?: { token: string; windowId: number } }
   | { type: 'recover'; recoveryCode: string; newPassword: string }
   | { type: 'change-password'; currentPassword: string; newPassword: string }
-  | { type: 'get' | 'get-edit'; id: string; proof?: Proof }
-  | { type: 'upsert'; itemJson: string; proof?: Proof }
+  | { type: 'get' | 'get-edit'; id: string; proof?: ItemProof }
+  | { type: 'upsert'; itemJson: string; proof?: ItemProof }
   | { type: 'trash'; id: string; trashed: boolean }
   | { type: 'delete'; id: string }
   | { type: 'empty-trash'; expectedIds: string[] }
   | { type: 'create-pin'; pin: string; proof: Proof }
   | { type: 'set-autolock'; minutes: number | null }
+  | { type: 'set-locked-account-list' | 'set-autofill-copy-otp'; enabled: boolean }
   | { type: 'generate-password' | 'generate-passphrase'; optionsJson: string }
   | { type: 'strength'; password: string; hints: string[] }
   | { type: 'copy-sensitive'; value: string }
@@ -165,13 +173,14 @@ export type VaultMessage =
   | { type: 'import-ente'; bytes: number[]; password?: string; stamp: string; merges: EnteMerge[]; proof: Proof }
   | { type: 'export-ente'; proof: Proof; confirmPlaintext: boolean }
   | { type: 'read-otp'; id: string; handle: string }
-  | { type: 'next-hotp'; id: string; proof?: Proof }
+  | { type: 'next-hotp'; id: string; proof?: ItemProof }
   | { type: 'register-prf'; credentialId: number[]; salt: number[]; output: number[]; proof: Proof }
   | { type: 'unlock-prf'; output: number[]; continuation?: { token: string; windowId: number } }
-  | { type: 'hibp'; id: string; confirmOnline: boolean; proof?: Proof };
+  | { type: 'hibp'; id: string; confirmOnline: boolean; proof?: ItemProof };
 
 export interface VaultStatus {
   configured: boolean; unlocked: boolean; pinEnabled: boolean;
+  lockedAccountListEnabled?: boolean; autofillCopyOtpEnabled?: boolean;
   prf?: { credentialId: number[]; salt: number[] };
   vaultId?: string; keyEpoch?: number; autoLockMinutes: number | null; changesSinceBackup: number;
   localChangeCount?: number;

@@ -15,6 +15,9 @@ export function webUrl(raw: unknown): URL {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || !url.hostname) throw new Error('仅支持 HTTP(S) 网页。');
   return url;
 }
+export function insecureAutofill(url: URL): boolean {
+  return url.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+}
 export function localHost(host: string): boolean {
   return host === 'localhost' || !host.includes('.') || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.lan') ||
     host === '[::1]' || host.startsWith('[fc') || host.startsWith('[fd') || host.startsWith('[fe80:') ||
@@ -69,13 +72,17 @@ export function siteRulesFor(sites: Readonly<Record<string, SiteFlags>>, target:
     effective: resolveSiteFlags(sites, target),
   };
 }
-function domain(url: URL) {
+export function matchDomain(url: URL) {
   return getDomain(url.hostname, { allowPrivateDomains: true }) ?? url.hostname;
+}
+export function equivalentMatchDomains(url: URL, custom: string[][]): Set<string> {
+  const host = matchDomain(url);
+  return new Set([host, ...[...builtInGroups, ...custom].filter(group => group.includes(host)).flat()]);
 }
 export function sameSite(a: URL, b: URL, custom: string[][] = []): boolean {
   if (localHost(a.hostname) || localHost(b.hostname)) return a.origin === b.origin;
   if (a.protocol !== b.protocol || a.port !== b.port) return false;
-  const da = domain(a), db = domain(b);
+  const da = matchDomain(a), db = matchDomain(b);
   return da === db || [...builtInGroups, ...custom].some(group => group.includes(da) && group.includes(db));
 }
 export function uriMatches(saved: { uri: string; matchRule?: string }, target: URL, custom: string[][] = []): boolean {
@@ -116,7 +123,7 @@ export function validateGroups(groups: unknown): string[][] {
       if (typeof value !== 'string' || value.length > 253 || !/^[a-z0-9.-]+$/i.test(value)) throw new Error('请填写主域名，不含协议、端口或路径。');
       const host = value.toLowerCase();
       const url = webUrl('https://' + host);
-      if (localHost(host) || domain(url) !== host || !getDomain(host, { allowPrivateDomains: true })) throw new Error('关联组仅支持可注册的公网主域名。');
+      if (localHost(host) || matchDomain(url) !== host || !getDomain(host, { allowPrivateDomains: true })) throw new Error('关联组仅支持可注册的公网主域名。');
       return host;
     });
     if (new Set(result).size !== result.length) throw new Error('同组域名不能重复。');

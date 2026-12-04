@@ -16,7 +16,8 @@ import { wasm_sync_authenticate_head, wasm_sync_compact, wasm_sync_create_genesi
   type Replayed } from '../../../crates/vault-sync/pkg/vault_sync.js';
 import initSync, { wasm_make_local_wal, wasm_sync_conflicts, wasm_sync_devices, wasm_sync_device_change, wasm_sync_guard_staged, wasm_sync_import_pack,
   wasm_sync_keep_local_login_marks, wasm_sync_login_marks_change, wasm_sync_login_marks_read, wasm_sync_pack_marks_preview,
-  wasm_sync_pack_edit, wasm_sync_pack_merge, wasm_sync_verify_recovery, wasm_verify_local_wal } from '../../../crates/vault-sync/pkg/vault_sync.js';
+  wasm_sync_pack_edit, wasm_sync_pack_merge, wasm_sync_same_wrap, wasm_sync_unlock_head, wasm_sync_verify_recovery,
+  wasm_verify_local_wal } from '../../../crates/vault-sync/pkg/vault_sync.js';
 import { prepareBrowserCsv } from './browser-csv';
 import { isVaultPage } from './sender-policy';
 import { endpointFingerprint } from './sync/bootstrap';
@@ -89,14 +90,16 @@ vi.mock('./bridge', () => ({
   offscreen: vi.fn(),
   derive: async (operation: string, args: unknown[], signal?: AbortSignal) => {
     if (operation === 'sync-pack-material') return Array.from(wasm_sync_pack_material(...args as Parameters<typeof wasm_sync_pack_material>));
-    if (operation === 'sync:authenticate-head') {
-      const head = wasm_sync_authenticate_head(...args as Parameters<typeof wasm_sync_authenticate_head>);
+    if (operation === 'sync:authenticate-head' || operation === 'sync:unlock-head') {
+      const head = operation === 'sync:authenticate-head' ? wasm_sync_authenticate_head(...args as Parameters<typeof wasm_sync_authenticate_head>)
+        : wasm_sync_unlock_head(...args as Parameters<typeof wasm_sync_unlock_head>);
       try {
         return { vaultId: head.vault_id, keyEpoch: head.key_epoch, localHead: Array.from(head.local_head), wrap: Array.from(head.session_wrap),
           snapshotId: head.snapshot_id, snapshotEpoch: head.snapshot_epoch, root: Array.from(head.root),
           history: Array.from({ length: 5 }, (_, index) => head.history_id(index)).filter(Boolean) };
       } finally { head.free(); }
     }
+    if (operation === 'sync:same-wrap') return wasm_sync_same_wrap(...args as Parameters<typeof wasm_sync_same_wrap>);
     if (operation === 'sync:genesis' || operation === 'sync:compact') {
       const genesis = operation === 'sync:genesis' ? wasm_sync_create_genesis(...args as Parameters<typeof wasm_sync_create_genesis>) :
         wasm_sync_compact(...args as Parameters<typeof wasm_sync_compact>);
@@ -343,7 +346,7 @@ describe('webpage password capture with the encrypted vault', () => {
       const save = { type: 'save' as const, token, confirmCrossOrigin: false };
       await expect(capture.handle(save, menu)).rejects.toThrow('再次验证');
       expect(await controller.handle({ type: 'get-edit', id, proof })).toMatchObject({ data: initial.data });
-      await capture.handle({ ...save, proof }, menu);
+      await capture.handle({ ...save, proof: { ...proof } }, menu);
       const restarted = await unlocked();
       const detail = await restarted.handle({ type: 'get', id, proof }) as ItemDetailData;
       expect(detail).toMatchObject({ data: { password: nextPassword }, requireReprompt: true });
@@ -578,6 +581,157 @@ describe('webpage password capture with the encrypted vault', () => {
     expect(await new VaultController().handle({ type: 'login-mark-policy', url })).toMatchObject({ enabled: [{ id: original!.id }] });
   });
 
+  it('enables a login mark received through authenticated same-vault sync', async () => {
+    const dav = await webdavFixture();
+    const writer = await unlocked();
+    try {
+      await writer.handle({ type: 'webdav-create', input: dav.config, masterPassword: password });
+      const peer = structuredClone({ files: state.files, session: state.session, packAnchor: state.packAnchor,
+        packClock: state.packClock, local: state.local });
+      const draft: MarkDraft = { form: { id: 'shared-login' }, fields: { password: { id: 'shared-password', type: 'password' } } };
+      const [saved] = await writer.changeLoginMark({ type: 'login-mark', url, change: { action: 'replace', draft } },
+        async () => {}) as LoginMark[];
+      await expect(writer.handle({ type: 'webdav-sync' })).resolves.toEqual({ kind: 'synced', pending: false });
+      await writer.lock();
+      Object.assign(state, peer);
+
+      const receiver = new VaultController();
+      await expect(receiver.handle({ type: 'webdav-sync' })).resolves.toEqual({ kind: 'synced', pending: false });
+      const expected = { enabled: [{ id: saved!.id, enabled: true, fields: draft.fields }], blocked: [] };
+      await expect(receiver.handle({ type: 'login-mark-policy', url })).resolves.toMatchObject(expected);
+      await expect(new VaultController().handle({ type: 'login-mark-policy', url })).resolves.toMatchObject(expected);
+    } finally { await writer.lock(); await dav.close(); }
+  });
+
+  it('keeps an explicit local pause when the same synced mark is edited on another device', async () => {
+    const dav = await webdavFixture();
+    const profile = () => structuredClone({ files: state.files, session: state.session, packAnchor: state.packAnchor,
+      packClock: state.packClock, local: state.local });
+    let active = await unlocked();
+    const policy = () => active.handle({ type: 'login-mark-policy', url });
+    const markHere = (change: Extract<VaultMessage, { type: 'login-mark' }>['change']) =>
+      active.changeLoginMark({ type: 'login-mark', url, change }, async () => {}) as Promise<LoginMark[]>;
+    try {
+      await active.handle({ type: 'webdav-create', input: dav.config, masterPassword: password });
+      const peer = profile();
+      const form = { id: 'shared-login' };
+      const [saved] = await markHere({ action: 'replace', draft: { form, fields: { password: { type: 'password', id: 'original-field' } } } });
+      await active.handle({ type: 'webdav-sync' });
+      const author = profile();
+      Object.assign(state, peer);
+      active = new VaultController();
+      await active.handle({ type: 'webdav-sync' });
+      const [received] = await active.handle({ type: 'login-mark', url }) as LoginMark[];
+      await markHere({ action: 'enable', key: markKey(received!), enabled: false });
+      await expect(policy()).resolves.toMatchObject({ enabled: [], blocked: [] });
+      const paused = profile();
+
+      Object.assign(state, author);
+      active = new VaultController();
+      const fields = { password: { type: 'password', id: 'replacement-field' } } as const;
+      await markHere({ action: 'replace', key: markKey(saved!), draft: { form, fields } });
+      await active.handle({ type: 'webdav-sync' });
+      await expect(policy()).resolves.toMatchObject({ enabled: [{ id: saved!.id, fields }] });
+
+      Object.assign(state, paused);
+      active = new VaultController();
+      await active.handle({ type: 'webdav-sync' });
+      await expect(policy()).resolves.toMatchObject({ enabled: [], blocked: [] });
+      const [updated] = await active.handle({ type: 'login-mark', url }) as LoginMark[];
+      expect(updated).toMatchObject({ id: saved!.id, enabled: false, fields });
+      expect(updated).not.toHaveProperty('pending');
+    } finally { await active.lock(); await dav.close(); }
+  });
+
+  it('enables current login marks as part of joining an authenticated vault', async () => {
+    const dav = await webdavFixture();
+    let controller = await unlocked();
+    try {
+      const draft: MarkDraft = { form: { id: 'joined-login' }, fields: { password: { id: 'joined-password', type: 'password' } } };
+      const [saved] = await controller.changeLoginMark({ type: 'login-mark', url, change: { action: 'replace', draft } },
+        async () => {}) as LoginMark[];
+      await controller.handle({ type: 'webdav-create', input: dav.config, masterPassword: password });
+      const authorVault = state.files!.vaultId;
+      await controller.lock();
+      Object.assign(state, { files: undefined, packAnchor: undefined, packClock: undefined, local: {} });
+
+      controller = new VaultController();
+      await expect(controller.handle({ type: 'webdav-join', input: dav.config, method: 'master', secret: password }))
+        .resolves.toMatchObject({ vaultId: authorVault, unlocked: true });
+      await expect(controller.handle({ type: 'login-mark-policy', url })).resolves.toMatchObject({
+        enabled: [{ id: saved!.id, fields: draft.fields }], blocked: [],
+      });
+    } finally { await controller.lock(); await dav.close(); }
+  });
+
+  it('leaves a changed historical mark pending on the device that restores and publishes it', async () => {
+    const dav = await webdavFixture();
+    const controller = await unlocked();
+    const form = { id: 'history-login' };
+    const draft = (id: string): MarkDraft => ({ form, fields: { password: { id, type: 'password' } } });
+    try {
+      await controller.handle({ type: 'upsert', itemJson: JSON.stringify(record()) });
+      const [original] = await controller.changeLoginMark({ type: 'login-mark', url,
+        change: { action: 'replace', draft: draft('history-original') } }, async () => {}) as LoginMark[];
+      await controller.handle({ type: 'webdav-create', input: dav.config, masterPassword: password });
+      const id = state.packAnchor!.pack!.base;
+      await controller.changeLoginMark({ type: 'login-mark', url,
+        change: { action: 'replace', key: markKey(original!), draft: draft('history-current') } }, async () => {});
+      await controller.handle({ type: 'webdav-sync' });
+
+      const preview = await controller.handle({ type: 'webdav-history-preview', id, includeMarks: true }) as SyncRestorePreview;
+      await expect(controller.handle({ type: 'webdav-history-restore', id, stamp: preview.stamp, includeMarks: true,
+        destination: 'remote', proof })).resolves.toBe(1);
+      await controller.handle({ type: 'webdav-sync' });
+
+      const restarted = new VaultController();
+      await expect(restarted.handle({ type: 'login-mark', url })).resolves.toMatchObject([{
+        id: original!.id, pending: true, enabled: false, fields: { password: { id: 'history-original' } },
+      }]);
+    } finally { await controller.lock(); await dav.close(); }
+  });
+
+  it('does not enable a pending local restore when another device edits an independent field', async () => {
+    const dav = await webdavFixture();
+    const profile = () => structuredClone({ files: state.files, session: state.session, packAnchor: state.packAnchor,
+      packClock: state.packClock, local: state.local });
+    let controller = await unlocked();
+    const draft = (account: string, password: string): MarkDraft => ({ form: { id: 'shared-history-login' },
+      fields: { username: { id: account, type: 'text' }, password: { id: password, type: 'password' } } });
+    const markHere = (draft: MarkDraft, current?: LoginMark) => controller.changeLoginMark({ type: 'login-mark', url,
+      change: { action: 'replace', draft, key: current && markKey(current) } }, async () => {}) as Promise<LoginMark[]>;
+    try {
+      await controller.handle({ type: 'upsert', itemJson: JSON.stringify(record()) });
+      const [original] = await markHere(draft('historical-account', 'shared-password'));
+      await controller.handle({ type: 'webdav-create', input: dav.config, masterPassword: password });
+      const id = state.packAnchor!.pack!.base;
+      const [current] = await markHere(draft('shared-account', 'shared-password'), original);
+      await controller.handle({ type: 'webdav-sync' });
+      const otherDevice = profile();
+
+      const preview = await controller.handle({ type: 'webdav-history-preview', id, includeMarks: true }) as SyncRestorePreview;
+      const request = vi.spyOn(globalThis, 'fetch');
+      state.afterAnchorSave = () => { request.mockRejectedValueOnce(new Error('Fixture temporarily offline after restoring')); };
+      try {
+        await expect(controller.handle({ type: 'webdav-history-restore', id, stamp: preview.stamp, includeMarks: true,
+          destination: 'remote', proof })).resolves.toEqual({ kind: 'local-saved-pending' });
+      } finally { state.afterAnchorSave = undefined; request.mockRestore(); }
+      const restoringDevice = profile();
+
+      Object.assign(state, otherDevice);
+      controller = new VaultController();
+      await markHere(draft('shared-account', 'remote-password'), current);
+      await expect(controller.handle({ type: 'webdav-sync' })).resolves.toEqual({ kind: 'synced', pending: false });
+
+      Object.assign(state, restoringDevice);
+      controller = new VaultController();
+      await expect(controller.handle({ type: 'webdav-sync' })).resolves.toEqual({ kind: 'synced', pending: false });
+      await expect(controller.handle({ type: 'login-mark', url })).resolves.toMatchObject([{
+        id: original!.id, pending: true, enabled: false, fields: draft('historical-account', 'remote-password').fields,
+      }]);
+    } finally { await controller.lock(); await dav.close(); }
+  });
+
   it('round-trips device choices past the former 128-entry read limit', async () => {
     await unlocked();
     const session = state.session!;
@@ -590,6 +744,61 @@ describe('webpage password capture with the encrypted vault', () => {
 });
 
 describe('real WASM + background session integration', () => {
+  it('looks up a locked account after worker restart and erases its projection when switched off', async () => {
+    const controller = await unlocked();
+    const account = record('Locked account');
+    const url = new URL('https://example-bank.com/login');
+    account.note = 'Private test note';
+    account.data.totpUri = 'otpauth://totp/Fixture?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+    await controller.handle({ type: 'upsert', itemJson: JSON.stringify(account) });
+    const [{ id }] = await controller.handle({ type: 'list' }) as [ItemSummary];
+    await controller.handle({ type: 'lock' });
+    const restarted = new VaultController();
+    await expect(restarted.lockedFillCandidates(url, 'login')).resolves.toEqual([{
+      id, title: account.title, account: 'tester', requireReprompt: false, hasOtp: true,
+    }]);
+    const serialized = JSON.stringify(state.local.lockedAccountIndex);
+    for (const secret of [account.note, account.data.password, account.data.totpUri] as string[]) expect(serialized).not.toContain(secret);
+    await expect(restarted.handle({ type: 'set-locked-account-list', enabled: false })).resolves
+      .toMatchObject({ lockedAccountListEnabled: false });
+    expect(state.local).not.toHaveProperty('lockedAccountIndex');
+    await expect(restarted.lockedFillCandidates(url, 'login')).resolves.toBeNull();
+    await expect(restarted.shouldCopyAutofillOtp()).resolves.toBe(true);
+    await restarted.handle({ type: 'set-autofill-copy-otp', enabled: false });
+    await expect(new VaultController().shouldCopyAutofillOtp()).resolves.toBe(false);
+  });
+
+  it('binds the locked list to the active encrypted snapshot and sealed site preferences', async () => {
+    const controller = await unlocked();
+    const url = new URL('https://example-bank.com/login');
+    await controller.handle({ type: 'upsert', itemJson: JSON.stringify(record('Original account')) });
+    const [{ id }] = await controller.handle({ type: 'list' }) as [ItemSummary];
+    const firstProjection = structuredClone(state.local.lockedAccountIndex);
+    await controller.handle({ type: 'set-autofill-site', origin: url.origin, flags: { inlineDisabled: true } });
+    const blockedProjection = structuredClone(state.local.lockedAccountIndex);
+    await controller.handle({ type: 'lock' });
+    const restarted = new VaultController();
+    await expect(restarted.lockedFillCandidates(url, 'login')).rejects.toThrow('此网站已停用填充。');
+    // A worker can be stopped after persisting a site preference but before publishing the index.
+    state.local.lockedAccountIndex = firstProjection;
+    await expect(restarted.lockedFillCandidates(url, 'login')).resolves.toBeNull();
+    await restarted.handle({ type: 'unlock', password });
+    await restarted.handle({ type: 'set-autofill-site', origin: url.origin, flags: { inlineDisabled: false } });
+    const beforeTrash = structuredClone(state.local.lockedAccountIndex);
+    await restarted.handle({ type: 'trash', id, trashed: true });
+    const afterTrash = structuredClone(state.local.lockedAccountIndex);
+    await restarted.handle({ type: 'lock' });
+    await expect(new VaultController().lockedFillCandidates(url, 'login')).resolves.toEqual([]);
+    for (const stale of [beforeTrash, blockedProjection]) {
+      state.local.lockedAccountIndex = stale;
+      await expect(new VaultController().lockedFillCandidates(url, 'login')).resolves.toBeNull();
+    }
+    state.files = undefined;
+    state.local.lockedAccountIndex = afterTrash;
+    await expect(new VaultController().lockedFillCandidates(url, 'login')).resolves.toBeNull();
+    expect(state.local).not.toHaveProperty('lockedAccountIndex');
+  });
+
   it.each(['note', 'HOTP'])('keeps a stale edit from overwriting synced %s at the same revision (#41)', async (remoteField) => {
     const controller = await unlocked();
     const initial = record('Base');
@@ -1854,6 +2063,26 @@ describe('real WASM + background session integration', () => {
     const item = await controller.handle({ type: 'get', id: summary!.id, proof }) as VaultItem;
     await expect(controller.handle({ type: 'upsert', itemJson: JSON.stringify({ ...item, requireReprompt: false }) })).rejects.toThrow('再次验证');
     expect(item.title).toBe('Protected');
+  });
+  it('authenticates a protected entry with the local system credential and requires master proof for export', async () => {
+    const controller = await unlocked();
+    const output = Array(32).fill(0x71);
+    const systemProof = () => ({ method: 'prf' as const, output: [...output] });
+    await controller.handle({ type: 'register-prf', credentialId: [1, 2, 3], salt: Array(32).fill(0x28), output, proof });
+    await controller.handle({ type: 'upsert', itemJson: JSON.stringify(record('System verified entry', true)) });
+    const [summary] = await controller.handle({ type: 'list' }) as ItemSummary[];
+    const id = summary!.id;
+    await expect(controller.handle({ type: 'get', id, proof: { method: 'prf', output: Array(32).fill(0x42) } }))
+      .rejects.toThrow('系统验证失败');
+    await expect(controller.handle({ type: 'get', id, proof: systemProof() }))
+      .resolves.toMatchObject({ title: 'System verified entry', data: { password: 'Unique-Secret-Pass#719' } });
+    await expect(controller.handle({
+      type: 'autofill-read', id, url: 'https://example-bank.com', kind: 'login', groups: [], proof: systemProof(),
+    })).resolves.toMatchObject({ values: { password: 'Unique-Secret-Pass#719' } });
+    await expect(controller.handle({ type: 'export', password: 'Backup-Password#Saved',
+      proof: systemProof() as unknown as typeof proof })).rejects.toThrow('再次验证主密码');
+    await controller.lock();
+    await expect(controller.handle({ type: 'get', id, proof: systemProof() })).rejects.toThrow('先解锁');
   });
   it('persists ciphertext only and serializes concurrent edits without dropping either record', async () => {
     const controller = await unlocked();

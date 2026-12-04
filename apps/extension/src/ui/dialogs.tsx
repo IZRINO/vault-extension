@@ -1,7 +1,9 @@
-import { createContext, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { BackupImportProof, Proof } from '../vault-messages';
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fingerprint } from 'lucide-react';
+import { clearItemProof, type BackupImportProof, type ItemProof, type Proof, type VaultStatus } from '../vault-messages';
+import { readPrf } from '../webauthn';
 import { Cancelled } from './lib';
-import { SecretField, SelectField } from './components';
+import { ErrorBanner, Ico, SecretField, SelectField } from './components';
 
 export interface ConfirmOptions {
   title: string;
@@ -14,12 +16,14 @@ export interface ConfirmOptions {
 export interface DialogApi {
   /** 请用户再输入一次主密码或 PIN；用户取消时以 Cancelled 拒绝。 */
   proof(options?: { masterOnly?: boolean }): Promise<Proof>;
+  itemProof<T>(action: (proof: ItemProof) => Promise<T>): Promise<T>;
   backupImportProof(allowRecovery: boolean): Promise<BackupImportProof>;
   confirm(options: ConfirmOptions): Promise<boolean>;
 }
 
 type Pending =
   | { kind: 'proof'; masterOnly?: boolean; resolve(proof: Proof): void; reject(error: Error): void }
+  | { kind: 'item-proof'; resolve(proof: ItemProof): void; reject(error: Error): void }
   | { kind: 'backup-import'; allowRecovery: boolean; resolve(proof: BackupImportProof): void; reject(error: Error): void }
   | { kind: 'confirm'; options: ConfirmOptions; resolve(value: boolean): void };
 
@@ -37,38 +41,67 @@ function settle(pending: Pending | undefined, reason: string) {
   else pending.reject(new Cancelled(reason));
 }
 
-export function DialogHost({ pinEnabled, children }: { pinEnabled: boolean; children: ReactNode }) {
-  const [pending, setPending] = useState<Pending>();
+export function DialogHost({ status, refresh, children }: {
+  status: Pick<VaultStatus, 'pinEnabled' | 'prf' | 'remoteKeyUpdate'>; refresh(): Promise<void>; children: ReactNode;
+}) {
+  const [interaction, setInteraction] = useState<{ pending: Pending; revision: number }>();
   const current = useRef<Pending | undefined>(undefined);
+  const revision = useRef(0);
   const api = useMemo<DialogApi>(() => {
     const show = (next: Pending) => {
       settle(current.current, '已取消验证。');
       current.current = next;
-      setPending(next);
+      setInteraction({ pending: next, revision: ++revision.current });
     };
     return {
       proof: options => new Promise<Proof>((resolve, reject) => show({ kind: 'proof', masterOnly: options?.masterOnly, resolve, reject })),
+      itemProof: async action => {
+        const proof = await new Promise<ItemProof>((resolve, reject) => show({ kind: 'item-proof', resolve, reject }));
+        try { return await action(proof); }
+        catch (error) {
+          if (proof.method === 'pin') await refresh().catch(() => undefined);
+          throw error;
+        } finally { clearItemProof(proof); }
+      },
       backupImportProof: allowRecovery => new Promise<BackupImportProof>((resolve, reject) => show({ kind: 'backup-import', allowRecovery, resolve, reject })),
       confirm: options => new Promise<boolean>(resolve => show({ kind: 'confirm', options, resolve })),
     };
-  }, []);
+  }, [refresh]);
   useEffect(() => () => {
     settle(current.current, '密码库已关闭。');
     current.current = undefined;
   }, []);
-  const finish = () => {
+  const finish = (expected: Pending) => {
+    if (current.current !== expected) return false;
     current.current = undefined;
-    setPending(undefined);
+    setInteraction(undefined);
+    return true;
   };
+  const cancel = (expected: Exclude<Pending, { kind: 'confirm' }>) => {
+    if (finish(expected)) expected.reject(new Cancelled('已取消验证。'));
+  };
+  const pin = status.pinEnabled && !status.remoteKeyUpdate ? 'pin' : undefined;
+  const prf = status.remoteKeyUpdate ? undefined : status.prf;
+  const pending = interaction?.pending;
+  const dialogKey = interaction?.revision;
   return <DialogContext.Provider value={api}>
     {children}
-    {pending?.kind === 'proof' && <ProofDialog<'pin'> alternate={pinEnabled && !pending.masterOnly ? 'pin' : undefined}
-      onSubmit={proof => { finish(); pending.resolve(proof); }}
-      onCancel={() => { finish(); pending.reject(new Cancelled('已取消验证。')); }} />}
-    {pending?.kind === 'backup-import' && <ProofDialog<'recovery'> alternate={pending.allowRecovery ? 'recovery' : undefined}
-      onSubmit={proof => { finish(); pending.resolve(proof); }}
-      onCancel={() => { finish(); pending.reject(new Cancelled('已取消验证。')); }} />}
-    {pending?.kind === 'confirm' && <ConfirmDialog options={pending.options} onResult={value => { finish(); pending.resolve(value); }} />}
+    {pending?.kind === 'proof' && <ProofDialog<'pin'> key={dialogKey} alternate={pending.masterOnly ? undefined : pin}
+      onSubmit={proof => { if (finish(pending)) pending.resolve(proof); }}
+      onCancel={() => cancel(pending)} />}
+    {pending?.kind === 'item-proof' && <ProofDialog<'pin'> key={dialogKey} alternate={pin} system={prf && {
+      credentials: prf,
+      accept: output => {
+        if (finish(pending)) pending.resolve({ method: 'prf', output });
+        else output.fill(0);
+      },
+    }}
+      onSubmit={proof => { if (finish(pending)) pending.resolve(proof); }}
+      onCancel={() => cancel(pending)} />}
+    {pending?.kind === 'backup-import' && <ProofDialog<'recovery'> key={dialogKey} alternate={pending.allowRecovery ? 'recovery' : undefined}
+      onSubmit={proof => { if (finish(pending)) pending.resolve(proof); }}
+      onCancel={() => cancel(pending)} />}
+    {pending?.kind === 'confirm' && <ConfirmDialog key={dialogKey} options={pending.options} onResult={value => { if (finish(pending)) pending.resolve(value); }} />}
   </DialogContext.Provider>;
 }
 
@@ -90,27 +123,67 @@ function Modal({ titleId, onCancel, children }: { titleId: string; onCancel(): v
   </dialog>;
 }
 
-function ProofDialog<Alternate extends 'pin' | 'recovery'>({ alternate, onSubmit, onCancel }: {
+function ProofDialog<Alternate extends 'pin' | 'recovery'>({ alternate, system, onSubmit, onCancel }: {
   alternate?: Alternate; onSubmit(proof: { method: 'master' | Alternate; secret: string }): void; onCancel(): void;
+  system?: { credentials: NonNullable<VaultStatus['prf']>; accept(output: number[]): void };
 }) {
   const titleId = useId();
-  const [method, setMethod] = useState<'master' | Alternate>(alternate === 'pin' ? alternate : 'master');
+  const [selected, setSelected] = useState<'master' | Alternate>();
   const [secret, setSecret] = useState('');
+  const [systemError, setSystemError] = useState('');
+  const [authenticating, setAuthenticating] = useState(false);
+  const form = useRef<HTMLFormElement>(null);
+  const systemRequest = useRef<AbortController | null>(null);
+  const defaultMethod = alternate === 'pin' ? alternate : 'master';
+  const method = selected === 'master' || selected === alternate ? selected ?? defaultMethod : defaultMethod;
   const label = alternate === 'pin' ? '本机 PIN' : '目标库应急恢复码';
+  useLayoutEffect(() => {
+    setSecret('');
+  }, [method]);
+  useLayoutEffect(() => {
+    if (!authenticating) form.current?.querySelector<HTMLElement>('[data-autofocus]')?.focus();
+  }, [method, authenticating]);
+  useEffect(() => () => systemRequest.current?.abort(), []);
+
+  async function verifyWithSystem() {
+    if (!system || systemRequest.current) return;
+    const attempt = new AbortController();
+    systemRequest.current = attempt;
+    setAuthenticating(true); setSystemError('');
+    try {
+      const { credentialId, salt } = system.credentials;
+      const output = await readPrf(credentialId, salt, attempt.signal);
+      if (attempt.signal.aborted) output.fill(0);
+      else system.accept(output);
+    } catch {
+      if (!attempt.signal.aborted) setSystemError('系统验证未完成。可以改用本机 PIN 或主密码。');
+    } finally {
+      if (!attempt.signal.aborted) { systemRequest.current = null; setAuthenticating(false); }
+    }
+  }
+
   return <Modal titleId={titleId} onCancel={onCancel}>
-    <form className="dialog-body" onSubmit={event => { event.preventDefault(); onSubmit({ method, secret }); }}>
+    <form className="dialog-body" ref={form} onSubmit={event => {
+      event.preventDefault();
+      if (!systemRequest.current) onSubmit({ method, secret });
+    }}>
       <h2 id={titleId}>再次验证身份</h2>
-      <p>{alternate === 'pin' ? '这一步需要确认是你本人。请输入本机 PIN，或改用主密码。'
-        : alternate === 'recovery' ? '请用目标库的主密码或应急恢复码验证。备份文件密码单独填写。' : '这一步需要确认是你本人。请输入主密码。'}</p>
-      {alternate && <SelectField label="验证方式" value={method} onChange={value => { setMethod(value === alternate ? alternate : 'master'); setSecret(''); }}>
+      {alternate === 'recovery' && <p>备份文件密码单独填写。</p>}
+      {alternate && <SelectField label="验证方式" value={method} disabled={authenticating} onChange={value => {
+        setSelected(value === alternate ? alternate : 'master'); setSystemError('');
+      }}>
         <option value={alternate}>{label}</option>
         <option value="master">主密码</option>
       </SelectField>}
       <SecretField key={method} label={method === 'master' ? '主密码' : label} value={secret} onChange={setSecret} required autoComplete="off"
-        inputMode={method === 'pin' ? 'numeric' : undefined} data-autofocus />
+        inputMode={method === 'pin' ? 'numeric' : undefined} disabled={authenticating} data-autofocus />
+      {systemError && <ErrorBanner text={systemError} />}
+      {system && <button type="button" className="btn btn-wide" disabled={authenticating} onClick={() => void verifyWithSystem()}>
+        <Ico of={Fingerprint} />{authenticating ? '等待系统验证…' : '系统解锁'}
+      </button>}
       <div className="dialog-actions">
         <button type="button" className="btn" onClick={onCancel}>取消</button>
-        <button className="btn btn-primary">验证</button>
+        <button className="btn btn-primary" disabled={authenticating}>验证</button>
       </div>
     </form>
   </Modal>;

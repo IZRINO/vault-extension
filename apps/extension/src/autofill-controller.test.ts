@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AutofillController } from './autofill-controller';
 import type { AutofillSettings } from './autofill-settings';
-import type { ContinuedLogin, FillPayload } from './autofill-messages';
+import type { ContinuedLogin, FillPayload, InlineAction } from './autofill-messages';
 import type { VaultController } from './vault-controller';
 
 const extensionId = 'fixture-extension';
@@ -17,6 +17,8 @@ let tabWait: Promise<void> | undefined;
 let handle: ReturnType<typeof vi.fn<(message: { type: string }) => Promise<unknown>>>;
 let sendMessage: ReturnType<typeof vi.fn>;
 let deliverStagedPassword: ReturnType<typeof vi.fn>;
+let lockedFillCandidates: ReturnType<typeof vi.fn>;
+let unlockFromInline: ReturnType<typeof vi.fn>;
 const keyEpoch = 2;
 const unlockedStatus = { unlocked: true, configured: true, vaultId: 'fixture-vault', keyEpoch, pinEnabled: false,
   autoLockMinutes: 15, changesSinceBackup: 0 };
@@ -50,7 +52,22 @@ beforeEach(() => {
     await confirm();
     await deliver('fixture-secret');
   });
-  controller = new AutofillController({ handle, deliverStagedPassword, get lockedForContinuation() { return initializedLocked; },
+  lockedFillCandidates = vi.fn(async () => [firstCandidate]);
+  unlockFromInline = vi.fn(async (_credential, _identity, confirm) => {
+    await confirm();
+    unlocked = true;
+    return unlockedStatus;
+  });
+  controller = new AutofillController({ handle, deliverStagedPassword, lockedFillCandidates, unlockFromInline,
+    shouldCopyAutofillOtp: async () => true,
+    async deliverInlineFill(request: { type: string }, _identity: unknown, confirm: () => Promise<void>,
+      deliver: (payload: FillPayload) => Promise<void>) {
+      await confirm();
+      const payload = await handle(request) as FillPayload;
+      await confirm();
+      return deliver(payload);
+    },
+    get lockedForContinuation() { return initializedLocked; },
     async deliverContinuedLogin(request: ContinuedLogin, confirm: () => Promise<void>,
     deliver: (payload: FillPayload) => Promise<void>) {
     await confirm();
@@ -60,7 +77,7 @@ beforeEach(() => {
   } } as unknown as VaultController);
 });
 
-async function openStagedForm(options: { crossOrigin?: boolean; reprompt?: boolean; ready?: boolean; selected?: boolean } = {}) {
+async function openStagedForm(options: { crossOrigin?: boolean; reprompt?: boolean; ready?: boolean; selected?: boolean; staged?: boolean } = {}) {
   const tab = { id: 1, url: options.crossOrigin ? top : url, active: true, windowId: 5 };
   const original = { ...source, frameId: options.crossOrigin ? 3 : 0, tab };
   Object.assign(browser.tabs, { get: async () => ({ ...tab }) });
@@ -73,7 +90,7 @@ async function openStagedForm(options: { crossOrigin?: boolean; reprompt?: boole
   });
   sendMessage.mockImplementation(async (_tab, message, target) => {
     expect(target.documentId).toBe(original.documentId);
-    if (message.type === 'probe') return { ready: true, url, fields: [], staged: true };
+    if (message.type === 'probe') return { ready: true, url, fields: [], staged: options.staged !== false };
     if (message.type === 'stage-account') {
       expect(deliverStagedPassword).not.toHaveBeenCalled();
       if (options.selected === false) controller.selected(2, 5);
@@ -90,16 +107,17 @@ describe('same-form staged login authorization', () => {
   it('only reads the username until the explicitly authorized document proves the password field is ready', async () => {
     const { inline, select } = await openStagedForm();
     await expect(controller.handle({ type: 'menu', token: select.token }, inline)).resolves.toMatchObject({ staged: true });
-    await controller.handle({ ...select, continueLogin: true }, inline);
+    await controller.handle(select, inline);
     expect(handle.mock.calls.filter(([message]) => message.type === 'autofill-read').map(([message]) => message))
       .toEqual([expect.objectContaining({ kind: 'username' })]);
     expect(deliverStagedPassword).toHaveBeenCalledTimes(1);
     expect(sendMessage.mock.calls.filter(([, message]) => message.type === 'stage-fill')).toHaveLength(1);
-    await expect(controller.handle({ ...select, continueLogin: true }, inline)).rejects.toThrow('已失效');
+    expect(handle).toHaveBeenCalledWith(expect.objectContaining({ type: 'autofill-copy-otp', id: firstCandidate.id }));
+    await expect(controller.handle(select, inline)).rejects.toThrow('已失效');
   });
 
-  it('leaves the ordinary username-only action unchanged', async () => {
-    const { inline, select } = await openStagedForm();
+  it('fills just the username when the original form cannot be staged', async () => {
+    const { inline, select } = await openStagedForm({ staged: false });
     await controller.handle(select, inline);
     expect(handle).toHaveBeenCalledWith(expect.objectContaining({ type: 'autofill-read', kind: 'username' }));
     expect(deliverStagedPassword).not.toHaveBeenCalled();
@@ -109,14 +127,25 @@ describe('same-form staged login authorization', () => {
   it('keeps a staged authorization when a change leaves the current page mark policy unchanged', async () => {
     const { inline, select } = await openStagedForm();
     controller.loginMarksChanged();
-    await controller.handle({ ...select, continueLogin: true }, inline);
+    await controller.handle(select, inline);
     expect(deliverStagedPassword).toHaveBeenCalledOnce();
   });
 
-  it.each([{ ready: false }, { selected: false }, { crossOrigin: true }, { reprompt: true }])(
+  it('requires explicit risk confirmation before staging in the original cross-origin iframe', async () => {
+    const { inline, select } = await openStagedForm({ crossOrigin: true });
+    await expect(controller.handle({ ...select, confirmCrossOrigin: false }, inline)).rejects.toThrow('请确认网页来源风险');
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(deliverStagedPassword).not.toHaveBeenCalled();
+    await expect(controller.handle({ type: 'menu', token: select.token }, inline)).resolves.toMatchObject({ crossOrigin: true, staged: true });
+    await controller.handle(select, inline);
+    expect(deliverStagedPassword).toHaveBeenCalledOnce();
+    expect(sendMessage).toHaveBeenCalledWith(1, expect.objectContaining({ type: 'stage-fill' }), { documentId: 'document-a' });
+  });
+
+  it.each([{ ready: false }, { selected: false }, { reprompt: true }, { crossOrigin: true, selected: false }])(
     'does not release passwords without a valid same-form authorization (%j)', async options => {
       const { inline, select } = await openStagedForm(options);
-      await controller.handle({ ...select, continueLogin: true }, inline).catch(() => undefined);
+      await controller.handle(select, inline).catch(() => undefined);
       expect(deliverStagedPassword).not.toHaveBeenCalled();
       expect(sendMessage.mock.calls.filter(([, message]) => message.type === 'stage-fill')).toHaveLength(0);
     });
@@ -139,20 +168,82 @@ async function requestLocked(options: { crossOrigin?: boolean; candidates?: type
   handle.mockImplementation(async message => {
     if (message.type === 'status') return { ...unlockedStatus, unlocked };
     if (message.type === 'autofill-settings') return settings;
-    if (!unlocked) throw new Error('请先解锁密码库。');
     if (message.type === 'login-mark-policy') return { enabled: [], blocked: [] };
+    if (!unlocked) throw new Error('请先解锁密码库。');
     if (message.type === 'autofill-candidates') return options.candidates ?? [firstCandidate];
     if (message.type === 'autofill-read') return { values: { password: 'fixture-secret' } };
   });
   sendMessage.mockImplementation(async (_tab, message, target) => {
     expect(target.documentId).toBe(original.documentId);
-    if (message.type === 'locked-probe' || message.type === 'probe') return { ready: true, url, fields: [] };
+    if (message.type === 'locked-probe' || message.type === 'probe' || message.type === 'inline-refresh') return { ready: true, url, fields: [] };
     return { ready: true, filled: true };
   });
   const reply = await controller.handle({ type: 'begin', kind: 'login' }, original) as { unlockToken: string; panelOpened?: boolean };
   await controller.handle({ type: 'locked-ready', token: reply.unlockToken }, original);
   return { token: reply.unlockToken, panelOpened: reply.panelOpened, original, nativeOpen, topUrl, tab };
 }
+
+describe('inline locked account menu', () => {
+  it('lists matches inside the bound extension frame before authentication without opening the sidebar', async () => {
+    const { original, nativeOpen } = await requestLocked({ initialized: true });
+    nativeOpen.mockClear();
+    const opening = await controller.handle({ type: 'begin', kind: 'login', inline: true }, original) as { token: string };
+    expect(opening.token).toEqual(expect.any(String));
+    expect(nativeOpen).not.toHaveBeenCalled();
+    await expect(controller.handle({ type: 'menu', token: opening.token }, original)).rejects.toThrow('失效');
+    await expect(controller.handle({ type: 'menu', token: opening.token }, { ...menu, tab: original.tab }))
+      .resolves.toMatchObject({ locked: true, candidates: [firstCandidate] });
+    expect(handle).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'autofill-read' }));
+    controller.clear();
+  });
+
+  function connect(token: string, sender: typeof menu) {
+    let listener: ((message: unknown) => void) | undefined;
+    const accepted = Promise.withResolvers<boolean>();
+    let sequence = 0;
+    const waiting = new Map<number, (reply: unknown) => void>();
+    const port = {
+      sender,
+      disconnect: () => accepted.resolve(false),
+      onDisconnect: { addListener: vi.fn() },
+      onMessage: { addListener: (callback: (message: unknown) => void) => { listener = callback; } },
+      postMessage: (response: { type?: string; request: number }) => {
+        if (response.type === 'connected') accepted.resolve(true);
+        else waiting.get(response.request)?.(response);
+      },
+    };
+    controller.connectInline(token, port as unknown as Parameters<typeof controller.connectInline>[1], Promise.resolve());
+    return {
+      accepted: accepted.promise,
+      request: (action: InlineAction) => new Promise(resolve => {
+        waiting.set(++sequence, resolve);
+        listener?.({ request: sequence, ...action });
+      }),
+    };
+  }
+
+  it('binds the unlock to a selected account and the exact extension document', async () => {
+    const other = { ...firstCandidate, id: 'credential-b', account: 'another-fixture' };
+    const { original } = await requestLocked({ candidates: [firstCandidate, other] });
+    lockedFillCandidates.mockResolvedValue([firstCandidate, other]);
+    const { token } = await controller.handle({ type: 'begin', kind: 'login', inline: true }, original) as { token: string };
+    expect(await connect(token, { ...menu, origin: original.origin, tab: original.tab }).accepted).toBe(false);
+    const bound = connect(token, { ...menu, tab: original.tab });
+    expect(await bound.accepted).toBe(true);
+    expect(await connect(token, { ...menu, documentId: 'different-frame', tab: original.tab }).accepted).toBe(false);
+    await expect(bound.request({ type: 'unlock', proof: { method: 'pin', secret: '000000' } }))
+      .resolves.toMatchObject({ ok: false, error: expect.stringContaining('选择') });
+    expect(unlockFromInline).not.toHaveBeenCalled();
+    await expect(bound.request({ type: 'select', id: other.id, confirmCrossOrigin: true })).resolves.toMatchObject({ ok: true });
+    expect(handle).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'autofill-read' }));
+    await expect(bound.request({ type: 'unlock', proof: { method: 'pin', secret: '000000' } })).resolves.toMatchObject({ ok: true });
+    expect(handle).toHaveBeenCalledWith(expect.objectContaining({ type: 'autofill-read', id: other.id }));
+    expect(sendMessage.mock.calls.filter(([, message]) => message.type === 'fill')).toHaveLength(1);
+    await expect(bound.request({ type: 'unlock', proof: { method: 'pin', secret: '000000' } })).resolves.toMatchObject({ ok: false });
+    expect(unlockFromInline).toHaveBeenCalledOnce();
+    controller.clear();
+  });
+});
 
 describe('autofill authorization', () => {
   it('lets the original document request the native panel after a cold worker confirms the lock', async () => {
@@ -368,7 +459,7 @@ describe('autofill authorization', () => {
     controller.siteChanged('https://*.example.com', { inlineDisabled: true });
     await expect(controller.handle({ type: 'fill', token, id: 'credential-a', confirmCrossOrigin: false }, menu)).rejects.toThrow('来源风险');
     await controller.handle({ type: 'fill', token, id: 'credential-a', confirmCrossOrigin: true }, menu);
-    expect(sendMessage).toHaveBeenCalledTimes(2);
+    expect(sendMessage.mock.calls.filter(([, message]) => message.type === 'fill')).toHaveLength(1);
   });
 
   it('rejects source spoofing and returns only an opaque grant to a real content document', async () => {
@@ -391,8 +482,17 @@ describe('autofill authorization', () => {
     await expect(controller.handle({ type: 'fill', token, id: 'credential-a', confirmCrossOrigin: false }, menu)).rejects.toThrow('来源风险');
     expect(sendMessage).not.toHaveBeenCalled();
     await controller.handle({ type: 'fill', token, id: 'credential-a', confirmCrossOrigin: true }, menu);
-    expect(sendMessage.mock.calls[1]?.[1]).toMatchObject({ target: 'vault-fill', type: 'fill', url, token });
+    expect(sendMessage.mock.calls.find(([, message]) => message.type === 'fill')?.[1])
+      .toMatchObject({ target: 'vault-fill', type: 'fill', url, token });
     await expect(controller.handle({ type: 'fill', token, id: 'credential-a', confirmCrossOrigin: true }, menu)).rejects.toThrow('失效');
+  });
+
+  it.each([false, true])('ties automatic time-code copying to a written password (%s)', async passwordFilled => {
+    sendMessage.mockImplementation(async (_tab, message) => message.type === 'probe'
+      ? { ready: true, url } : { filled: true, passwordFilled });
+    const { token } = await controller.handle({ type: 'begin', kind: 'login' }, source) as { token: string };
+    await controller.handle({ type: 'fill', token, id: firstCandidate.id, confirmCrossOrigin: true }, menu);
+    expect(handle.mock.calls.filter(([message]) => message.type === 'autofill-copy-otp')).toHaveLength(passwordFilled ? 1 : 0);
   });
   it('rejects navigation, expired and lock-cleared capabilities before secret access', async () => {
     let result = await controller.handle({ type: 'begin', kind: 'login' }, source) as { token: string };

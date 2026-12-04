@@ -429,6 +429,9 @@ async function joinVault(device, input) {
 
 async function onboardingConnection(device, input, kind, feedback, expectedHttp) {
   const { view: page, client } = device;
+  const connect = button(page, '连接已有网盘');
+  await expect(connect.or(page.getByLabel('服务商'))).toBeVisible();
+  if (await connect.isVisible()) await activate(page, connect);
   await page.getByLabel('服务商').selectOption('custom');
   for (const [label, value] of [['WebDAV 根地址', input.base], ['同步目录名', input.folder],
     ['网盘账号', input.username], ['应用专用密码', input.password]]) {
@@ -474,8 +477,13 @@ async function verifyWriteCases(dav, device, markers) {
     try {
       const submit = button(page, '验证并启用网盘写入');
       await activate(page, submit);
-      if (message) await expect(alert(page, message)).toBeVisible({ timeout: 20000 });
-      else await expect(page.getByRole('heading', { name: '验证网盘写入', exact: true })).toHaveCount(0, { timeout: 20000 });
+      if (message) {
+        const feedback = alert(page, message);
+        await expect(feedback).toBeVisible({ timeout: 20000 });
+        // The final connection status refresh moves focus to the diagnostic.
+        // Wait for that handoff before navigating its controls with Tab and Enter.
+        await expect(feedback.locator('xpath=..')).toBeFocused({ timeout: 20000 });
+      } else await expect(page.getByRole('heading', { name: '验证网盘写入', exact: true })).toHaveCount(0, { timeout: 20000 });
       const { text, diagnostic } = await reportText(page);
       assertSafeReport(text, diagnostic, message ? name : undefined, method, http, markers);
       const step = diagnostic.steps.find(step => step.method === method && step.status === http &&

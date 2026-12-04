@@ -394,8 +394,8 @@ async function compatibilityCase(browser, release, candidate) {
       assert.deepEqual(marks[0].form, createdMark.form);
       assert.equal(marks[0].id, createdMark.id);
       assert.equal(marks[0].revision, createdMark.revision);
-      assert.equal(marks[0].pending, true);
-      assert.equal(marks[0].enabled, false);
+      assert.equal(marks[0].pending, undefined);
+      assert.equal(marks[0].enabled, true);
     });
     assert.equal(record(dav, vaultRoot + 'pack-root.txt').wireSha256, oldRoot.wireSha256);
     for (const { bytes } of dav.objects.values()) {
@@ -411,7 +411,7 @@ async function compatibilityCase(browser, release, candidate) {
       seenVersion: { id: markedId, requiredCapability: capability, recordSha256: marked.wireSha256, bytes: seen.downloadBytes },
       oldClientRequests: classifications(legacyRound), oldClientWrites: writeAttempts.length,
       mergedVersion: after.base, upgradedRequests: classifications(upgradeRound),
-      earlierVersionAndRulesPreserved: true, localRevisionRetained: true, receivingDeviceStillRequiresAdoption: true };
+      earlierVersionAndRulesPreserved: true, localRevisionRetained: true, receivingDeviceAppliedAuthenticatedMark: true };
   } finally {
     await Promise.allSettled([...resources.contexts].map(context => context.close()));
     await Promise.all([dav?.close(), site?.close(), ...[...resources.profiles].map(async directory =>

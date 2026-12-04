@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ArrowLeft, ChevronRight, ExternalLink, Eye, EyeOff, MoreHorizontal, Pencil, ShieldCheck, Trash2, TriangleAlert } from 'lucide-react';
-import { request, type ItemDetailData } from '../vault-messages';
+import { request, type ItemDetailData, type ItemProof } from '../vault-messages';
 import { CopyButton, Ico, MenuButton } from './components';
 import { useDialogs } from './dialogs';
 import { developerFieldVisible, expiryLabel, fieldSets, formatDateTime, formatExpiryDate, kinds, openableUrl, plateText, subtypeNames, text } from './lib';
@@ -39,11 +39,9 @@ export default function ItemDetail({ item, back, edit, setTrashed, remove, otpUs
     void browser.permissions.request({ origins: ['https://api.pwnedpasswords.com/*'] }).then(granted => {
       if (!granted) { setOnlineNotice('没有授权联网，本次未查询。'); return; }
       return ops.work(async () => {
-        const proof = item.requireReprompt ? await dialogs.proof() : undefined;
-        try {
-          const count = await request<number>({ type: 'hibp', id: item.id, confirmOnline: onlineConfirmed, proof });
-          setOnlineNotice(count ? `这个密码出现在泄露数据中 ${count} 次，请尽快更换。` : '本次查询未发现泄露记录，仍建议每个网站使用不同密码。');
-        } finally { if (proof) proof.secret = ''; }
+        const lookup = (proof?: ItemProof) => request<number>({ type: 'hibp', id: item.id, confirmOnline: onlineConfirmed, proof });
+        const count = await (item.requireReprompt ? dialogs.itemProof(lookup) : lookup());
+        setOnlineNotice(count ? `这个密码出现在泄露数据中 ${count} 次，请尽快更换。` : '本次查询未发现泄露记录，仍建议每个网站使用不同密码。');
       });
     }).catch(ops.fail);
   }

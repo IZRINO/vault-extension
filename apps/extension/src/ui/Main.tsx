@@ -2,7 +2,7 @@ import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useL
 import { Check, ChevronDown, Cloud, Dices, LayoutGrid, Plus, Search, Settings as SettingsIcon, ShieldCheck, X, type LucideIcon } from 'lucide-react';
 import type { DavIndicator } from '../sync/connection';
 import type { SyncResult } from '../sync/run';
-import { request, type ItemDetailData, type ItemSummary, type VaultItem, type VaultStatus } from '../vault-messages';
+import { request, type ItemDetailData, type ItemProof, type ItemSummary, type VaultItem, type VaultStatus } from '../vault-messages';
 import { ErrorBanner, Ico, MenuButton, type MenuEntry } from './components';
 import { DialogHost, useDialogs } from './dialogs';
 import { Cancelled, errorText, newItem, text } from './lib';
@@ -47,7 +47,7 @@ const COPIED = '已复制，将在约 30 秒后检查并清理。';
 
 interface WorkspaceProps { status: VaultStatus; refresh(): Promise<void>; initialItems?: ItemSummary[]; startBackupImport?: boolean }
 export default function Main(props: WorkspaceProps) {
-  return <DialogHost pinEnabled={props.status.pinEnabled}><Workspace {...props} /></DialogHost>;
+  return <DialogHost status={props.status} refresh={props.refresh}><Workspace {...props} /></DialogHost>;
 }
 
 function Workspace({ status, refresh, initialItems, startBackupImport }: WorkspaceProps) {
@@ -193,9 +193,8 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
     await reload();
   });
   async function fetchItem<T extends VaultItem>(summary: Pick<ItemSummary, 'id' | 'requireReprompt'>, type: 'get' | 'get-edit' = 'get') {
-    const verified = summary.requireReprompt ? await dialogs.proof() : undefined;
-    try { return await request<T>({ type, id: summary.id, proof: verified }); }
-    finally { if (verified) verified.secret = ''; }
+    const read = (proof?: ItemProof) => request<T>({ type, id: summary.id, proof });
+    return summary.requireReprompt ? dialogs.itemProof(read) : read();
   }
   const open = (summary: ItemSummary) => work(async () => {
     const full = await fetchItem<ItemDetailData>(summary);
@@ -224,14 +223,15 @@ function Workspace({ status, refresh, initialItems, startBackupImport }: Workspa
   const loadLatestEdit = async (id: string) => fetchItem<VaultItem>(await currentEditSummary(id), 'get-edit');
   const save = async (item: VaultItem) => {
     const existing = item.id ? await currentEditSummary(item.id) : undefined;
-    const verified = existing?.requireReprompt ? await dialogs.proof() : undefined;
-    try {
-      await request({ type: 'upsert', itemJson: JSON.stringify({ ...item, tags: item.tags.map(tag => tag.trim()).filter(Boolean) }), proof: verified });
-      dirty.current = false;
-      if (mounted.current) setScreen({ name: 'list' });
-      await reload();
-      if (mounted.current) setNotice('凭证已保存。');
-    } finally { if (verified) verified.secret = ''; }
+    const write = (proof?: ItemProof) => request({
+      type: 'upsert', proof, itemJson: JSON.stringify({ ...item, tags: item.tags.map(tag => tag.trim()).filter(Boolean) }),
+    });
+    if (existing?.requireReprompt) await dialogs.itemProof(write);
+    else await write();
+    dirty.current = false;
+    if (mounted.current) setScreen({ name: 'list' });
+    await reload();
+    if (mounted.current) setNotice('凭证已保存。');
   };
   const setTrashed = (item: Pick<ItemSummary, 'id'>, trashed: boolean) => work(async () => {
     await request({ type: 'trash', id: item.id, trashed });

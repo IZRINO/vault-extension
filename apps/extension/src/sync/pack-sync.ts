@@ -209,6 +209,8 @@ export function packGuard(session: SessionState, before: PackContent, after: Pac
   return derive<PackGuard>('sync:write-guard', [session.key, session.wrap, before.head, before.snap, after.head, after.snap, hadRecords]);
 }
 
+export type SyncedMarkSource = 'received' | 'merged';
+
 interface WholeSyncOptions {
   files: VaultFiles;
   session: SessionState;
@@ -219,14 +221,14 @@ interface WholeSyncOptions {
   verifyCurrentPackage?: boolean;
   device?: string;
   check(): void;
-  commit(anchor: RemoteAnchor, files: VaultFiles, verified?: SyncResult): Promise<void>;
+  commit(anchor: RemoteAnchor, files: VaultFiles, verified?: SyncResult, markSource?: SyncedMarkSource): Promise<void>;
   authorize(stamp: string): Promise<boolean>;
 }
 
 export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResult> {
   const { files, session, transport, material, check, writable } = options;
-  const commitVerified = async (anchor: RemoteAnchor, updated: VaultFiles, result: SyncResult) => {
-    await options.commit(anchor, updated, result);
+  const commitVerified = async (anchor: RemoteAnchor, updated: VaultFiles, result: SyncResult, markSource?: SyncedMarkSource) => {
+    await options.commit(anchor, updated, result, markSource);
     return result;
   };
   let anchor = options.anchor;
@@ -327,7 +329,7 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
     const view = await load(one);
     if (!view.count && anchor.hasRecords) return { kind: 'empty', pending: true };
     const next = applyPackView(confirmedPack(anchor, listing, one, view, wrap.head), view);
-    return commitVerified(next, applyPackFiles(files, view), settled(next, 'synced'));
+    return commitVerified(next, applyPackFiles(files, view), settled(next, 'synced'), view.loginMarksSupported ? 'received' : undefined);
   }
   const prior: PackContent = { head: anchor.appliedHead, snap: anchor.appliedSnap, rules: state.baseRules, conflicts: state.baseConflicts };
   if (base.keyEpoch !== files.keyEpoch) prior.head = new Uint8Array(await derive<number[]>('sync:rebase-wrap',
@@ -340,10 +342,12 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
     ? await mergePackViews(session, prior, local, prior, check, options.device) : previous;
   const view = await combinePacks(listing, tracked, base.id, listing.tips, load, session, check, options.device, state.integrated);
   if (loginMarksActive && view.loginMarksSupported !== true) throw capabilityMismatch();
+  const markSource = view.loginMarksSupported && listing.tips.some(tip => tip.id !== base.id && !state.integrated?.includes(tip.id))
+    ? 'merged' : undefined;
   if (!writable) {
     if (!view.count && anchor.hasRecords) return { kind: 'empty', pending: true };
     const next = applyPackView({ ...anchor, pack: { ...state, known: graph.versions, integrated: tipIds } }, view);
-    await options.commit(next, applyPackFiles(files, view));
+    await options.commit(next, applyPackFiles(files, view), undefined, markSource);
     return settled(next, 'read-only', true);
   }
   const guard = await packGuard(session, prior, view, anchor.hasRecords || files.everHadRecords === true);
@@ -363,7 +367,7 @@ export async function runWholeSync(options: WholeSyncOptions): Promise<SyncResul
   check();
   const ready = applyPackView({ ...anchor, pack: { ...state, known: graph.versions, dirty: false, outbox: { version, ciphertext } } }, view);
   const nextFiles = applyPackFiles(files, view);
-  await options.commit(ready, nextFiles);
+  await options.commit(ready, nextFiles, undefined, markSource);
   check();
   await transport.publish(material, version, ciphertext, { verifyExistingPackage: true });
   const verified = await transport.list(material, files.vaultId, [...graph.versions, version]);

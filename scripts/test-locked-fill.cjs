@@ -15,12 +15,15 @@ const executables = {
 const origin = 'https://login.vault-locked-fill.test';
 const master = 'Locked-Fill-Fixture-Master#2026';
 const pin = '160623';
-const title = 'Locked Fill Fixture';
-const password = 'Locked-Fill-Synthetic#4072';
+const accounts = [
+  { title: 'Locked Fill Personal', username: 'synthetic-personal', password: 'Locked-Fill-Synthetic#4072' },
+  { title: 'Locked Fill Work', username: 'synthetic-work', password: 'Locked-Fill-Synthetic#7619' },
+];
 const form = `<!doctype html><meta charset="utf-8"><title>Vault locked fill fixture</title>
   <style>body{font:16px system-ui;margin:28px}label{display:block;margin-bottom:14px}input{display:block;font:inherit;padding:8px;width:240px}</style>
   <form><label>用户名<input autocomplete="username" name="username"></label>
-    <label>密码<input autocomplete="current-password" name="password" type="password"></label></form>`;
+    <label>密码<input autocomplete="current-password" name="password" type="password"></label></form>
+  <button type="button" style="position:absolute;top:28px;right:28px">表单外</button>`;
 
 function evaluateNativeControls(cdp, targetId) {
   const session = cdp.send('Target.attachToTarget', { targetId, flatten: false });
@@ -89,11 +92,14 @@ async function testBrowser(browserName, buildSha256) {
     }, message);
     await request(extensionPage, { type: 'create', masterPassword: master });
     await request(extensionPage, { type: 'set-autolock', minutes: null });
-    await request(extensionPage, { type: 'create-pin', pin, proof: { method: 'master', secret: master } });
-    await request(extensionPage, { type: 'upsert', itemJson: JSON.stringify({
-      id: '', title, data: { kind: 'login', username: 'synthetic-user', password, uris: [{ uri: origin, matchRule: 'host' }] },
-      note: '', customFields: [], tags: [], pinned: false, requireReprompt: false, trashed: false,
-    }) });
+    const createPin = () => request(extensionPage, { type: 'create-pin', pin, proof: { method: 'master', secret: master } });
+    await createPin();
+    for (const { title, username, password } of accounts) {
+      await request(extensionPage, { type: 'upsert', itemJson: JSON.stringify({
+        id: '', title, data: { kind: 'login', username, password, uris: [{ uri: origin, matchRule: 'host' }] },
+        note: '', customFields: [], tags: [], pinned: false, requireReprompt: false, trashed: false,
+      }) });
+    }
     cdp = await context.browser().newBrowserCDPSession();
     const result = { browser: browserName, version: context.browser().version(), buildSha256 };
     const panelUrl = base + '/sidepanel.html';
@@ -106,7 +112,6 @@ async function testBrowser(browserName, buildSha256) {
     };
     const evaluate = (target, fn, ...args) => native(target).evaluate(fn, ...args);
     const nativePanel = () => extensionPage.evaluate(url => chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'], documentUrls: [url] }), panelUrl);
-    const text = (view, selector) => evaluate(view, selector => document.querySelector(selector)?.textContent ?? '', selector);
     const click = (view, label) => evaluate(view, label => {
       const button = [...document.querySelectorAll('button')].find(button => !button.disabled && button.textContent.trim() === label);
       if (!button) throw new Error(`Native unlock control unavailable: ${label}`);
@@ -122,37 +127,65 @@ async function testBrowser(browserName, buildSha256) {
     await monitorPage.goto('about:blank#vault-locked-fill-monitor');
     const page = await context.newPage();
     await page.route(`${origin}/**`, route => route.fulfill({ status: 200, contentType: 'text/html;charset=utf-8', body: form }));
-    await page.goto(origin + '/form', { waitUntil: 'domcontentloaded' });
-    assert(await page.evaluate(() => window.isSecureContext));
     const field = page.getByLabel('密码');
-    const trigger = async (onGesture = clickIcon => clickIcon()) => {
+    const account = page.getByLabel('用户名');
+    const status = () => request(extensionPage, { type: 'status' });
+    const menuFrame = () => page.frames().find(frame => frame.url() === base + '/inline-menu.html');
+    const hasMenu = () => Boolean(menuFrame());
+    const pinField = menu => menu.getByLabel('本机 PIN', { exact: true });
+    const masterField = menu => menu.getByLabel('主密码', { exact: true });
+    const choice = (menu, member) => menu.getByRole('button').filter({ hasText: member.title });
+    const visit = async pathname => {
       await page.bringToFront();
-      await field.click();
+      await page.goto(origin + pathname, { waitUntil: 'domcontentloaded' });
+      await page.evaluate(() => {
+        document.body.dataset.passwordWrites = '0';
+        document.body.dataset.submissions = '0';
+        document.querySelector('input[type=password]').addEventListener('input', () => {
+          document.body.dataset.passwordWrites = String(Number(document.body.dataset.passwordWrites) + 1);
+        });
+        document.querySelector('form').addEventListener('submit', event => {
+          event.preventDefault();
+          document.body.dataset.submissions = String(Number(document.body.dataset.submissions) + 1);
+        });
+      });
+    };
+    const lockAndVisit = async pathname => {
+      await request(extensionPage, { type: 'lock' });
+      await visit(pathname);
+    };
+    const readMenu = async () => {
+      await expect.poll(hasMenu).toBe(true);
+      return menuFrame();
+    };
+    const open = async (control = field) => {
+      await control.click();
+      return readMenu();
+    };
+    const reopen = async () => {
       const icon = page.locator('[data-vault-ui]');
-      await expect(icon).toHaveCount(1);
+      await expect(icon).toBeVisible();
+      assert.equal(hasMenu(), false);
       const box = await icon.boundingBox();
-      assert(box, 'The original document must have a visible Vault button');
-      await onGesture(() => page.mouse.click(box.x + box.width / 2, box.y + box.height / 2));
-      await expect(page.locator('[data-vault-unlock]')).toHaveCount(1);
+      assert(box);
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      return readMenu();
     };
-    const clickPageButton = async label => {
-      const session = await context.newCDPSession(page);
-      try {
-        // The page can see the notice host but the extension owns its closed shadow root.
-        const { nodes } = await session.send('Accessibility.getFullAXTree');
-        const buttons = nodes.filter(node => !node.ignored && node.role?.value === 'button' && node.name?.value === label);
-        assert.equal(buttons.length, 1, `Expected a single webpage button named ${label}`);
-        const { model: { border } } = await session.send('DOM.getBoxModel', { backendNodeId: buttons[0].backendDOMNodeId });
-        await page.mouse.click((border[0] + border[4]) / 2, (border[1] + border[5]) / 2);
-      } finally { await session.detach(); }
+    const blankForm = async () => {
+      await expect(field).toHaveValue('');
+      await expect(account).toHaveValue('');
+      await expect(page.locator('body')).toHaveAttribute('data-password-writes', '0');
+      await expect(page.locator('body')).toHaveAttribute('data-submissions', '0');
     };
-    const unlock = async (view, mode, value) => {
-      if (mode === 'pin') {
-        await click(view, '使用 PIN');
-        await expect.poll(() => evaluate(view, () => document.querySelector('form input[type=password]')?.inputMode)).toBe('numeric');
-      }
-      await secret(view, value);
-      await click(view, '解锁');
+    const selectAccount = async (menu, member = accounts[0]) => {
+      await expect(choice(menu, member)).toContainText(member.username);
+      await choice(menu, member).click();
+      await expect(pinField(menu)).toBeFocused();
+      await blankForm();
+    };
+    const enter = async (input, value) => {
+      await input.fill(value);
+      await input.press('Enter');
     };
 
     const afterStoppingWorker = async wake => {
@@ -185,91 +218,179 @@ async function testBrowser(browserName, buildSha256) {
     };
     assert.equal((await afterStoppingWorker(() => request(extensionPage, { type: 'status' }))).unlocked, true);
     result.workerResume = true;
-    await request(extensionPage, { type: 'lock' });
-    assert.equal((await request(extensionPage, { type: 'status' })).unlocked, false);
-    await trigger();
-    let panel;
-    await expect.poll(async () => {
-      const contexts = await nativePanel();
-      assert(contexts.length <= 1);
-      panel = contexts.length ? await target(panelUrl) : undefined;
-      return !!panel;
-    }, { message: 'The original webpage gesture opens a native side panel' }).toBe(true);
-    const panelWindow = await evaluate(panel, async () => (await chrome.windows.getCurrent()).id);
-    assert.equal(panelWindow, await extensionPage.evaluate(async () => (await chrome.windows.getCurrent()).id));
-    await expect.poll(() => text(panel, '.door-panel [role=status]'), {
-      message: 'The original side panel shows the pending autofill prompt',
-    }).toContain('解锁后继续在原网页填充');
-    await expect(field).toHaveValue('');
-    await unlock(panel, 'master', master);
-    await expect(field).toHaveValue(password);
-    await expect(page.getByLabel('用户名')).toHaveValue('synthetic-user');
+    await lockAndVisit('/cold');
+    assert(await page.evaluate(() => window.isSecureContext));
+    const initialPages = context.pages().length;
+    const firstMenu = await afterStoppingWorker(() => open(account));
+    for (const member of accounts) await expect(choice(firstMenu, member)).toContainText(member.username);
+    await expect(firstMenu.getByRole('button', { name: '解锁查看账号', exact: true })).toHaveCount(0);
+    await expect(account).toBeFocused();
+    await blankForm();
+    assert.equal((await status()).unlocked, false);
+    assert.equal((await nativePanel()).length, 0);
+    assert.equal(context.pages().length, initialPages);
     await expect(page.locator('[data-vault-unlock]')).toHaveCount(0);
-    result.nativePanelMasterAndSingleResume = true;
 
-    await request(extensionPage, { type: 'lock' });
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    await trigger();
-    await expect.poll(() => text(panel, '.door-panel [role=status]')).toContain('解锁后继续在原网页填充');
-    await click(panel, '取消续填');
-    await expect(page.locator('[data-vault-unlock]')).toHaveCount(0);
-    await unlock(panel, 'master', master);
-    await expect.poll(async () => (await request(extensionPage, { type: 'status' })).unlocked).toBe(true);
-    await expect(field).toHaveValue('');
-    result.cancel = true;
-
-    const closeSidePanel = async () => {
-      await attachments.get(panel.targetId)?.detach();
-      attachments.delete(panel.targetId);
-      assert.equal(await extensionPage.evaluate(async () => {
-        const [panel] = await chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'] });
-        if (!panel) return true;
-        if (!chrome.sidePanel.close) return false;
-        await chrome.sidePanel.close({ windowId: (await chrome.windows.getCurrent()).id });
-        return true;
-      }), true, 'The test browser must support closing its native side panel');
-      await expect.poll(async () => (await nativePanel()).length).toBe(0);
-      await expect.poll(() => target(panelUrl)).toBeUndefined();
-    };
-    await closeSidePanel();
-    await request(extensionPage, { type: 'lock' });
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    await page.evaluate(() => {
-      document.body.dataset.passwordInputCount = '0';
-      document.querySelector('input[type=password]').addEventListener('input', () => {
-        document.body.dataset.passwordInputCount = String(Number(document.body.dataset.passwordInputCount) + 1);
-      });
-    });
-    // Stop the locked worker after the webpage button is ready and before clicking it.
-    await trigger(afterStoppingWorker);
-    const findPanel = async () => (await nativePanel()).length ? await target(panelUrl) : undefined;
-    let coldGesture = 'first-page-click';
-    try {
-      await expect.poll(async () => !!(panel = await findPanel()), { timeout: 2000 }).toBe(true);
-    } catch (error) {
-      // The browser may require a fresh gesture after the worker has confirmed the vault is locked.
-      if (panel) throw error;
-      await clickPageButton('在侧栏解锁');
-      coldGesture = 'second-page-click';
-      await expect.poll(async () => !!(panel = await findPanel())).toBe(true);
+    const local = await extensionPage.evaluate(() => chrome.storage.local.get('lockedAccountIndex'));
+    assert.equal(local.lockedAccountIndex.accounts.length, 2);
+    for (const row of local.lockedAccountIndex.accounts) {
+      assert.deepEqual(Object.keys(row).sort(), ['hasOtp', 'itemId', 'keys', 'requireReprompt', 'title', 'username']);
     }
-    assert.equal(await evaluate(panel, async () => (await chrome.windows.getCurrent()).id), panelWindow);
-    await expect.poll(() => text(panel, '.door-panel [role=status]')).toContain('解锁后继续在原网页填充');
-    await expect(field).toHaveValue('');
-    await unlock(panel, 'master', master);
-    await expect(field).toHaveValue(password);
-    await expect(page.getByLabel('用户名')).toHaveValue('synthetic-user');
-    await expect(page.locator('[data-vault-unlock]')).toHaveCount(0);
-    await expect(page.locator('body')).toHaveAttribute('data-password-input-count', '1');
-    result.coldLockedSidePanel = { workerStoppedBeforeClick: true, gesture: coldGesture, originalWindow: true, fillCount: 1 };
+    assert.equal(await page.evaluate(() => Boolean(globalThis.chrome?.storage?.local?.get)), false);
+    assert(await page.evaluate(() => document.querySelector('[data-vault-ui]').shadowRoot === null));
+    const webpage = await page.locator('html').innerText();
+    const summary = await firstMenu.locator('body').innerText();
+    for (const member of accounts) {
+      assert(!webpage.includes(member.title) && !webpage.includes(member.username));
+      assert(!summary.includes(member.password) && !JSON.stringify(local).includes(member.password));
+    }
+    result.lockedSummaryIsolation = true;
 
-    await closeSidePanel();
-    // Temporarily disable the browser-side API in this isolated profile to exercise the user fallback.
-    await extensionPage.evaluate(() => chrome.sidePanel.setOptions({ enabled: false }));
-    await request(extensionPage, { type: 'lock' });
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    await trigger();
-    await expect.poll(async () => (await nativePanel()).length).toBe(0);
+    const choices = firstMenu.locator('.inline-choice');
+    const secondTitle = await choices.nth(1).locator('strong').innerText();
+    const selected = accounts.find(member => member.title === secondTitle);
+    assert(selected);
+    await account.press('ArrowDown');
+    await expect(choices.nth(1)).toHaveAttribute('data-active', 'true');
+    await account.press('ArrowUp');
+    await expect(choices.nth(0)).toHaveAttribute('data-active', 'true');
+    await account.press('ArrowDown');
+    await expect(choices.nth(1)).toHaveAttribute('data-active', 'true');
+    await account.press('Enter');
+    await expect(pinField(firstMenu)).toBeFocused();
+    await expect(firstMenu.getByText(selected.title, { exact: true })).toBeVisible();
+    await blankForm();
+    assert.equal((await status()).unlocked, false);
+    await enter(pinField(firstMenu), pin);
+    await expect(field).toHaveValue(selected.password);
+    await expect(account).toHaveValue(selected.username);
+    await expect.poll(hasMenu).toBe(false);
+    await expect(page.locator('body')).toHaveAttribute('data-password-writes', '1');
+    await expect(page.locator('body')).toHaveAttribute('data-submissions', '0');
+    assert.equal((await nativePanel()).length, 0);
+    assert.equal(context.pages().length, initialPages);
+    result.coldLockedInline = { workerStoppedBeforeFocus: true, keyboardSelection: true, fillCount: 1 };
+
+    await lockAndVisit('/dismiss');
+    await open();
+    await field.press('Escape');
+    await expect.poll(hasMenu).toBe(false);
+    await expect(field).toBeFocused();
+    await reopen();
+    await page.getByRole('button', { name: '表单外', exact: true }).click();
+    await expect.poll(hasMenu).toBe(false);
+    const dismissedMenu = await reopen();
+    await selectAccount(dismissedMenu);
+    await pinField(dismissedMenu).press('Escape');
+    await expect.poll(hasMenu).toBe(false);
+    await blankForm();
+    assert.equal((await status()).unlocked, false);
+    result.escapeOutsideAndCancel = true;
+
+    await lockAndVisit('/changed-form');
+    const changed = await open();
+    await selectAccount(changed);
+    await page.evaluate(() => {
+      const original = document.querySelector('input[type=password]');
+      original.after(original.cloneNode(true));
+    });
+    await enter(pinField(changed), pin);
+    await expect(changed.getByRole('alert')).toContainText('登录框已变化');
+    assert.deepEqual(await page.locator('input[type=password]').evaluateAll(inputs => inputs.map(input => input.value)), ['', '']);
+    assert.equal((await status()).unlocked, false);
+    result.ambiguousFormNeverFilled = true;
+
+    await lockAndVisit('/document-before');
+    await selectAccount(await open());
+    await visit('/document-after');
+    await expect.poll(hasMenu).toBe(false);
+    await request(extensionPage, { type: 'unlock-pin', pin });
+    await blankForm();
+    result.navigationCancels = true;
+
+    await lockAndVisit('/tab-switch');
+    await selectAccount(await open());
+    await monitorPage.bringToFront();
+    await expect.poll(hasMenu).toBe(false);
+    await page.bringToFront();
+    await request(extensionPage, { type: 'unlock-pin', pin });
+    await expect.poll(hasMenu).toBe(false);
+    await blankForm();
+    result.tabSwitchCancels = true;
+
+    await lockAndVisit('/pin-limit');
+    const limitMenu = await open();
+    await selectAccount(limitMenu, accounts[1]);
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      await enter(pinField(limitMenu), '111111');
+      await expect(limitMenu.getByRole('alert')).toContainText(attempt < 5 ? /验证失败|authentication/i : '快捷解锁已移除');
+      if (attempt < 5) await expect(pinField(limitMenu)).toHaveValue('');
+      await blankForm();
+    }
+    await expect(masterField(limitMenu)).toBeFocused();
+    assert.equal((await status()).pinEnabled, false);
+    await enter(masterField(limitMenu), master);
+    await expect(field).toHaveValue(accounts[1].password);
+    await expect.poll(hasMenu).toBe(false);
+    result.pinAttemptLimit = 5;
+
+    await extensionPage.bringToFront();
+    await extensionPage.reload();
+    await extensionPage.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '设置', exact: true }).click();
+    await extensionPage.getByRole('button', { name: /^解锁与自动锁定/ }).click();
+    const toggle = extensionPage.getByRole('switch', { name: '锁库时显示账号列表（快速回填）', exact: true });
+    await expect(toggle).toBeChecked();
+    await toggle.click();
+    await expect(toggle).not.toBeChecked();
+    await expect.poll(() => extensionPage.evaluate(async () => (await chrome.storage.local.get('lockedAccountIndex')).lockedAccountIndex)).toBeUndefined();
+    assert.equal((await status()).lockedAccountListEnabled, false);
+    await lockAndVisit('/index-disabled');
+    await field.click();
+    await expect(page.locator('[data-vault-ui]')).toHaveCount(0);
+    await field.press('Alt+Shift+L');
+    const disabledMenu = await readMenu();
+    const unlockToList = disabledMenu.getByRole('button', { name: '解锁查看账号', exact: true });
+    await expect(unlockToList).toBeVisible();
+    for (const member of accounts) await expect(choice(disabledMenu, member)).toHaveCount(0);
+    await unlockToList.click();
+    await expect(masterField(disabledMenu)).toBeFocused();
+    await enter(masterField(disabledMenu), master);
+    for (const member of accounts) await expect(choice(disabledMenu, member)).toBeVisible();
+    await blankForm();
+    await choice(disabledMenu, accounts[0]).click();
+    await expect(field).toHaveValue(accounts[0].password);
+    await expect.poll(hasMenu).toBe(false);
+    result.indexDisabledAndCleared = true;
+
+    await request(extensionPage, { type: 'set-locked-account-list', enabled: true });
+    await createPin();
+    const protectedEntry = { title: 'Locked Fill Protected', username: 'synthetic-protected', password: 'Locked-Fill-Synthetic#9548' };
+    await request(extensionPage, { type: 'upsert', itemJson: JSON.stringify({
+      id: '', title: protectedEntry.title, requireReprompt: true, data: {
+        kind: 'login', username: protectedEntry.username, password: protectedEntry.password,
+        uris: [{ uri: origin + '/protected', matchRule: 'exact' }],
+      },
+    }) });
+    await lockAndVisit('/protected');
+    const protectedMenu = await open();
+    await selectAccount(protectedMenu, protectedEntry);
+    await enter(pinField(protectedMenu), pin);
+    await expect(protectedMenu.getByRole('heading', { name: '再次验证', exact: true })).toBeVisible();
+    await expect(pinField(protectedMenu)).toBeFocused();
+    assert.equal((await status()).unlocked, true);
+    await blankForm();
+    await enter(pinField(protectedMenu), pin);
+    await expect(account).toHaveValue(protectedEntry.username);
+    await expect(field).toHaveValue(protectedEntry.password);
+    await expect.poll(hasMenu).toBe(false);
+    await expect(page.locator('body')).toHaveAttribute('data-password-writes', '1');
+    result.protectedEntryReprompt = true;
+
+    await lockAndVisit('/manual-popup');
+    const beforePopup = await open();
+    await selectAccount(beforePopup);
+    await pinField(beforePopup).press('Escape');
+    await expect.poll(hasMenu).toBe(false);
     let popup;
     const toolbar = await target(page.url(), 'tab');
     assert(toolbar, 'The fixture should be an active browser tab');
@@ -288,47 +409,30 @@ async function testBrowser(browserName, buildSha256) {
         try {
           popupState = await evaluate(popup, () => ({
             heading: document.querySelector('h1')?.textContent,
-            prompt: document.querySelector('.door-panel [role=status]')?.textContent,
-            visible: document.visibilityState,
+            pinFocused: document.activeElement?.labels?.[0]?.textContent === '本机 PIN',
           }));
-          return popupState.prompt ?? '';
+          return popupState.pinFocused ? popupState.heading : '';
         } catch (error) {
           if (/Target.*(?:closed|not found)|No target with given id/.test(String(error))) return '';
           throw error;
         }
-      }, { timeout: 12000, message: 'The native Vault toolbar popup owns the original continuation' }).toContain('解锁后继续在原网页填充');
-      await unlock(popup, 'pin', pin);
-      await expect(field).toHaveValue(password);
+      }, { timeout: 12000, message: 'The native Vault toolbar popup supports manual PIN unlock' }).toBe('解锁密码库');
+      await secret(popup, pin);
+      await click(popup, '解锁');
+      await expect.poll(async () => (await status()).unlocked).toBe(true);
+      await blankForm();
     } catch (error) {
       console.error(JSON.stringify({
         browser: browserName, toolbarPresses: presses, popupState, popupOpen: !!await target(popupUrl),
-        pendingPageNotice: await page.locator('[data-vault-unlock]').count(),
-        unlockSucceeded: (await request(extensionPage, { type: 'status' })).unlocked,
+        inlineMenuOpen: hasMenu(),
+        unlockSucceeded: (await status()).unlocked,
       }));
       throw error;
     }
-    result.nativeToolbarPinFallback = true;
+    result.nativeToolbarManualPinUnlock = true;
     await native(popup).detach();
     attachments.delete(popup.targetId);
     if (await target(popupUrl)) await cdp.send('Target.closeTarget', { targetId: popup.targetId }).catch(() => undefined);
-    await extensionPage.evaluate(() => chrome.sidePanel.setOptions({ enabled: true }));
-
-    await request(extensionPage, { type: 'lock' });
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    await trigger();
-    await expect.poll(async () => {
-      panel = (await nativePanel()).length ? await target(panelUrl) : undefined;
-      return !!panel;
-    }).toBe(true);
-    await expect.poll(() => text(panel, '.door-panel [role=status]')).toContain('解锁后继续在原网页填充');
-    await page.evaluate(() => {
-      const original = document.querySelector('input[type=password]');
-      original.after(original.cloneNode(true));
-    });
-    await unlock(panel, 'master', master);
-    await expect(page.locator('[data-vault-unlock]')).toHaveCount(0);
-    assert.deepEqual(await page.locator('input[type=password]').evaluateAll(inputs => inputs.map(input => input.value)), ['', '']);
-    result.ambiguousFormNeverFilled = true;
 
     await Promise.all([...attachments.values()].map(native => native.detach()));
     attachments.clear();
@@ -340,9 +444,9 @@ async function testBrowser(browserName, buildSha256) {
     await waitForBuiltInFilters(context, browserName);
     const reopened = await context.newPage();
     await reopened.goto(new URL('/sidepanel.html', nextWorker.url()).href);
-    const status = await request(reopened, { type: 'status' });
-    assert.equal(status.autoLockMinutes, null);
-    assert.equal(status.unlocked, false);
+    const reopenedStatus = await request(reopened, { type: 'status' });
+    assert.equal(reopenedStatus.autoLockMinutes, null);
+    assert.equal(reopenedStatus.unlocked, false);
     result.browserExitLocks = true;
     console.log(JSON.stringify(result));
     return result;

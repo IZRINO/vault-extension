@@ -42,7 +42,11 @@ pnpm run build
 
 Playwright 浏览器回归入口放在 `scripts/*.cjs`，相关夹具也与脚本同目录，`tests/e2e/` 目前只有 `.gitkeep`。构建后从仓库根目录按需运行 `pnpm run test:smoke`、`pnpm run test:autofill`、`pnpm run test:data-safety`、`pnpm run test:pack-sync`、`pnpm run test:wave-4`、`pnpm run test:wave-4-old-client`、`pnpm run test:passkeys` 等命令。 [完整命令列表](package.json)
 
-Wave 4 本地候选在加密备份和 WebDAV 整包中携带登录框标记。接收设备先查看规则，再在本机采用。需要裁决时，可从「当前网站 → 填充诊断」前往处理。恢复默认保留当前标记，旧增量库继续在本机保存标记。 [Wave 4 候选包与验证](docs/wave-4/delivery.md) · [人工签收向导](docs/wave-3/manual-signoff-wizard.md)
+极速回填在聚焦登录框时展开账号列表。选定账号后可留在浮层用本机 PIN 解锁并填入。锁库列表的本机账号摘要可在「设置 → 解锁与自动锁定」关闭并清除，回填后自动复制时间验证码也可单独关闭。仅靠自定义标记识别的字段须先在 Vault 解锁。首次使用可直接创建本地库或连接已有网盘。
+
+Wave 4 本地候选在加密备份和 WebDAV 整包中携带登录框标记。同一库经认证同步的无冲突标记到达即生效，本机可单独停用。争议表单暂停填充，可从「当前网站 → 填充诊断」打开裁决。文件和历史恢复默认保留当前标记。
+
+本地候选 `c0d88309df80` 已通过同包 Edge 和 Helium 回归及 ADR-0006 四组冷唤醒。实体 Hello、实际锁屏、真实网盘和多步登录按向导签收。 [候选包与双浏览器回归](docs/wave-4/delivery.md) · [人工签收向导](docs/wave-3/manual-signoff-wizard.md)
 
 前几波的同包验证按各自构建保留。 [Wave 1 锁库续填与同步状态](docs/wave-1/delivery.md) · [Wave 2 疑难表单与诊断](docs/wave-2/delivery.md) · [Wave 3 网盘诊断](docs/wave-3/delivery.md)
 

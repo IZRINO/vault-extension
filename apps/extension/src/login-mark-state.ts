@@ -86,14 +86,38 @@ export function liveLoginMarks(state: LoginMarkState) {
 
 export async function pruneLoginMarkChoices(state: LoginMarkState, choices: LoginMarkChoices) {
   const live = new Map(liveLoginMarks(state).map(({ row, mark }) => [row.id, mark]));
+  const existing = new Set(state.rows.filter(row => row.versions.some(mark => mark !== null)).map(row => row.id));
   let changed = false;
   for (const [id, choice] of choices) {
+    // A local pause follows the mark ID through remote edits and disputes.
+    if (!choice.enabled && existing.has(id)) continue;
     const mark = live.get(id);
     if (mark && (await loginMarkChoice(mark, choice.enabled)).contentId === choice.contentId) continue;
     choices.delete(id);
     changed = true;
   }
   return changed;
+}
+
+export async function acceptSyncedLoginMarks(session: SessionState, files: VaultFiles, state: LoginMarkState, check: Check,
+  { before = noMarks, authenticated, merged = false }: {
+    before?: LoginMarkState; authenticated?: LoginMarkState; merged?: boolean;
+  } = {}) {
+  const choices = await readLoginMarkChoices(session, files, check);
+  const previous = new Map(liveLoginMarks(before).map(({ row, mark }) => [row.id, mark]));
+  const trusted = authenticated && new Map(liveLoginMarks(authenticated).map(({ row, mark }) => [row.id, loginMarkContent(mark)]));
+  const pending = merged ? new Set([...previous.keys()].filter(id => !choices.has(id))) : undefined;
+  let changed = await pruneLoginMarkChoices(state, choices);
+  for (const { row, mark } of liveLoginMarks(state)) {
+    const content = loginMarkContent(mark);
+    if (trusted && trusted.get(row.id) !== content) continue;
+    const old = previous.get(row.id);
+    // A merged rule may retain unadopted fields from this device's restore.
+    if (choices.has(row.id) || pending?.has(row.id) || old && loginMarkContent(old) === content) continue;
+    choices.set(row.id, await loginMarkChoice(mark, true));
+    changed = true;
+  }
+  return changed ? sealLoginMarkChoices(session, files.vaultId, choices, check) : files.loginMarkChoices;
 }
 
 export async function scopeLoginMarks(state: LoginMarkState, choices: LoginMarkChoices, url: URL, includeManagement = false) {
@@ -117,9 +141,10 @@ export async function scopeLoginMarks(state: LoginMarkState, choices: LoginMarkC
     if (!matches(mark)) continue;
     const contentId = await digest(loginMarkContent(mark));
     const choice = choices.get(row.id);
-    const chosen = choice?.contentId === contentId;
-    const view: LoginMark = { ...mark, id: row.id, revision: row.revision, version: 1, enabled: chosen && choice.enabled,
-      ...(chosen ? {} : { pending: true }), contentId };
+    const enabled = choice?.enabled === true && choice.contentId === contentId;
+    const pending = !enabled && choice?.enabled !== false;
+    const view: LoginMark = { ...mark, id: row.id, revision: row.revision, version: 1, enabled,
+      ...(pending && { pending: true }), contentId };
     versions.push([row.id, row.revision, contentId, view.enabled, view.pending ?? false]);
     if (view.enabled) policy.enabled.push(view);
     if (includeManagement) marks.push(view);
@@ -259,7 +284,9 @@ export class LoginMarks {
       if (!mark) throw new Error('请选择一版登录框标记，或保留删除。');
     }
     const choices = new Map(previous);
-    group.ids.forEach(id => choices.delete(id));
+    group.ids.forEach(id => {
+      if (choices.get(id)?.enabled !== false) choices.delete(id);
+    });
     if (adopt && keep && mark) choices.set(keep.id, await loginMarkChoice(mark, true));
     await this.apply({ op: 'resolve', token: group.token, keep }, choices, check);
   }

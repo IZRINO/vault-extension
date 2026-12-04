@@ -93,7 +93,8 @@ export function setValue(field: Control, value: string, stillValid?: () => boole
   field.blur();
   return true;
 }
-export function fillControls(target: Control, kind: FillKind, payload: FillPayload, stillValid?: () => boolean): boolean {
+export function fillControls(target: Control, kind: FillKind, payload: FillPayload, stillValid?: () => boolean,
+  onPasswordWritten?: () => void): boolean {
   if (!visible(target) || !safeAction(target) || fillKind(target) !== kind) return false;
   const candidates = controls(target.form ?? target.getRootNode() as Document | ShadowRoot)
     .filter(field => visible(field) && field.form === target.form && safeAction(field));
@@ -129,7 +130,10 @@ export function fillControls(target: Control, kind: FillKind, payload: FillPaylo
     if (kind === 'login' && !['username', 'password', 'email'].includes(key)) continue;
     if (kind === 'login' && key === 'password' && field !== target) continue;
     const value = kind === 'login' && key === 'email' ? values.username : values[key];
-    if (value && visible(field) && set(field, value)) count++;
+    if (value && visible(field) && set(field, value)) {
+      count++;
+      if (kind === 'login' && key === 'password') onPasswordWritten?.();
+    }
   }
   return count > 0;
 }

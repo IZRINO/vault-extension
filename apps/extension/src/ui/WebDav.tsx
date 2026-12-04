@@ -52,8 +52,8 @@ function DomainGroupList({ groups }: { groups: string[][] }) {
     : <p className="fold-body hint">这一版没有关联域名。</p>;
 }
 
-export default function WebDav({ onboarding = false, stayLocal, onCreated, refresh, initialSyncResult, onOpenMarkConflicts }: {
-  onboarding?: boolean; stayLocal?(next: 'create' | 'restore'): void; onCreated?(kit: EmergencyKit): void; refresh?(): Promise<void>;
+export default function WebDav({ onboarding = false, onBack, onCreated, refresh, initialSyncResult, onOpenMarkConflicts }: {
+  onboarding?: boolean; onBack?(): void; onCreated?(kit: EmergencyKit): void; refresh?(): Promise<void>;
   initialSyncResult?: SyncResult; onOpenMarkConflicts?(trigger: HTMLButtonElement): void;
 }) {
   const [provider, setProvider] = useState<WebDavInput['provider']>('nutstore');
@@ -572,9 +572,6 @@ export default function WebDav({ onboarding = false, stayLocal, onCreated, refre
       onChange={enabled => void run(async () => setStatus(await request<DavConnectionStatus>({ type: 'webdav-clock', enabled })))} />}
     {status?.compensation && <p className="hint" role="status">{status.offsetSeconds == null
       ? '当前使用本机时间，等待有效的网盘时间偏差样本。' : '当前按网盘时间校正动态码。'}</p>}
-    {stayLocal && <>
-      <button type="button" className="btn btn-l btn-wide" disabled={busy} onClick={() => stayLocal('create')}>暂不配置，创建本地密码库</button>
-      <button type="button" className="btn btn-l btn-wide" disabled={busy} onClick={() => stayLocal('restore')}>从本地备份恢复</button>
-    </>}
+    {onBack && <button type="button" className="btn btn-l btn-wide" disabled={busy} onClick={onBack}>返回设置入口</button>}
   </div>;
 }

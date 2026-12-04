@@ -8,6 +8,7 @@ const anchor = (element: HTMLInputElement | HTMLFormElement): MarkAnchor => ({
 });
 const matching = (value: MarkAnchor, expected: MarkAnchor) => value.id === expected.id && value.name === expected.name;
 const describe = (input: HTMLInputElement): FieldMark => ({ ...anchor(input), type: input.type });
+export const matchesMarkedField = (input: HTMLInputElement, field: FieldMark) => sameFieldMark(describe(input), field);
 const editable = (input: HTMLInputElement, role: MarkRole) => compatibleMark(role, input.type) &&
   (role !== 'otp' || input.maxLength < 0 || input.maxLength >= 5) &&
   !input.matches(':disabled') && !input.closest('[inert]') && safeAction(input) && visible(input);
@@ -16,7 +17,7 @@ function matchesFor(form: HTMLFormElement, field: FieldMark) {
   if (form.elements.length > 500) return [];
   return Array.from(form.elements).filter((el): el is HTMLInputElement =>
     el instanceof HTMLInputElement && el.form === form && el.getRootNode() === form.ownerDocument &&
-    sameFieldMark(describe(el), field));
+    matchesMarkedField(el, field));
 }
 
 function resolve(mark: MarkDraft): Partial<Record<MarkRole, HTMLInputElement>> {
@@ -76,6 +77,23 @@ export function markForTarget(marks: LoginMark[], target: Control) {
   return match;
 }
 
+export function stagedPasswordMark(marks: LoginMark[], username: LoginMark, target: HTMLInputElement) {
+  const current = markForTarget(marks, target), { form } = target;
+  if (!form || current?.mark !== username || current.kind !== 'username') return;
+  const candidates = marks.filter(mark => mark.fields.password && mark.origin === username.origin &&
+    mark.route === username.route && matching(mark.form, username.form));
+  if (candidates.length !== 1) return;
+  const [password] = candidates;
+  if (password !== username) {
+    // A separate rule can name a later step only when the shared form anchor
+    // already identifies this form, even with the password step unmounted.
+    if (!(username.form.id || username.form.name) || document.forms.length > 100) return;
+    const forms = Array.from(document.forms).filter(other => matching(anchor(other), username.form));
+    if (forms.length !== 1 || forms[0] !== form) return;
+  }
+  return password;
+}
+
 /** Resolve only enough to exclude a candidate. A duplicate or partially moved locator stays blocked. */
 function associatedForm<T extends MarkDraft>(candidates: T[], target: Control): T | undefined {
   if (!candidates.length || !target.form) return;
@@ -118,6 +136,7 @@ export function fillMarked(marks: LoginMark[], mark: LoginMark, target: Control,
   const url = location.href;
   const fields = resolve(mark);
   let filled = false;
+  let passwordFilled = false;
   let needsRemark = markRoles.some(role => mark.fields[role] && !fields[role]);
   const roles: MarkRole[] = kind === 'login' ? ['username', 'password'] : kind === 'username' ? ['username'] : ['otp'];
   for (const role of roles) {
@@ -127,8 +146,11 @@ export function fillMarked(marks: LoginMark[], mark: LoginMark, target: Control,
       const current = markForTarget(marks, field);
       return location.href === url && current?.mark === mark && current.kind === kindByRole[role] && (!stillValid || stillValid());
     };
-    if (valid() && setValue(field, value, valid)) filled = true;
+    if (valid() && setValue(field, value, valid)) {
+      filled = true;
+      if (role === 'password') passwordFilled = true;
+    }
     else needsRemark = true;
   }
-  return { filled, needsRemark };
+  return { filled, passwordFilled, needsRemark };
 }

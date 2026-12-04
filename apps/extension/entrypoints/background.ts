@@ -2,9 +2,9 @@ import { VaultController, DAV_LEGACY_ALARM, LOCK_ALARM, IDLE_DETECTION_SECONDS }
 import { loadVaultCore } from '../src/vault-core';
 import { isVaultPage } from '../src/sender-policy';
 import { CLIPBOARD_ALARM, clearExpiredClipboard, restoreClipboardAlarm } from '../src/clipboard';
-import type { DavScheduledReason, VaultMessage, VaultStatus } from '../src/vault-messages';
+import { clearItemProof, type DavScheduledReason, type VaultMessage, type VaultStatus } from '../src/vault-messages';
 import { AutofillController } from '../src/autofill-controller';
-import { LOCKED_FILL_PORT, type AutofillMessage } from '../src/autofill-messages';
+import { INLINE_FILL_PORT, LOCKED_FILL_PORT, type AutofillMessage } from '../src/autofill-messages';
 import type { SiteFlags } from '../src/autofill-settings';
 import { restoreDavBadge } from '../src/sync/connection';
 import { DavDiagnosticTrace, davDiagnosticMessage } from '../src/sync/dav-diagnostics';
@@ -90,6 +90,9 @@ export default defineBackground(() => {
   };
   browser.runtime.onConnect.addListener(port => {
     if (port.name === PASSKEY_PORT) passkeys.connect(port);
+    if (port.name.startsWith(INLINE_FILL_PORT + ':')) {
+      autofill.connectInline(port.name.slice(INLINE_FILL_PORT.length + 1), port, ready);
+    }
     if (port.name.startsWith(LOCKED_FILL_PORT + ':')) {
       if (!port.sender || !isVaultPage(port.sender, browser.runtime.id)) { port.disconnect(); return; }
       const [, windowId, token] = port.name.split(':');
@@ -119,7 +122,8 @@ export default defineBackground(() => {
       return true;
     }
     if (message?.target !== 'vault') return;
-    if (['webdav-scheduled', 'autofill-save', 'autofill-save-target', 'autofill-has-login', 'login-mark', 'login-mark-policy'].includes(message.type)) {
+    if (['webdav-scheduled', 'autofill-save', 'autofill-save-target', 'autofill-has-login',
+      'autofill-current', 'autofill-read', 'autofill-candidates', 'autofill-copy-otp', 'login-mark', 'login-mark-policy'].includes(message.type)) {
       respond({ ok: false, error: '无效的内部消息。' });
       return;
     }
@@ -139,8 +143,10 @@ export default defineBackground(() => {
     const isMigrationInput = message.type === 'preview-migration' || message.type === 'import-migration' || message.type === 'csv-headers'
       || message.type === 'preview-auth-backup' || message.type === 'import-auth-backup';
     // Chrome delivers an independent JSON copy to this listener.
-    const completed = isMigrationInput ? handle.finally(() => {
-      if (Array.isArray(message.bytes)) message.bytes.fill(0);
+    const isItemProof = ['get', 'get-edit', 'upsert', 'next-hotp', 'hibp'].includes(message.type) && message.proof?.method === 'prf';
+    const completed = isMigrationInput || isItemProof ? handle.finally(() => {
+      if (isMigrationInput && Array.isArray(message.bytes)) message.bytes.fill(0);
+      if (isItemProof && Array.isArray(message.proof?.output)) clearItemProof(message.proof);
     }) : handle;
     void completed.then(
       value => {

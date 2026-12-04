@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ChevronRight, CircleCheck, Download, Fingerprint, Hash, KeyRound, LifeBuoy, Undo2 } from 'lucide-react';
 import { autofillRequest, LOCKED_FILL_PORT, type LockedFillPrompt } from '../autofill-messages';
 import { request, type VaultStatus } from '../vault-messages';
@@ -10,6 +10,8 @@ import WebDav from './WebDav';
 
 export interface EmergencyKit { recoveryCode: string; vaultId: string }
 interface Strength { score: number; warnings: string[] }
+type UnlockMode = 'master' | 'pin' | 'recovery';
+type SetupPath = 'create' | 'connect' | 'restore';
 const strengthNames = ['很弱', '较弱', '一般', '较强', '很强'];
 
 function StrengthMeter({ strength }: { strength: Strength }) {
@@ -20,10 +22,11 @@ function StrengthMeter({ strength }: { strength: Strength }) {
   </div>;
 }
 
-export default function Welcome({ status, refresh, onCreated }: {
-  status: VaultStatus; refresh(): Promise<void>; onCreated(kit: EmergencyKit, restoreBackup?: boolean): void;
+export default function Welcome({ status, refresh, onRecoveryEntry, onCreated }: {
+  status: VaultStatus; refresh(): Promise<void>; onRecoveryEntry?(): void; onCreated(kit: EmergencyKit, restoreBackup?: boolean): void;
 }) {
-  const [mode, setMode] = useState<'master' | 'pin' | 'recovery'>('master');
+  const [modeOverride, setModeOverride] = useState<UnlockMode | undefined>(() =>
+    onRecoveryEntry && status.configured && !status.unlocked && !status.remoteKeyUpdate ? 'recovery' : undefined);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [recovery, setRecovery] = useState('');
@@ -31,15 +34,23 @@ export default function Welcome({ status, refresh, onCreated }: {
   const [error, setError] = useState('');
   const [calibrate, setCalibrate] = useState(true);
   const [strength, setStrength] = useState<Strength>();
-  const [local, setLocal] = useState<'create' | 'restore'>();
+  const [setupPath, setSetupPath] = useState<SetupPath>();
+  const setupTitle = useRef<HTMLHeadingElement>(null);
+  const systemRequest = useRef<AbortController | null>(null);
   const [pendingFill, setPendingFill] = useState<(LockedFillPrompt & { windowId: number }) | null>(null);
   const creating = !status.configured;
-  const choosing = !status.remoteKeyUpdate && ((creating && local) || mode === 'recovery');
-  const continuation = pendingFill && pendingFill.expires > Date.now() ? pendingFill.token : undefined;
+  const canUsePin = status.configured && status.pinEnabled && !status.remoteKeyUpdate;
+  const mode = creating || status.remoteKeyUpdate ? 'master'
+    : modeOverride === 'pin' && !canUsePin ? 'master'
+      : modeOverride ?? (canUsePin ? 'pin' : 'master');
+  const choosing = (creating && (setupPath === 'create' || setupPath === 'restore')) || mode === 'recovery';
+  const recovering = mode === 'recovery';
+  const canContinue = !creating && !status.unlocked && !status.remoteKeyUpdate && !recovering;
+  const continuation = canContinue && pendingFill && pendingFill.expires > Date.now() ? pendingFill.token : undefined;
   const continuationWindow = pendingFill?.windowId;
 
   useEffect(() => {
-    if (creating || status.unlocked || status.remoteKeyUpdate) return;
+    if (!canContinue) return;
     let generation = 0;
     const refreshPrompt = () => {
       const current = ++generation;
@@ -56,7 +67,7 @@ export default function Welcome({ status, refresh, onCreated }: {
     browser.runtime.onMessage.addListener(onMessage);
     refreshPrompt();
     return () => { generation++; browser.runtime.onMessage.removeListener(onMessage); };
-  }, [creating, status.unlocked, status.remoteKeyUpdate]);
+  }, [canContinue]);
   useEffect(() => {
     if (!continuation) return;
     const port = browser.runtime.connect({ name: `${LOCKED_FILL_PORT}:${continuationWindow}:${continuation}` });
@@ -71,10 +82,12 @@ export default function Welcome({ status, refresh, onCreated }: {
     void autofillRequest({ type: 'locked-cancel', token: continuation, windowId: continuationWindow }).catch(() => undefined);
   }
 
-  useEffect(() => {
-    if (status.remoteKeyUpdate && mode !== 'master') { setMode('master'); setPassword(''); setRecovery(''); }
-    if (mode === 'pin' && !status.pinEnabled) { setMode('master'); setPassword(''); }
-  }, [status.pinEnabled, status.remoteKeyUpdate, mode]);
+  useLayoutEffect(() => setupTitle.current?.focus(), [setupPath]);
+  useLayoutEffect(() => onRecoveryEntry?.(), [onRecoveryEntry]);
+  useLayoutEffect(() => {
+    setPassword(''); setConfirmPassword(''); setRecovery('');
+  }, [mode, status.remoteKeyUpdate]);
+  useEffect(() => () => systemRequest.current?.abort(), [status.remoteKeyUpdate]);
   useEffect(() => {
     if (!choosing) return;
     let live = true;
@@ -90,7 +103,7 @@ export default function Welcome({ status, refresh, onCreated }: {
         if (password !== confirmPassword) throw new Error('两次主密码输入不一致。');
         const output = await request<EmergencyKit>({ type: 'create', masterPassword: password, calibrate });
         setPassword(''); setConfirmPassword('');
-        onCreated(output, local === 'restore');
+        onCreated(output, setupPath === 'restore');
       } else {
         if (status.remoteKeyUpdate) {
           await request({ type: 'webdav-update-key', password });
@@ -108,33 +121,62 @@ export default function Welcome({ status, refresh, onCreated }: {
   }
   function unlockWithSystem() {
     const prf = status.prf;
-    if (!prf) return;
+    if (!prf || status.remoteKeyUpdate || busy || systemRequest.current) return;
+    const attempt = new AbortController();
+    systemRequest.current = attempt;
     setBusy(true); setError('');
-    void readPrf(prf.credentialId, prf.salt).then(async output => {
-      try { await request({ type: 'unlock-prf', output, continuation: resume }); await refresh(); } finally { output.fill(0); }
-    }).catch(e => setError(errorText(e))).finally(() => setBusy(false));
+    void readPrf(prf.credentialId, prf.salt, attempt.signal).then(async output => {
+      try {
+        if (!attempt.signal.aborted) {
+          await request({ type: 'unlock-prf', output, continuation: resume });
+          await refresh();
+        }
+      } finally { output.fill(0); }
+    }).catch(e => {
+      if (!attempt.signal.aborted) setError(errorText(e));
+    }).finally(() => {
+      if (systemRequest.current === attempt) {
+        systemRequest.current = null;
+        setBusy(false);
+      }
+    });
   }
-  function switchMode(next: typeof mode) {
+  function switchMode(next?: UnlockMode) {
     if (next === 'recovery') cancelContinuation();
-    setMode(next); setPassword(''); setConfirmPassword(''); setError('');
+    setModeOverride(next); setPassword(''); setConfirmPassword(''); setRecovery(''); setError('');
   }
 
-  if (creating && !local) return <div className="door">
+  function goToSetup(next?: SetupPath) {
+    setSetupPath(next); setPassword(''); setConfirmPassword(''); setError('');
+  }
+
+  if (creating && (!setupPath || setupPath === 'connect')) return <div className="door">
     <div className="band-top"><span className="wordmark">Vault</span><ShellActions onError={e => setError(errorText(e))} /></div>
-    <div className="door-head"><h1>连接网盘</h1><p>已有密码库时，先测试它所在的 WebDAV 目录。也可以只使用本地密码库。</p></div>
-    <div className="door-panel">{error && <ErrorBanner text={error} />}<WebDav onboarding refresh={refresh} onCreated={onCreated}
-      stayLocal={next => { setError(''); setLocal(next); }} /></div>
+    <div className="door-head">
+      <h1 ref={setupTitle} tabIndex={-1}>{setupPath === 'connect' ? '连接已有网盘' : '开始使用 Vault'}</h1>
+      {setupPath === 'connect' && <p>测试已有密码库所在的网盘目录。</p>}
+    </div>
+    <div className="door-panel">
+      {error && <ErrorBanner text={error} />}
+      {setupPath === 'connect' ? <WebDav onboarding refresh={refresh} onCreated={onCreated} onBack={() => goToSetup()} />
+        : <>
+          <div className="setup-paths">
+            <button type="button" className="btn btn-primary btn-l" onClick={() => goToSetup('create')}>创建本地密码库</button>
+            <button type="button" className="btn btn-l" onClick={() => goToSetup('connect')}>连接已有网盘</button>
+          </div>
+          <button type="button" className="btn btn-wide" onClick={() => goToSetup('restore')}>从本地备份恢复</button>
+        </>}
+    </div>
   </div>;
 
-  const restoring = creating && local === 'restore';
+  const restoring = creating && setupPath === 'restore';
   const heading = creating ? (restoring ? '先设置新的主密码' : '先设一个主密码')
     : status.remoteKeyUpdate ? '验证新的主密码' : mode === 'recovery' ? '用恢复码重设主密码' : '解锁密码库';
   const lede = creating ? (restoring ? '恢复到新的本地密码库。备份文件密码不会成为这个库的主密码。'
     : '以后只用记住这一个密码，其余的账号和密码都交给 Vault 保管。')
     : status.remoteKeyUpdate ? '另一台设备已更新主密码。验证新密码后，需重新设置本机 PIN 和系统解锁。'
-    : mode === 'recovery' ? '输入应急恢复包里的恢复码，再设一个新的主密码。'
-      : mode === 'pin' ? '输入本机 PIN。连续输错 5 次后，需要改用主密码。'
-        : '输入主密码，取用保存在这台电脑上的账号和密码。';
+      : mode === 'recovery' ? '输入应急恢复包里的恢复码，再设一个新的主密码。'
+        : undefined;
 
   return <div className="door">
     <div className="band-top">
@@ -145,7 +187,7 @@ export default function Welcome({ status, refresh, onCreated }: {
     <div className="door-head">
       {creating && <SetupSteps restoreBackup={restoring} />}
       <h1>{heading}</h1>
-      <p>{lede}</p>
+      {lede && <p>{lede}</p>}
     </div>
     <div className="door-panel">
       {continuation && <div className="banner">
@@ -157,7 +199,7 @@ export default function Welcome({ status, refresh, onCreated }: {
           hint="在 Vault-Emergency-Kit.txt 文件里，13 组字母和数字。" />}
         {mode === 'pin'
           ? <SecretField key="pin" label="本机 PIN" autoFocus required inputMode="numeric" autoComplete="off" value={password} onChange={setPassword} />
-          : <SecretField key={mode} label={mode === 'recovery' ? '新主密码' : '主密码'} autoFocus={mode !== 'recovery'} required minLength={choosing ? 12 : undefined}
+          : <SecretField key={status.remoteKeyUpdate ? 'new-remote-master' : mode} label={mode === 'recovery' ? '新主密码' : '主密码'} autoFocus={mode !== 'recovery'} required minLength={choosing ? 12 : undefined}
             autoComplete={choosing ? 'new-password' : 'current-password'} value={password} onChange={setPassword}
             hint={choosing ? '至少 12 个字符。一句只有你知道的话，比一串乱码更好记，也更安全。' : undefined} />}
         {choosing && <SecretField label="再次输入主密码" revealName="确认密码" required minLength={12} autoComplete="new-password" value={confirmPassword} onChange={setConfirmPassword} />}
@@ -173,14 +215,15 @@ export default function Welcome({ status, refresh, onCreated }: {
         <button className="btn btn-primary btn-l btn-wide" disabled={busy}>
           {busy ? (creating ? '正在创建，请稍候…' : '正在验证…') : creating ? '创建本地密码库' : mode === 'recovery' ? '重设主密码' : '解锁'}
         </button>
-        {creating && <button type="button" className="btn btn-l btn-wide" disabled={busy} onClick={() => { setLocal(undefined); setPassword(''); setConfirmPassword(''); setError(''); }}>返回网盘连接</button>}
+        {creating && <button type="button" className="btn btn-l btn-wide" disabled={busy} onClick={() => goToSetup()}>返回设置入口</button>}
       </form>
+      {!creating && !status.remoteKeyUpdate && mode !== 'recovery' && status.prf &&
+        <button type="button" className="btn btn-wide" disabled={busy} onClick={unlockWithSystem}><Ico of={Fingerprint} />系统解锁</button>}
     </div>
     {!creating && !status.remoteKeyUpdate && <div className="door-alt">
-      {status.prf && mode !== 'recovery' && <button type="button" className="btn btn-door" disabled={busy} onClick={unlockWithSystem}><Ico of={Fingerprint} />系统解锁</button>}
-      {status.pinEnabled && mode !== 'recovery' && <button type="button" className="btn btn-door" disabled={busy} onClick={() => switchMode(mode === 'pin' ? 'master' : 'pin')}>
+      {canUsePin && mode !== 'recovery' && <button type="button" className="btn btn-door" disabled={busy} onClick={() => switchMode(mode === 'pin' ? 'master' : 'pin')}>
         <Ico of={mode === 'pin' ? KeyRound : Hash} />{mode === 'pin' ? '使用主密码' : '使用 PIN'}</button>}
-      <button type="button" className="btn btn-door" disabled={busy} onClick={() => switchMode(mode === 'recovery' ? 'master' : 'recovery')}>
+      <button type="button" className="btn btn-door" disabled={busy} onClick={() => switchMode(mode === 'recovery' ? undefined : 'recovery')}>
         <Ico of={mode === 'recovery' ? Undo2 : LifeBuoy} />{mode === 'recovery' ? '返回解锁' : '使用应急恢复码'}</button>
     </div>}
     <p className="door-foot">{creating

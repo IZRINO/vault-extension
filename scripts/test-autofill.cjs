@@ -1,11 +1,12 @@
 const { chromium, expect } = require('@playwright/test');
 const { buildSync } = require('esbuild');
 const assert = require('node:assert/strict');
+const { createHmac } = require('node:crypto');
 const fs = require('node:fs/promises');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { evaluateNativePopup, waitForBuiltInFilters } = require('./browser-fixtures.cjs');
+const { evaluateNativePopup, extensionBuildHash, waitForBuiltInFilters, waitForSetupTab } = require('./browser-fixtures.cjs');
 const { observeOtpMessages } = require('./test-phase-2.cjs');
 
 const root = path.resolve(__dirname, '..');
@@ -22,11 +23,12 @@ const jsx = `
   import {createRoot} from 'react-dom/client';
   function App() {
     const [username, user] = useState(''), [password, pass] = useState(''), [step, next] = useState(0), [result, done] = useState('');
-    const multi = location.pathname === '/multi';
+    const multi = location.pathname === '/multi', staged = location.pathname === '/multi-staged';
+    const nextPage = location.pathname === '/multi-password';
     return <form onSubmit={event => {event.preventDefault(); done(username + ':' + password);}}>
       <h1>Local test login</h1>
-      {(!multi || !step) && <label>Account<input name="username" autoComplete="username" value={username} onChange={event => user(event.target.value)} /></label>}
-      {multi && !step ? <button type="button" onClick={() => next(1)}>Next</button> :
+      {!nextPage && <label>Account<input name="username" autoComplete="username" value={username} onChange={event => user(event.target.value)} /></label>}
+      {(multi || staged) && !step ? <button type="button" onClick={() => { if (multi) window.location.href = '/multi-password'; else next(1); }}>Next</button> :
         <><label>Password<input name="password" type="password" autoComplete="current-password" value={password} onChange={event => pass(event.target.value)} /></label><button>Log in</button></>}
       <output id="result">{result}</output>
       <label>Department<input name="department" defaultValue="" /></label>
@@ -95,7 +97,10 @@ async function server() {
     const url = new URL(request.url, 'http://localhost');
     response.setHeader('Content-Type', url.pathname === '/react.js' ? 'text/javascript' : 'text/html;charset=utf-8');
     if (url.pathname === '/react.js') return response.end(bundle);
-    if (url.pathname === '/frame') return response.end(html(`<h1>Unrelated top-level site</h1><iframe src="http://login.target.localhost:${instance.address().port}/controlled"></iframe>`));
+    if (url.pathname === '/frame') {
+      const childPath = url.searchParams.has('staged') ? '/multi-staged' : '/controlled';
+      return response.end(html(`<h1>Unrelated top-level site</h1><iframe src="http://login.target.localhost:${instance.address().port}${childPath}"></iframe>`));
+    }
     if (url.pathname === '/otp') return response.end(html(`<h1>Six-cell OTP</h1><form>${Array.from({ length: 6 }, (_, i) =>
       `<input class="otp" aria-label="Digit ${i + 1}" inputmode="numeric" type="tel" maxlength="1" ${i === 0 ? 'autocomplete="one-time-code"' : ''}>`).join('')}</form>
       <script>document.addEventListener('input',()=>{window.otpReady=[...document.querySelectorAll('.otp')].every(field=>field.value.length===1)})</script>`));
@@ -118,14 +123,18 @@ async function server() {
   return instance;
 }
 async function menu(page) {
-  await expect.poll(() => page.frames().filter(frame => frame.url().endsWith('/inline-menu.html')).length).toBe(1);
-  const frame = page.frames().find(frame => frame.url().endsWith('/inline-menu.html'));
+  await expect.poll(() => menuFrames(page).length).toBe(1);
+  const [frame] = menuFrames(page);
   await expect(frame.getByRole('heading')).toBeVisible();
-  const clipboard = frame.getByRole('checkbox', { name: '填充后复制时间验证码，30 秒后清理', exact: true });
-  if (await clipboard.count()) await clipboard.uncheck(); // Do not change the user's system clipboard in this fixture.
   return frame;
 }
+const menuFrames = page => page.frames().filter(frame => frame.url().endsWith('/inline-menu.html'));
+const menuGone = page => expect.poll(() => menuFrames(page).length).toBe(0);
 async function open(page, field) {
+  await field.click();
+  return menu(page);
+}
+async function openManually(page, field) {
   await field.click();
   const icon = page.locator('[data-vault-ui]');
   await expect(icon).toBeVisible();
@@ -133,11 +142,61 @@ async function open(page, field) {
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
   return menu(page);
 }
-async function confirm(frame) {
-  const checkbox = frame.getByRole('checkbox', { name: '我确认网站来源，允许本次操作' });
-  if (await checkbox.count()) await checkbox.check();
+function fixtureTimeCode(time) {
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(time / 30_000)));
+  const digest = createHmac('sha1', '12345678901234567890').update(counter).digest();
+  const digits = digest.readUInt32BE(digest[19] & 15) & 0x7fffffff;
+  return String(digits % 1_000_000).padStart(6, '0');
 }
-async function run(name, primary, secondary) {
+
+async function verifyDefaultTotpClipboard(page, vault, send, origin) {
+  const title = 'Clipboard fixture login';
+  const username = 'clipboard-fixture-user';
+  const password = 'Autofill-Fixture-Clipboard#204';
+  const totpUri = 'otpauth://totp/ClipboardFixture?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+  await send({ type: 'upsert', itemJson: JSON.stringify({
+    title, data: { kind: 'login', username, password, uris: [{ uri: origin }], totpUri },
+  }) });
+  const { id } = (await send({ type: 'list' })).find(item => item.title === title);
+  const url = `${origin}/plain`;
+  await page.goto(url);
+
+  // Compare the RFC test vector in the focused Vault tab. The next code is valid
+  // near a rollover, and the click can cross into the following time step.
+  await vault.bringToFront();
+  const now = Date.now();
+  const expected = [now, now + 30_000, now + 60_000].map(fixtureTimeCode);
+  const clipboard = () => vault.evaluate(async codes => {
+    const text = await navigator.clipboard.readText();
+    if (codes.includes(text)) return 'fixture';
+    return text === '' ? 'empty' : 'other';
+  }, expected);
+  assert.notEqual(await clipboard(), 'fixture', 'Clipboard already contains the current synthetic code');
+
+  await page.bringToFront();
+  const passwordField = page.getByLabel('Password', { exact: true });
+  const frame = await open(page, passwordField);
+  await expect(passwordField).toHaveValue('');
+  await frame.getByRole('button', { name: /Clipboard fixture login/ }).click();
+  await expect(passwordField).toHaveValue(password);
+  await expect(page.getByLabel('Account', { exact: true })).toHaveValue(username);
+  await expect(page).toHaveURL(url);
+  await menuGone(page);
+
+  await vault.bringToFront();
+  await expect.poll(clipboard, { timeout: 5000, intervals: [100, 250, 500] }).toBe('fixture');
+  const observedAt = performance.now();
+  await expect.poll(clipboard, { timeout: 45000, intervals: [250] }).toBe('empty');
+  assert(performance.now() - observedAt >= 27000, 'Vault cleared the autofilled code earlier than expected');
+  await expect.poll(() => vault.evaluate(async () =>
+    Object.hasOwn(await chrome.storage.session.get('clipboard'), 'clipboard'))).toBe(false);
+
+  await send({ type: 'trash', id, trashed: true });
+  await send({ type: 'delete', id });
+}
+
+async function run(name, primary, secondary, buildSha256) {
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'vault-autofill-'));
   let context;
   try {
@@ -160,6 +219,7 @@ async function run(name, primary, secondary) {
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
     await waitForBuiltInFilters(context, name);
     const id = new URL(worker.url()).host;
+    await (await waitForSetupTab(context, worker.url())).close();
     const vault = await context.newPage();
     await vault.goto(`chrome-extension://${id}/popup.html`);
     const send = message => vault.evaluate(async message => {
@@ -168,6 +228,11 @@ async function run(name, primary, secondary) {
       return reply.value;
     }, message);
     await send({ type: 'create', masterPassword: master });
+    assert.notEqual((await send({ type: 'status' })).autofillCopyOtpEnabled, false);
+    const page = await context.newPage();
+    await verifyDefaultTotpClipboard(page, vault, send, `http://127.0.0.1:${secondary.address().port}`);
+    await send({ type: 'set-autofill-copy-otp', enabled: false });
+    assert.equal((await send({ type: 'status' })).autofillCopyOtpEnabled, false);
     const origin = `http://login.target.localhost:${primary.address().port}`;
     const local = `http://127.0.0.1:${primary.address().port}`;
     const add = (title, url, protectedItem = false, totpUri = 'JBSWY3DPEHPK3PXP') => send({ type: 'upsert', itemJson: JSON.stringify({
@@ -178,7 +243,6 @@ async function run(name, primary, secondary) {
     await add('Fixture login', origin);
     await add('Protected login', origin, true);
     await add('Local port login', local);
-    const page = await context.newPage();
     await page.bringToFront();
     if (process.env.VAULT_NAV_DEBUG === '1') console.log('before navigation tabs:', await vault.evaluate(() => chrome.tabs.query({})));
     await page.goto(origin + '/controlled');
@@ -189,46 +253,84 @@ async function run(name, primary, secondary) {
     let frame = await open(page, page.getByLabel('Password', { exact: true }));
     assert(await page.evaluate(() => document.querySelector('[data-vault-ui]').shadowRoot === null));
     assert(!(await page.locator('body').innerText()).includes('Fixture login'));
-    await expect(frame.getByRole('button', { name: /Fixture login/ })).toBeDisabled();
-    await confirm(frame);
+    await expect(frame.getByRole('alert').filter({ hasText: '未加密连接' })).toBeVisible();
+    await expect(frame.getByRole('checkbox')).toHaveCount(0);
+    await expect(frame.getByRole('button', { name: /Fixture login/ })).toBeEnabled();
+    const password = page.getByLabel('Password', { exact: true });
+    // Suppress this fixture's implicit submit, which would click outside Vault
+    // and close the warning even when Vault did not consume Enter.
+    await password.evaluate(field => field.addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        field.dataset.enterReachedSite = String(event.isTrusted);
+      }
+    }, { once: true }));
+    await password.press('Enter');
+    await expect(password).toHaveAttribute('data-enter-reached-site', 'true');
+    await expect(password).toHaveValue('');
     await frame.getByRole('button', { name: /Fixture login/ }).click();
     await expect(page.getByLabel('Password', { exact: true })).toHaveValue(secret);
     await expect(page.getByLabel('Account', { exact: true })).toHaveValue('fixture-user');
     await expect(page.getByLabel('Department', { exact: true })).toHaveValue('Fixture department');
+    await menuGone(page);
+    assert.equal(await vault.evaluate(async () => Object.hasOwn(await chrome.storage.session.get('clipboard'), 'clipboard')), false);
     assert.deepEqual(await page.locator('.honey').evaluateAll(fields => fields.map(field => field.value)), ['', '', '']);
     await page.getByRole('button', { name: 'Log in', exact: true }).click();
     await expect(page.locator('#result')).toHaveText('fixture-user:' + secret);
     // Discard the optional save prompt before the next fixture.
     await page.goto(origin + '/multi');
     frame = await open(page, page.getByLabel('Account', { exact: true }));
-    await confirm(frame); await frame.getByRole('button', { name: /Fixture login/ }).click();
-    await frame.getByRole('button', { name: '仅填账号', exact: true }).click();
+    await frame.getByRole('button', { name: /Fixture login/ }).click();
     await expect(page.getByLabel('Account', { exact: true })).toHaveValue('fixture-user');
+    await menuGone(page);
     await page.getByRole('button', { name: 'Next', exact: true }).click();
+    await page.waitForURL('**/multi-password');
     await expect(page.getByLabel('Password', { exact: true })).toHaveValue('');
     frame = await open(page, page.getByLabel('Password', { exact: true }));
-    await confirm(frame); await frame.getByRole('button', { name: /Fixture login/ }).click();
+    await frame.getByRole('button', { name: /Fixture login/ }).click();
     await expect(page.getByLabel('Password', { exact: true })).toHaveValue(secret);
+
+    await page.goto(origin + '/multi-staged');
+    frame = await open(page, page.getByLabel('Account', { exact: true }));
+    await frame.getByRole('button', { name: /Fixture login/ }).click();
+    await expect(page.getByLabel('Account', { exact: true })).toHaveValue('fixture-user');
+    await menuGone(page);
+    await page.getByRole('button', { name: 'Next', exact: true }).click();
+    await expect(page.getByLabel('Password', { exact: true })).toHaveValue(secret);
+    await expect(page.locator('#result')).toHaveText('');
+
     await page.goto(origin + '/shadow');
     frame = await open(page, page.locator('#shadow input[type=password]'));
-    await confirm(frame); await frame.getByRole('button', { name: /Fixture login/ }).click();
+    await frame.getByRole('button', { name: /Fixture login/ }).click();
     await expect(page.locator('#shadow input[type=password]')).toHaveValue(secret);
 
     await page.goto(`http://evil.localhost:${primary.address().port}/frame`);
     const child = page.frames().find(frame => frame.url().includes('/controlled'));
-    await child.getByLabel('Password', { exact: true }).click();
-    const box = await child.getByLabel('Password', { exact: true }).boundingBox();
-    await page.mouse.click(box.x + box.width - 17, box.y + box.height / 2);
-    frame = await menu(page);
+    frame = await open(page, child.getByLabel('Password', { exact: true }));
     await expect(frame.getByRole('alert').filter({ hasText: /evil\.localhost/ })).toBeVisible();
-    await expect(frame.getByRole('button', { name: /Fixture login/ })).toBeDisabled();
+    await expect(frame.getByRole('button', { name: /Fixture login/ })).toBeEnabled();
+    await expect(frame.getByRole('checkbox')).toHaveCount(0);
     await page.screenshot({ path: path.join(output, `autofill-${name}-cross-frame.png`) });
-    await confirm(frame); await frame.getByRole('button', { name: /Fixture login/ }).click();
+    await frame.getByRole('button', { name: /Fixture login/ }).click();
     await expect(child.getByLabel('Password', { exact: true })).toHaveValue(secret);
+
+    await page.goto(`http://evil.localhost:${primary.address().port}/frame?staged`);
+    const childStep = page.frames().find(frame => frame.url().endsWith('/multi-staged'));
+    assert(childStep, 'The embedded multi-step form must have its own document');
+    frame = await open(page, childStep.getByLabel('Account', { exact: true }));
+    await expect(frame.getByRole('alert').filter({ hasText: /evil\.localhost/ })).toBeVisible();
+    await frame.getByRole('button', { name: /Fixture login/ }).click();
+    await expect(childStep.getByLabel('Account', { exact: true })).toHaveValue('fixture-user');
+    await expect(childStep.getByLabel('Password', { exact: true })).toHaveCount(0);
+    await menuGone(page);
+    await childStep.getByRole('button', { name: 'Next', exact: true }).click();
+    await expect(childStep.getByLabel('Password', { exact: true })).toHaveValue(secret);
+    await expect(childStep.locator('#result')).toHaveText('');
 
     await page.goto(`http://127.0.0.1:${secondary.address().port}/controlled`);
     frame = await open(page, page.getByLabel('Password', { exact: true }));
     await expect(frame.getByText('没有匹配的凭证。', { exact: false })).toBeVisible();
+    await expect(frame.getByRole('alert')).toHaveCount(0);
     assert.equal(await page.getByLabel('Password', { exact: true }).inputValue(), '');
 
     await add('Counter field fixture', origin, false, 'otpauth://hotp/Fixture?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&counter=0');
@@ -240,7 +342,7 @@ async function run(name, primary, secondary) {
     const endTotp = await observeOtpMessages(otpPages);
     await page.goto(origin + '/otp');
     frame = await open(page, page.getByLabel('Digit 1', { exact: true }));
-    await confirm(frame); await frame.getByRole('button', { name: /Fixture login/ }).click();
+    await frame.getByRole('button', { name: /Fixture login/ }).click();
     await expect.poll(() => page.evaluate(() => window.otpReady)).toBe(true);
     assert.match((await page.locator('.otp').evaluateAll(fields => fields.map(field => field.value).join(''))), /^\d{6}$/);
     const ordinaryPageOtpMessages = { totp: await endTotp() };
@@ -250,7 +352,6 @@ async function run(name, primary, secondary) {
       await page.goto(origin + '/otp-single');
       const input = page.getByLabel('One-time code');
       frame = await open(page, input);
-      await confirm(frame);
       await frame.getByRole('button', { name: new RegExp(title) }).click();
       await expect.poll(() => input.evaluate((field, kind) => kind === 'hotp'
         ? field.value === '755224' : /^[23456789BCDFGHJKMNPQRTVWXY]{5}$/.test(field.value), kind)).toBe(true);
@@ -260,7 +361,7 @@ async function run(name, primary, secondary) {
 
     await page.goto(origin + '/controlled');
     frame = await open(page, page.getByLabel('Password', { exact: true }));
-    await confirm(frame); await frame.getByRole('button', { name: /Protected login/ }).click();
+    await frame.getByRole('button', { name: /Protected login/ }).click();
     await frame.getByLabel('主密码', { exact: true }).fill(master);
     await frame.getByRole('button', { name: '验证并填充', exact: true }).click();
     await expect(page.getByLabel('Password', { exact: true })).toHaveValue(secret);
@@ -274,9 +375,11 @@ async function run(name, primary, secondary) {
     frame = await menu(page);
     await expect(frame.getByRole('heading', { name: '保存新凭证', exact: true })).toBeVisible();
     assert.equal((await send({ type: 'list' })).length, before, 'Capture must never save silently');
-    await confirm(frame);
-    await frame.getByRole('button', { name: '保存凭证', exact: true }).click();
+    await expect(frame.getByRole('alert')).toHaveCount(0);
+    await expect(frame.getByRole('button', { name: '保存凭证', exact: true })).toBeFocused();
+    await page.keyboard.press('Enter');
     await expect.poll(async () => (await send({ type: 'list' })).length).toBe(before + 1);
+    await menuGone(page);
     const created = (await send({ type: 'list' })).find(item => item.subtitle === 'new-fixture-account');
     assert.equal((await send({ type: 'get', id: created.id })).data.password, 'New-Captured-Fixture#2026');
     await page.goto(local + '/plain');
@@ -285,8 +388,10 @@ async function run(name, primary, secondary) {
     await page.getByRole('button', { name: 'Log in', exact: true }).click(); await page.waitForURL('**/success');
     frame = await menu(page);
     await expect(frame.getByRole('heading', { name: '更新网站密码', exact: true })).toBeVisible();
-    await confirm(frame); await frame.getByRole('button', { name: '确认更新密码', exact: true }).click();
+    await expect(frame.getByRole('button', { name: '确认更新密码', exact: true })).toBeFocused();
+    await page.keyboard.press('Enter');
     await expect.poll(async () => (await send({ type: 'get', id: created.id })).data.password).toBe('Changed-Captured-Fixture#2026');
+    await menuGone(page);
     assert.equal((await send({ type: 'get', id: created.id })).data.passwordHistory[0].password, 'New-Captured-Fixture#2026');
 
     const captureLogin = async (username, password) => {
@@ -313,7 +418,6 @@ async function run(name, primary, secondary) {
       frame = await captureLogin(username, changed);
       await expect(frame.getByRole('heading', { name: '更新网站密码', exact: true })).toBeVisible();
       assert(!JSON.stringify(await frame.locator('body').innerText()).includes('GEZDGNBV'));
-      await confirm(frame);
       await frame.getByLabel('主密码', { exact: true }).fill('Wrong fixture master password');
       await frame.getByRole('button', { name: '确认更新密码', exact: true }).click();
       await expect(frame.getByRole('alert').filter({ hasText: '主密码验证失败' })).toBeVisible();
@@ -339,7 +443,12 @@ async function run(name, primary, secondary) {
     assert.equal((await send({ type: 'list' })).length, checkout.length + 3);
 
     await page.goto(origin + '/controlled');
-    await page.getByLabel('Password', { exact: true }).click();
+    const loginField = page.getByLabel('Password', { exact: true });
+    frame = await open(page, loginField);
+    await expect(frame.getByRole('button', { name: /Fixture login/ })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await menuGone(page);
+    await expect(page.locator('[data-vault-ui]')).toBeVisible();
     await page.keyboard.press('Alt+Shift+L');
     frame = await menu(page);
     await frame.getByRole('button', { name: '关闭填充菜单', exact: true }).click();
@@ -415,27 +524,31 @@ async function run(name, primary, secondary) {
     await send({ type: 'upsert', itemJson: JSON.stringify({ title: 'Fixture checkout card',
       data: { kind: 'payment_card', cardholderName: 'Fixture User', cardNumber: '4111111111111111', expMonth: '11', expYear: '2030', cvv: '123' } }) });
     await page.goto(origin + '/card');
-    frame = await open(page, page.getByLabel('Card number', { exact: true }));
-    await confirm(frame); await frame.getByRole('button', { name: /Fixture checkout card/ }).click();
+    frame = await openManually(page, page.getByLabel('Card number', { exact: true }));
+    await frame.getByRole('button', { name: /Fixture checkout card/ }).click();
     await expect(page.getByLabel('Card number', { exact: true })).toHaveValue('4111111111111111');
     await expect(page.getByLabel('CVV', { exact: true })).toHaveValue('123');
     await expect(page.getByLabel('Expiry year', { exact: true })).toHaveValue('2030');
     await send({ type: 'upsert', itemJson: JSON.stringify({ title: 'Fixture identity',
       data: { kind: 'identity', fullName: 'Ada Fixture', email: 'fixture@example.com', city: 'Fixture City', postalCode: 'TEST1', country: 'GB' } }) });
     await page.goto(origin + '/identity');
-    frame = await open(page, page.getByLabel('Contact email', { exact: true }));
-    await confirm(frame); await frame.getByRole('button', { name: /Fixture identity/ }).click();
+    frame = await openManually(page, page.getByLabel('Contact email', { exact: true }));
+    await frame.getByRole('button', { name: /Fixture identity/ }).click();
     await expect(page.getByLabel('Full name', { exact: true })).toHaveValue('Ada Fixture');
     await expect(page.getByLabel('Contact email', { exact: true })).toHaveValue('fixture@example.com');
     await expect(page.getByLabel('City', { exact: true })).toHaveValue('Fixture City');
     await expect(page.getByRole('combobox', { name: 'Country', exact: true })).toHaveValue('GB');
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ browser: name, controlledReact: true, multiStep: true, honeyPotsEmpty: true,
-      closedShadow: true, openShadowForms: true, crossFrameConfirmation: true, portIsolation: true,
+    const report = { browser: name, version: context.browser().version(), buildSha256,
+      controlledReact: true, focusOpensMenu: true, multiStep: true, stagedWithoutSubmit: true, honeyPotsEmpty: true,
+      closedShadow: true, openShadowForms: true, crossFrameConfirmation: true, crossFrameStagedWithoutSubmit: true, portIsolation: true,
       splitOtp: true, ordinaryPageOtpMessages, protectedFill: true, customVisibleField: true, captureAfterNavigation: true, updatePasswordHistory: true,
       protectedPasswordOnlyCaptureBeyondMenuLimit: true, ambiguousCaptureBlocked: true, shortcutAndClose: true,
       encryptedSitePreferences: true, wildcardScopeAndPortIsolation: true, wildcardNativePopup: true,
-      paymentAndIdentity: true, errors }));
+      loopbackWithoutWarning: true, defaultTotpClipboardAndExpiry: true, globalClipboardOptOut: true,
+      saveAndUpdateByEnter: true, paymentAndIdentity: true, errors };
+    await fs.writeFile(path.join(output, `autofill-${name}.json`), JSON.stringify(report, null, 2) + '\n');
+    console.log(JSON.stringify(report));
   } catch (error) {
     for (const [index, page] of (context?.pages() ?? []).entries()) {
       console.error('failure page:', page.url(), 'frames:', page.frames().map(frame => frame.url()));
@@ -455,6 +568,9 @@ async function run(name, primary, secondary) {
   const primary = await server(), secondary = await server();
   try {
     await fs.mkdir(output, { recursive: true });
-    for (const name of process.argv.slice(2).length ? process.argv.slice(2) : ['edge', 'helium']) await run(name, primary, secondary);
+    const buildSha256 = await extensionBuildHash(extension);
+    for (const name of process.argv.slice(2).length ? process.argv.slice(2) : ['edge', 'helium'])
+      await run(name, primary, secondary, buildSha256);
+    assert.equal(await extensionBuildHash(extension), buildSha256, 'The production build changed during the autofill run');
   } finally { primary.close(); secondary.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

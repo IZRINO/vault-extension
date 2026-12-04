@@ -154,14 +154,31 @@ async function run(name) {
     const setupUrl = page.url();
     page.on('pageerror', error => errors.push(error.message));
     page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
-    await expect(page.getByRole('heading', { name: '连接网盘', exact: true })).toBeVisible();
+    const begin = page.getByRole('heading', { name: '开始使用 Vault', exact: true });
+    const createLocal = page.getByRole('button', { name: '创建本地密码库', exact: true });
+    const connect = page.getByRole('button', { name: '连接已有网盘', exact: true });
+    await expect(begin).toBeVisible();
+    for (const width of [400, 330]) {
+      await page.setViewportSize({ width, height: 600 });
+      await expect(createLocal).toBeVisible();
+      await expect(connect).toBeVisible();
+      await expect(page.getByRole('button', { name: '从本地备份恢复', exact: true })).toBeVisible();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+    await page.setViewportSize({ width: 900, height: 850 });
+    await expect(page.getByLabel('WebDAV 根地址', { exact: true })).toHaveCount(0);
+    await connect.click();
+    await expect(page.getByRole('heading', { name: '连接已有网盘', exact: true })).toBeFocused();
     const providers = page.getByLabel('服务商', { exact: true });
     await expect(providers).toHaveValue('nutstore');
     await expect(providers.locator('option')).toHaveText(['坚果云', 'Koofr', '自定义 WebDAV']);
     result.openedSetupOnInstall = true;
     await verifyReadOnlySetup(page);
     result.readOnlySetupProbe = true;
-    await page.getByRole('button', { name: '暂不配置，创建本地密码库', exact: true }).click();
+    await page.getByRole('button', { name: '返回设置入口', exact: true }).click();
+    await expect(begin).toBeVisible();
+    await createLocal.click();
+    await expect(page.getByLabel('主密码', { exact: true })).toBeFocused();
     await page.getByLabel('主密码', { exact: true }).fill('Browser-Test-Master#2026');
     await page.getByLabel('再次输入主密码').fill('Browser-Test-Master#2026');
     await page.getByRole('button', { name: '创建本地密码库', exact: true }).click();
@@ -196,11 +213,20 @@ async function run(name) {
     }));
     const persisted = await readFiles();
     const local = await page.evaluate(() => chrome.storage.local.get(null));
-    for (const marker of ['Browser-Secret_9981', 'Never-Persist-Plaintext#9981', 'example-bank.com']) {
+    const { lockedAccountIndex, ...otherLocal } = local;
+    const secret = 'Never-Persist-Plaintext#9981';
+    const title = 'Browser-Secret_9981';
+    for (const marker of [title, secret, 'example-bank.com']) {
       assert(!Buffer.from(persisted.head).toString().includes(marker));
       assert(!Buffer.from(persisted.snap).toString().includes(marker));
-      assert(!JSON.stringify(local).includes(marker));
+      assert(!JSON.stringify(otherLocal).includes(marker));
     }
+    assert(!JSON.stringify(lockedAccountIndex).includes(secret));
+    assert(!JSON.stringify(lockedAccountIndex).includes('example-bank.com'));
+    const projected = lockedAccountIndex.accounts.find(row => row.title === title);
+    assert(projected);
+    assert.deepEqual(Object.keys(projected).sort(), ['hasOtp', 'itemId', 'keys', 'requireReprompt', 'title', 'username']);
+    assert.equal(projected.username, 'test-user');
     result.encryptedPersistence = true;
     const cdp = await context.newCDPSession(page);
     let versions = [];
@@ -218,13 +244,25 @@ async function run(name) {
     const proof = { method: 'master', secret: 'Browser-Test-Master#2026' };
     await send({ type: 'create-pin', pin: '734928', proof });
     await send({ type: 'lock' });
-    await expect(page.getByRole('button', { name: '解锁', exact: true })).toBeVisible();
+    const pinField = page.getByLabel('本机 PIN', { exact: true });
+    await expect(pinField).toBeFocused();
+    await page.getByRole('button', { name: '使用应急恢复码', exact: true }).click();
+    await expect(page.getByLabel('应急恢复码', { exact: true })).toBeFocused();
+    await page.getByRole('button', { name: '返回解锁', exact: true }).click();
+    await expect(pinField).toBeFocused();
+    const recoveryPage = await context.newPage();
+    try {
+      await recoveryPage.goto(`chrome-extension://${id}/sidepanel.html?view=recover`);
+      await expect(recoveryPage.getByLabel('应急恢复码', { exact: true })).toBeFocused();
+      await expect(recoveryPage).toHaveURL(`chrome-extension://${id}/sidepanel.html`);
+      await recoveryPage.getByRole('button', { name: '返回解锁', exact: true }).click();
+      await expect(recoveryPage.getByLabel('本机 PIN', { exact: true })).toBeFocused();
+    } finally { await recoveryPage.close(); }
     for (let i = 0; i < 4; i++) await assert.rejects(send({ type: 'unlock-pin', pin: '111111' }));
-    await page.getByRole('button', { name: '使用 PIN', exact: true }).click();
-    await page.getByLabel('本机 PIN', { exact: true }).fill('111111');
+    await pinField.fill('111111');
     await page.getByRole('button', { name: '解锁', exact: true }).click();
     await expect(page.getByRole('alert')).toContainText('快捷解锁已移除');
-    await expect(page.getByLabel('主密码', { exact: true })).toBeVisible();
+    await expect(page.getByLabel('主密码', { exact: true })).toBeFocused();
     await expect(page.getByRole('button', { name: '使用 PIN', exact: true })).toHaveCount(0);
     await assert.rejects(send({ type: 'unlock-pin', pin: '734928' }));
     const settings = await page.evaluate(async () => (await chrome.storage.local.get('settings')).settings);
@@ -268,11 +306,33 @@ async function run(name) {
     await page.getByRole('dialog').getByRole('button', { name: '验证', exact: true }).click();
     await expect(page.getByRole('button', { name: '移除系统解锁', exact: true })).toBeVisible();
     assert((await send({ type: 'status' })).prf);
-    await send({ type: 'lock' });
+    await send({ type: 'create-pin', pin: '734928', proof: newProof });
     await page.reload();
+    await page.getByRole('button', { name: /Browser-Secret_9981.*打开前需要验证/ }).click();
+    const verification = page.getByRole('dialog', { name: '再次验证身份' });
+    await expect(verification.getByLabel('本机 PIN', { exact: true })).toBeFocused();
+    await verification.getByLabel('验证方式').selectOption('master');
+    await expect(verification.getByLabel('主密码', { exact: true })).toBeFocused();
+    await verification.getByLabel('验证方式').selectOption('pin');
+    await expect(verification.getByLabel('本机 PIN', { exact: true })).toBeFocused();
+    await verification.getByRole('button', { name: '系统解锁', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Browser-Secret_9981', exact: true })).toBeVisible();
+    result.protectedEntryPinFocusAndSystemVerification = true;
+    await send({ type: 'lock' });
+    const lockedPopup = await context.newPage();
+    try {
+      await lockedPopup.setViewportSize({ width: 400, height: 600 });
+      await lockedPopup.goto(`chrome-extension://${id}/popup.html`);
+      await expect(lockedPopup.getByLabel('本机 PIN', { exact: true })).toBeFocused();
+      await expect(lockedPopup.getByRole('button', { name: '系统解锁', exact: true })).toBeVisible();
+      assert(await lockedPopup.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    } finally { await lockedPopup.close(); }
+    await page.reload();
+    await expect(pinField).toBeFocused();
     await page.getByRole('button', { name: '系统解锁', exact: true }).click();
     await expect(page.getByRole('button', { name: '密码库', exact: true })).toBeVisible();
     await send({ type: 'remove-prf' });
+    await send({ type: 'remove-pin' });
     await page.reload();
     await cdp.send('WebAuthn.removeVirtualAuthenticator', authenticator);
     authenticator = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {

@@ -1,12 +1,12 @@
 const { chromium, expect } = require('@playwright/test');
 const assert = require('node:assert/strict');
-const { createHash } = require('node:crypto');
+const { createHash, generateKeyPairSync, randomBytes, randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const fs = require('node:fs/promises');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { extensionBuildHash, waitForBuiltInFilters, waitForSetupTab } = require('./browser-fixtures.cjs');
+const { evaluateNativePopup, extensionBuildHash, waitForBuiltInFilters, waitForSetupTab } = require('./browser-fixtures.cjs');
 const { webdavFixture } = require('./webdav-fixture.cjs');
 
 const root = path.resolve(__dirname, '..');
@@ -22,6 +22,8 @@ const backupPassword = 'Synthetic-Wave-Four-Archive#284';
 const title = 'WaveFourFixtureExactCredential';
 const username = 'WaveFourFixtureExactAccount';
 const password = 'WaveFourFixturePassword#903';
+const note = 'WaveFourPrivateFixtureNote';
+const totpSeed = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
 const fields = {
   form: 'WaveFourPrivateFormLocator',
   user: 'WaveFourPrivateBadgeEntry',
@@ -41,6 +43,34 @@ const pickerHost = '[data-vault-mark-picker]';
 const fillHost = '[data-vault-ui]';
 const masterProof = (secret = master) => ({ method: 'master', secret });
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function registerSecret(text, bytes) {
+  const spellings = new Set([text]);
+  if (bytes) {
+    spellings.add(bytes.toString('base64'));
+    spellings.add(bytes.toString('base64url'));
+    spellings.add(bytes.toString('hex'));
+    needles.push(Buffer.from(bytes));
+  }
+  for (const spelling of spellings) {
+    samples.push(spelling);
+    needles.push(...encoding(spelling));
+  }
+}
+
+function registerRecoveryCode(code) {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  assert(typeof code === 'string' && /^(?:[A-HJ-NP-Z2-9]{4}-){12}[A-HJ-NP-Z2-9]{4}$/.test(code),
+    'Expected a new synthetic recovery code');
+  const compact = code.replaceAll('-', '');
+  // The final four bits are the checksum. Scan the original 32-byte secret too.
+  const bits = Array.from(compact, character => alphabet.indexOf(character).toString(2).padStart(5, '0')).join('');
+  const raw = Buffer.from(bits.slice(0, 256).match(/.{8}/g).map(byte => Number.parseInt(byte, 2)));
+  try {
+    registerSecret(code);
+    registerSecret(compact, raw);
+  } finally { raw.fill(0); }
+}
 
 async function listen(server) {
   server.listen(0, '127.0.0.1');
@@ -113,7 +143,7 @@ async function browser(name, profiles, contexts, fixture, label = name) {
   const context = await chromium.launchPersistentContext(profile, {
     executablePath, headless: name !== 'helium' && process.env.VAULT_HEADED !== '1',
     viewport: { width: 820, height: 710 },
-    args: [`--disable-extensions-except=${install}`, `--load-extension=${install}`, '--no-proxy-server'],
+    args: [`--disable-extensions-except=${install}`, `--load-extension=${install}`, '--no-proxy-server', '--enable-unsafe-extension-debugging'],
   });
   contexts.add(context);
   const isVaultWorker = worker => worker.url().startsWith('chrome-extension://') && worker.url().endsWith('/background.js');
@@ -184,11 +214,11 @@ async function markPassword(device, passwordField, previous) {
   return result;
 }
 
-async function adopt(device, mark) {
-  assert(mark.pending && !mark.enabled);
-  const response = await device.send({ type: 'mark-enable', page: await device.current(), key: markKey(mark), enabled: true }, 'vault-autofill');
+async function setMarkEnabled(device, mark, enabled) {
+  const response = await device.send({ type: 'mark-enable', page: await device.current(), key: markKey(mark), enabled }, 'vault-autofill');
   const selected = response.marks.find(entry => entry.id === mark.id);
-  assert(selected?.enabled && !selected.pending);
+  assert.equal(selected?.enabled, enabled);
+  assert.equal(selected.pending, undefined);
   assert.equal(selected.contentId, mark.contentId);
   return selected;
 }
@@ -197,27 +227,32 @@ function menuFrames(page) {
   return page.frames().filter(frame => frame.url().endsWith('/inline-menu.html'));
 }
 
+async function visibleAccount(page) {
+  await expect.poll(() => menuFrames(page).length).toBe(1);
+  const [menu] = menuFrames(page);
+  const account = menu.getByText(title, { exact: true });
+  await expect(account).toBeVisible();
+  await expect(menu.getByRole('checkbox')).toHaveCount(0);
+  return account;
+}
+
 async function menuFor(device, id) {
   const { page } = device;
   await page.bringToFront();
-  await page.locator(`#${id}`).click();
-  const icon = page.locator(fillHost);
-  await expect(icon).toBeVisible();
-  const box = await icon.boundingBox();
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  await expect.poll(() => menuFrames(page).length).toBe(1);
-  const [menu] = menuFrames(page);
-  const candidate = menu.getByRole('button', { name: new RegExp(title) });
-  await expect(candidate).toBeVisible();
-  const confirmation = menu.getByRole('checkbox', { name: '我确认网站来源，允许本次操作' });
-  if (await confirmation.count()) await confirmation.check();
-  return { candidate, menu };
+  const field = page.locator(`#${id}`);
+  await field.click();
+  const account = await visibleAccount(page);
+  await expect(field).toBeFocused();
+  await expect(field).toHaveValue('');
+  return account;
 }
 
 async function fill(device, id) {
-  const { candidate } = await menuFor(device, id);
-  await candidate.click();
+  await menuFor(device, id);
+  await device.page.keyboard.press('ArrowDown');
+  await device.page.keyboard.press('Enter');
   await expect(device.page.locator(`#${id}`)).toHaveValue(password);
+  await expect.poll(() => menuFrames(device.page).length).toBe(0);
 }
 
 async function noFill(device, id) {
@@ -237,9 +272,7 @@ async function noFill(device, id) {
 }
 
 async function scanLocal(device) {
-  return device.view.evaluate(async samples => {
-    const encoder = new TextEncoder();
-    const needles = samples.flatMap(sample => [encoder.encode(sample), Uint8Array.from([...sample].flatMap(char => [char.charCodeAt(0), 0]))]);
+  return device.view.evaluate(async ({ samples, needles, title, username }) => {
     const contains = (bytes, needle) => bytes.some((byte, index) => byte === needle[0] &&
       needle.every((value, offset) => bytes[index + offset] === value));
     const hasBytes = bytes => needles.some(needle => contains(bytes, needle));
@@ -257,29 +290,98 @@ async function scanLocal(device) {
     });
     const db = await read(indexedDB.open('vault-extension'));
     try {
-      const stores = ['vault', 'remoteState', 'pendingWal'];
+      const stores = Array.from(db.objectStoreNames);
       const tx = db.transaction(stores, 'readonly');
-      const [active, anchors, wal] = await Promise.all([
-        read(tx.objectStore('vault').get('active')), read(tx.objectStore('remoteState').getAll()),
-        read(tx.objectStore('pendingWal').getAll()),
+      const [active, records] = await Promise.all([
+        read(tx.objectStore('vault').get('active')),
+        Promise.all(stores.map(async name => {
+          const store = tx.objectStore(name);
+          const [keys, rows] = await Promise.all([read(store.getAllKeys()), read(store.getAll())]);
+          return [name, { rows: rows.length, hits: keys.filter(has).length + rows.filter(has).length }];
+        })),
       ]);
       if (!(active?.snap instanceof Uint8Array) || !active.snap.length) throw new Error('No encrypted active snapshot');
+      const storesScan = Object.fromEntries(records);
       const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', active.snap));
       const storage = await chrome.storage.local.get(null);
+      const index = storage.lockedAccountIndex;
+      const fieldsAre = (record, allowed) => !!record && typeof record === 'object' && !Array.isArray(record) &&
+        Object.keys(record).length === allowed.length && allowed.every(key => Object.hasOwn(record, key));
+      const digest = /^[a-f0-9]{64}$/;
+      const indexValid = index === undefined ||
+        (fieldsAre(index, ['version', 'state', 'blocked', 'accounts', 'checksum']) && index.version === 1 &&
+          digest.test(index.state) && digest.test(index.checksum) && Array.isArray(index.blocked) &&
+          index.blocked.every(key => /^b:[a-f0-9]{64}$/.test(key)) &&
+          Array.isArray(index.accounts) && index.accounts.every(row =>
+            fieldsAre(row, ['itemId', 'title', 'username', 'hasOtp', 'requireReprompt', 'keys']) &&
+            typeof row.itemId === 'string' && typeof row.title === 'string' && typeof row.username === 'string' &&
+            typeof row.hasOtp === 'boolean' && typeof row.requireReprompt === 'boolean' &&
+            Array.isArray(row.keys) && row.keys.every(key => /^(?:[doex]|p[1-9][0-9]{0,3}):[a-f0-9]{64}$/.test(key)) &&
+            !has({ ...row, title: row.title === title ? '' : row.title, username: row.username === username ? '' : row.username })));
       return {
         snapshotHash: Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join(''),
-        snapshotBytes: active.snap.byteLength, anchors: anchors.length, walRows: wal.length,
-        activeHits: Number(has(active)), anchorHits: anchors.filter(has).length, walHits: wal.filter(has).length,
-        storageHits: Object.entries(storage).filter(([key, value]) => has(key) || has(value)).length,
+        snapshotBytes: active.snap.byteLength, anchors: storesScan.remoteState.rows, walRows: storesScan.pendingWal.rows,
+        activeHits: Number(has(active)), anchorHits: storesScan.remoteState.hits, walHits: storesScan.pendingWal.hits,
+        indexedDbStores: storesScan,
+        storageHits: Object.entries(storage).filter(([key, value]) => key === 'lockedAccountIndex' ? !indexValid : has(key) || has(value)).length,
+        indexedAccountCount: index?.accounts?.length ?? 0,
         legacyLoginMarksPresent: Object.hasOwn(storage, 'loginMarksSealed'),
       };
     } finally { db.close(); }
-  }, samples);
+  }, { samples, needles: needles.map(needle => [...needle]), title, username });
 }
 
 function assertLocalScan(result) {
   assert.equal(result.activeHits + result.anchorHits + result.walHits + result.storageHits, 0);
+  assert(Object.values(result.indexedDbStores).every(store => store.hits === 0), 'Synthetic plaintext in a local IndexedDB store');
   assert.equal(result.legacyLoginMarksPresent, false);
+}
+
+async function addCredential(device, origin) {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const der = privateKey.export({ format: 'der', type: 'pkcs8' });
+  const scalar = Buffer.from(privateKey.export({ format: 'jwk' }).d, 'base64url');
+  let bytes;
+  try {
+    registerSecret(note);
+    registerSecret(totpSeed, Buffer.from('12345678901234567890', 'ascii'));
+    registerSecret(der.toString('base64url'), der);
+    // The internal Passkey bundle stores the scalar without the PKCS#8 envelope.
+    registerSecret(scalar.toString('base64url'), scalar);
+    bytes = [...Buffer.from(JSON.stringify({ encrypted: false, items: [{
+      type: 1, id: randomUUID(), name: title, notes: note, login: {
+        username, password, uris: [{ uri: origin }], totp: totpSeed, fido2Credentials: [{
+          credentialId: randomBytes(32).toString('base64url'), rpId: 'localhost',
+          userHandle: Buffer.from(username).toString('base64url'), userName: username,
+          keyType: 'public-key', keyAlgorithm: 'ECDSA', discoverable: true, counter: '0',
+          keyValue: der.toString('base64url'),
+        }],
+      },
+    }] }))];
+    const input = { format: 'bitwarden', bytes };
+    const preview = await device.send({ type: 'preview-migration', ...input });
+    assert.deepEqual([preview.ready, preview.passkeys, preview.ignoredPasskeys, preview.ignoredOtp], [1, 1, 0, 0]);
+    assert.equal(await device.send({ type: 'import-migration', ...input, stamp: preview.stamp, proof: masterProof() }), 1);
+  } finally {
+    bytes?.fill(0);
+    der.fill(0);
+    scalar.fill(0);
+  }
+}
+
+async function verifyCredential(device, secret) {
+  const items = await device.send({ type: 'list' });
+  assert.equal(items.length, 1);
+  const [item] = items;
+  assert(item.title === title && item.kind === 'login' && item.hasTotp, 'Synthetic login and its TOTP must be present');
+  const detail = await device.send({ type: 'get-edit', id: item.id });
+  assert(detail.note === note && detail.data.password === password && detail.data.username === username &&
+    typeof detail.data.totpUri === 'string' && new URL(detail.data.totpUri).searchParams.get('secret') === totpSeed,
+  'Protected login data must survive the authenticated transfer');
+  const { passkeys, skippedPasskeys } = await device.send({ type: 'export-migration', format: 'bitwarden',
+    encrypted: true, password: backupPassword, proof: masterProof(secret) });
+  assert.deepEqual([passkeys, skippedPasskeys], [1, 0]);
+  return { entries: items.length, passkeys, passwordAndTotpAndNoteRetained: true };
 }
 
 async function verifyBackup(source, receiver, initial) {
@@ -324,16 +426,101 @@ async function verifyBackup(source, receiver, initial) {
     repeatedPreviewIdentical: true, pendingLocalAdoption: true, localStorage: scan };
 }
 
+async function verifyCredentialBackup(source, receiver) {
+  const archive = await source.send({ type: 'export', password: backupPassword, proof: masterProof() });
+  const bytes = Buffer.from(archive.bytes);
+  assert(bytes.length > 0 && needles.every(needle => !bytes.includes(needle)), 'Credential archive contains synthetic plaintext');
+  const input = { bytes: archive.bytes, password: backupPassword, proof: masterProof(targetMaster) };
+  const preview = await receiver.send({ type: 'preview-vaultpack', ...input });
+  assert.equal(preview.added, 1);
+  assert.equal(await receiver.send({ type: 'import', ...input, stamp: preview.stamp }), 1);
+  const credential = await verifyCredential(receiver, targetMaster);
+  const scan = await scanLocal(receiver);
+  assertLocalScan(scan);
+  return { bytes: bytes.length, sha256: digest(bytes), plaintextMatches: 0, restored: credential, localStorage: scan };
+}
+
+async function verifyDiagnosticNavigation(device) {
+  const { context, view, url, origin } = device;
+  const popupUrl = new URL('/popup.html', view.url());
+  const cdp = await context.browser().newBrowserCDPSession();
+  const targets = async type => (await cdp.send('Target.getTargets', { filter: [{ type, exclude: false }] })).targetInfos;
+  let popup;
+  try {
+    const before = new Set((await targets('page')).map(target => target.targetId));
+    const tab = (await targets('tab')).find(target => target.url === url);
+    assert(tab, 'The disputed form must be in the current toolbar tab');
+    await cdp.send('Extensions.triggerAction', { id: popupUrl.host, targetId: tab.targetId });
+    await expect.poll(async () => {
+      popup = (await targets('page')).find(target => target.url === popupUrl.href && !before.has(target.targetId));
+      return !!popup;
+    }, { timeout: 6000, message: `${device.name}: open the native Vault Popup for the disputed form` }).toBe(true);
+    const inspect = (fn, ...args) => evaluateNativePopup(cdp, popup.targetId, `(${fn})(...${JSON.stringify(args)})`);
+    // Wave 2 uses DOM activation in the native Popup target for its diagnostic controls.
+    const click = (selector, label) => expect.poll(() => inspect((selector, label) => {
+      const node = [...document.querySelectorAll(selector)].find(node =>
+        node.textContent.trim() === label && !node.disabled && node.getAttribute('aria-disabled') !== 'true' &&
+        node.getClientRects().length > 0);
+      if (!node) return false;
+      node.click();
+      return true;
+    }, selector, label), { message: `${device.name}: activate visible ${label}` }).toBe(true);
+    const diagnostic = '存在待裁决的登录框标记。此表单已暂停填充。';
+    const focus = () => inspect(() => {
+      const panel = [...document.querySelectorAll('.current-site details')].find(node =>
+        node.querySelector('summary')?.textContent.trim() === '填充诊断');
+      return {
+        opened: panel?.open === true && panel.getClientRects().length > 0,
+        status: panel?.querySelector('[role="status"]')?.textContent.trim(),
+        returned: document.activeElement?.textContent.trim() === '前往裁决' &&
+          panel?.contains(document.activeElement) === true,
+      };
+    });
+    await click('.current-site summary', '填充诊断');
+    await expect.poll(focus).toMatchObject({ opened: true, status: diagnostic });
+    await click('.current-site button', '前往裁决');
+    await expect.poll(() => inspect((origin, candidateIds) => {
+      const summary = document.activeElement;
+      const details = summary?.closest('.mark-review details');
+      const candidates = details?.querySelector('.mark-comparison')?.textContent ?? '';
+      return summary?.tagName === 'SUMMARY' && summary.textContent.trim() === `${origin} · 2 版` &&
+        details?.open === true && candidateIds.every(id => candidates.includes(id));
+    }, origin, [fields.edge, fields.helium]), { message: `${device.name}: open and focus the matching candidate` }).toBe(true);
+    const viewport = await inspect(() => ({ width: innerWidth, height: innerHeight }));
+    await click('.sync-conflicts button', '返回');
+    await expect.poll(focus, { message: `${device.name}: return to the focused diagnostic action` })
+      .toEqual({ opened: true, status: diagnostic, returned: true });
+    return { context: 'native-popup', viewport, candidateFocused: true, returnedToDiagnostic: true };
+  } finally {
+    if (popup) await cdp.send('Target.closeTarget', { targetId: popup.targetId }).catch(() => undefined);
+    await cdp.detach();
+  }
+}
+
 async function verifyConflict(edge, helium, dav, original) {
   const received = (await marks(helium))[0];
   assert.equal(received.id, original.id);
-  assert(received.pending && !received.enabled);
-  await noFill(helium, fields.original);
-  const adopted = await adopt(helium, received);
+  assert(received.enabled && !received.pending);
   await fill(helium, fields.original);
   await helium.page.reload();
+  const paused = await setMarkEnabled(helium, received, false);
+  assert((await marks(edge))[0].enabled);
+  await noFill(helium, fields.original);
+  const enabled = await setMarkEnabled(helium, paused, true);
+  await helium.page.reload();
+  await menuFor(helium, fields.original);
+  await helium.page.keyboard.press('Escape');
+  await expect.poll(() => menuFrames(helium.page).length).toBe(0);
+  const icon = helium.page.locator(fillHost);
+  await expect(icon).toBeVisible();
+  const box = await icon.boundingBox();
+  await helium.page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await (await visibleAccount(helium.page)).click();
+  await expect(helium.page.locator(`#${fields.original}`)).toHaveValue(password);
+  await expect.poll(() => menuFrames(helium.page).length).toBe(0);
+  await helium.page.reload();
   const edgeEdit = await markPassword(edge, fields.edge, original);
-  const heliumEdit = await markPassword(helium, fields.helium, adopted);
+  const heliumEdit = await markPassword(helium, fields.helium, enabled);
   assert.notEqual(edgeEdit.contentId, heliumEdit.contentId);
   assert.equal(edgeEdit.revision, heliumEdit.revision);
   await sync(edge);
@@ -352,12 +539,14 @@ async function verifyConflict(edge, helium, dav, original) {
   const scanDuringConflict = await scanLocal(edge);
   assertLocalScan(scanDuringConflict);
 
+  const diagnosticNavigation = {};
   for (const device of [edge, helium]) {
     const page = await device.current();
     const diagnosis = await device.send({ type: 'diagnose',
       page: { tabId: page.tabId, windowId: page.windowId, origin: device.origin } }, 'vault-autofill');
     assert.equal(diagnosis.state, 'mark-conflict');
     assert.equal(diagnosis.conflict, (await controversies(device)).conflicts[0].ids[0]);
+    diagnosticNavigation[device.name] = await verifyDiagnosticNavigation(device);
     await noFill(device, fields.ordinary);
     await fill(device, fields.other);
     await expect(device.page.locator(`#${fields.ordinary}`)).toHaveValue('');
@@ -375,17 +564,16 @@ async function verifyConflict(edge, helium, dav, original) {
   assert([...dav.objects.keys()].filter(key => versionRecord.test(key)).length > prior);
   assert.equal((await sync(helium)).pending, false);
   const [remotelyResolved] = await marks(helium);
-  assert(remotelyResolved.pending && !remotelyResolved.enabled);
+  assert(remotelyResolved.enabled && !remotelyResolved.pending);
   assert.equal(remotelyResolved.contentId, resolved.contentId);
   assert.deepEqual((await controversies(helium)).conflicts, []);
-  await noFill(helium, fields.edge);
-  await adopt(helium, remotelyResolved);
   await fill(helium, fields.edge);
   assert.equal((await sync(helium)).pending, false);
   assert.deepEqual((await controversies(helium)).conflicts, []);
-  return { crossDeviceAdoption: true, candidateCount: row.versions.length, staleMenuClosed: true,
-    bothDiagnostics: 'mark-conflict', ordinaryRecognitionPaused: true, independentFormFilled: true,
-    staleDecisionRejected: true, remoteResolutionReadopted: true, repeatedPullStayedResolved: true, scanDuringConflict };
+  return { receivedEnabled: true, perDevicePause: true, focusOpenedAndKeyboardFilled: true, escapeIconReopened: true,
+    candidateCount: row.versions.length, staleMenuClosed: true,
+    bothDiagnostics: 'mark-conflict', diagnosticNavigation, ordinaryRecognitionPaused: true, independentFormFilled: true,
+    staleDecisionRejected: true, remoteResolutionEnabled: true, repeatedPullStayedResolved: true, scanDuringConflict };
 }
 
 async function verifyHistory(edge, helium, dav, olderId) {
@@ -407,17 +595,34 @@ async function verifyHistory(edge, helium, dav, olderId) {
   assert.equal(await restore(selected.stamp, true), 1);
   assert.equal([...dav.objects.keys()].filter(key => versionRecord.test(key)).length, prior + 1);
   assert.equal((await sync(helium)).pending, false);
-  for (const device of [edge, helium]) {
-    const [restored] = await marks(device);
-    assert.equal(restored.fields.password.id, fields.original);
-    assert(restored.pending && !restored.enabled);
-  }
+  const [restoredHere] = await marks(edge);
+  const [restoredPeer] = await marks(helium);
+  assert.equal(restoredHere.fields.password.id, fields.original);
+  assert.equal(restoredPeer.fields.password.id, fields.original);
+  assert(restoredHere.pending && !restoredHere.enabled);
+  assert(restoredPeer.enabled && !restoredPeer.pending);
+  await noFill(edge, fields.original);
+  await helium.page.reload();
+  await fill(helium, fields.original);
   return { defaultRetainedCurrentMark: true, optionBoundConfirmation: true, publishedNewVersion: true,
-    replaced: selected.loginMarks.changed, bothDevicesAwaitAdoption: true };
+    replaced: selected.loginMarks.changed, restoringDeviceAwaitsAdoption: true, peerAppliedPublishedVersion: true };
+}
+
+async function verifyDeletion(edge, helium) {
+  const [restored] = await marks(edge);
+  await edge.send({ type: 'mark-delete', page: await edge.current(), key: markKey(restored) }, 'vault-autofill');
+  assert.deepEqual(await marks(edge), []);
+  assert.equal((await sync(edge)).pending, false);
+  assert.equal((await sync(helium)).pending, false);
+  assert.deepEqual(await marks(helium), []);
+  await helium.page.reload();
+  await noFill(helium, fields.original);
+  return { localAndRemoteDeleted: true };
 }
 
 async function create(device, secret) {
-  await device.send({ type: 'create', masterPassword: secret, calibrate: false });
+  const { recoveryCode } = await device.send({ type: 'create', masterPassword: secret, calibrate: false });
+  registerRecoveryCode(recoveryCode);
   await device.send({ type: 'set-autolock', minutes: null });
 }
 
@@ -446,10 +651,10 @@ async function main() {
     try {
       await create(receiver, targetMaster);
       report.backup = await verifyBackup(edge, receiver, original);
+      steps('credential backup and synthetic secret scan');
+      await addCredential(edge, fixture.origin);
+      report.credentialBackup = await verifyCredentialBackup(edge, receiver);
     } finally { await receiver.close(); }
-    await edge.send({ type: 'upsert', itemJson: JSON.stringify({
-      title, data: { kind: 'login', username, password, uris: [{ uri: fixture.origin }] },
-    }) });
     steps('whole-pack genesis and join');
     await edge.send({ type: 'webdav-create', input: recorder.input, masterPassword: master, deviceName: 'Wave Four Edge' });
     const root = dav.objects.get(rootRecord);
@@ -469,11 +674,14 @@ async function main() {
     if (options) await helium.send({ type: 'webdav-site-rules-choice', use: false, stamp: options.stamp });
     await helium.send({ type: 'webdav-enable-write', masterPassword: master });
     assert.equal((await helium.send({ type: 'webdav-status' })).writeVerified, true);
+    report.syncedCredential = await verifyCredential(helium, master);
 
-    steps('adoption, concurrent edits, diagnostics and resolution');
+    steps('same-vault enablement, concurrent edits, diagnostics and resolution');
     report.conflict = await verifyConflict(edge, helium, dav, original);
     steps('history preview, option binding and publication');
     report.history = await verifyHistory(edge, helium, dav, initialVersion);
+    steps('synchronized mark deletion');
+    report.deletion = await verifyDeletion(edge, helium);
     steps('raw bytes and local persistence');
     const local = await Promise.all([scanLocal(edge), scanLocal(helium)]);
     for (const scan of local) assertLocalScan(scan);
@@ -486,7 +694,9 @@ async function main() {
     const plaintext = recorder.bodies.filter(body => body.plaintext);
     assert.deepEqual(plaintext, [], 'Synthetic plaintext leaked in raw loopback traffic');
     report.encryption = { local, persistedRemoteObjects: dav.objects.size, rawBodies: recorder.bodies.length,
-      rawPackageBodies: traffic.length, plaintextMatches: plaintext.length };
+      rawPackageBodies: traffic.length, plaintextMatches: plaintext.length,
+      sampleKinds: ['loginMarkLocator', 'password', 'totpSeed', 'note', 'passkeyPrivateKey', 'recoveryCode'],
+      recoveryCodeCount: 2 };
     report.outcome = 'passed';
   } catch (error) {
     report.failure = { stage: report.steps.at(-1), message: String(error.message ?? error) };

@@ -1,16 +1,22 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { fillControls, setValue, type Control } from './autofill-dom';
+import type { LoginMark } from './login-marks';
+import { stagedForm, stagedPassword } from './staged-login-dom';
 
 const page = 'https://login.example.test/signin';
 
 class FixtureForm {
   id = '';
   name = '';
+  isConnected = true;
   actionValue = page;
   methodValue = 'post';
+  fields: FixtureInput[] = [];
+  get elements() { return this.fields; }
   get action() { return this.actionValue; }
   get method() { return this.methodValue; }
   getAttribute(name: string) { return name === 'name' && this.name ? this.name : null; }
+  querySelectorAll() { return this.fields; }
 }
 
 class FixtureInput extends EventTarget {
@@ -21,6 +27,7 @@ class FixtureInput extends EventTarget {
   id = 'password';
   disabled = false;
   readOnly = false;
+  maxLength = -1;
   isConnected = true;
   focused = false;
   private text = '';
@@ -41,6 +48,8 @@ class FixtureInput extends EventTarget {
 beforeEach(() => {
   vi.stubGlobal('HTMLFormElement', FixtureForm);
   vi.stubGlobal('HTMLInputElement', FixtureInput);
+  vi.stubGlobal('HTMLButtonElement', class {});
+  vi.stubGlobal('Element', FixtureForm);
   vi.stubGlobal('InputEvent', Event);
   vi.stubGlobal('innerWidth', 800);
   vi.stubGlobal('innerHeight', 600);
@@ -89,6 +98,112 @@ it('does not fill a password moved to another form after writing the username', 
   expect(password.value).toBe('');
 });
 
+function markedSteps() {
+  const form = Object.assign(new FixtureForm(), { id: 'sign-in' });
+  const username = Object.assign(new FixtureInput(), { form, id: 'step-one', name: '', type: 'text', autocomplete: 'off' });
+  const password = Object.assign(new FixtureInput(), { form, id: 'step-two', name: '', autocomplete: 'new-password' });
+  class FixtureDocument {
+    forms = [form];
+    elementFromPoint(_x: number, y: number) { return form.fields[Math.floor(y / 32)]; }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+  }
+  const document = new FixtureDocument();
+  Object.assign(form, { ownerDocument: document });
+  const mount = (...fields: FixtureInput[]) => {
+    form.fields = fields;
+    for (const [index, field] of fields.entries()) {
+      field.setRoot(document);
+      field.getBoundingClientRect = () =>
+        ({ left: 0, top: index * 32, right: 200, bottom: index * 32 + 24, width: 200, height: 24 });
+    }
+  };
+  vi.stubGlobal('Node', class {
+    getRootNode() { return document; }
+    contains(this: FixtureForm, field: FixtureInput) { return this.fields.includes(field); }
+  });
+  vi.stubGlobal('Document', FixtureDocument);
+  vi.stubGlobal('ShadowRoot', class {});
+  vi.stubGlobal('document', document);
+  mount(username);
+  const rule = { version: 1, revision: 1, enabled: true, route: 'fixture-route', origin: new URL(page).origin, form: { id: form.id } } as const;
+  const usernameMark: LoginMark = { ...rule, id: 'username-mark', fields: { username: { id: username.id, type: 'text' } } };
+  const passwordMark: LoginMark = { ...rule, id: 'password-mark', fields: { password: { id: password.id, type: 'password' } } };
+  return { form, username, password, usernameMark, passwordMark, mount };
+}
+
+it('continues to the explicitly marked password in the original form after the marked username unmounts', () => {
+  const { username, password, usernameMark, passwordMark, mount } = markedSteps();
+  const stage = stagedForm(username as unknown as Control, { username: usernameMark, marks: [usernameMark, passwordMark] });
+  expect(stage).toBeDefined();
+  username.value = 'test-account';
+  username.isConnected = false;
+  mount(password);
+  expect(stagedPassword(stage!, 'test-account')).toBe(password);
+});
+
+it('rejects a marked OTP slot that claims current password autocomplete', () => {
+  const { form, username, usernameMark, passwordMark, mount } = markedSteps();
+  const otp = Object.assign(new FixtureInput(), { form, id: 'otp', name: '', type: 'text', autocomplete: 'current-password' });
+  usernameMark.fields = { ...usernameMark.fields, ...passwordMark.fields, otp: { id: otp.id, type: 'text' } };
+  const stage = stagedForm(username as unknown as Control, { username: usernameMark, marks: [usernameMark] });
+  expect(stage).toBeDefined();
+  username.value = 'test-account';
+  username.isConnected = false;
+  mount(otp);
+  expect(stagedPassword(stage!, 'test-account')).toBe('blocked');
+});
+
+it('does not authorize a marked username when no unique password mark belongs to its form', () => {
+  const { username, usernameMark, passwordMark } = markedSteps();
+  const target = username as unknown as Control;
+  expect(stagedForm(target, { username: usernameMark, marks: [usernameMark] })).toBeUndefined();
+  expect(stagedForm(target, { username: usernameMark, marks: [usernameMark,
+    { ...passwordMark, form: { id: 'other-form' } }] })).toBeUndefined();
+  expect(stagedForm(target, { username: usernameMark, marks: [usernameMark, passwordMark,
+    { ...passwordMark, id: 'another-password-mark', fields: { password: { id: 'different-password', type: 'password' } } }] }))
+    .toBeUndefined();
+});
+
+it.each([
+  'unmarked password', 'second password', 'duplicate marked username', 'edited username', 'filled password',
+  'different form', 'detached form', 'changed form locator', 'changed method', 'changed action',
+] as const)('blocks staged use of a marked password with a %s', reason => {
+  const { form, username, password, usernameMark, passwordMark, mount } = markedSteps();
+  const stage = stagedForm(username as unknown as Control, { username: usernameMark, marks: [usernameMark, passwordMark] });
+  expect(stage).toBeDefined();
+  username.value = 'test-account';
+  mount(username, password);
+  switch (reason) {
+    case 'unmarked password': password.id = 'unmarked'; break;
+    case 'second password': mount(username, password, Object.assign(new FixtureInput(), { form })); break;
+    case 'duplicate marked username': {
+      const duplicate = Object.assign(new FixtureInput(), { form, id: username.id, type: 'text', name: '', autocomplete: 'off' });
+      mount(username, password, duplicate);
+      break;
+    }
+    case 'edited username': username.value = 'changed-account'; break;
+    case 'filled password': password.value = 'already-present'; break;
+    case 'different form': password.form = new FixtureForm(); break;
+    case 'detached form': form.isConnected = false; break;
+    case 'changed form locator': form.id = 'new-form-anchor'; break;
+    case 'changed method': form.methodValue = 'get'; break;
+    case 'changed action': form.actionValue = 'https://other.example.test/signin'; break;
+  }
+  expect(stagedPassword(stage!, 'test-account')).toBe('blocked');
+});
+
+it('continues to a unique ordinary password while the original username retains the chosen account', () => {
+  const { username, password, mount } = markedSteps();
+  username.autocomplete = 'username';
+  password.autocomplete = 'current-password';
+  const stage = stagedForm(username as unknown as Control);
+  expect(stage).toBeDefined();
+  username.value = 'test-account';
+  mount(username, password);
+  expect(stagedPassword(stage!, 'test-account')).toBe(password);
+});
+
 async function focusedPage(blocked: unknown[] = [], enabled: unknown[] = [], forms: FixtureForm[] = []) {
   const overlays = new Set<Overlay>();
   class Overlay extends EventTarget {
@@ -118,7 +233,7 @@ async function focusedPage(blocked: unknown[] = [], enabled: unknown[] = [], for
   const events = new Map<string, (event: unknown) => void>();
   let activeField: FixtureInput | undefined;
   const document = { forms, hasFocus: () => true, elementFromPoint: () => activeField, createElement: () => new Overlay(),
-    documentElement: { append: (value: Overlay) => { overlays.add(value); } } };
+    querySelector: () => undefined, documentElement: { append: (value: Overlay) => { overlays.add(value); } } };
   for (const form of forms) {
     const fields = (form as FixtureForm & { elements: FixtureInput[] }).elements;
     Object.assign(form, { ownerDocument: document });
@@ -169,7 +284,7 @@ it('withholds ordinary login recognition on the disputed form and keeps it on a 
   const unrelated = new FixtureInput();
   unrelated.form.id = 'another-login';
   fixture.focus(unrelated);
-  expect(fixture.overlays.size).toBe(1);
+  await expect.poll(() => fixture.sendMessage.mock.calls.some(([message]) => message.type === 'begin')).toBe(true);
 });
 
 it('does not fall back to ordinary recognition after a marked form changes its name', async () => {
@@ -188,12 +303,12 @@ it('keeps a separate form with the same name usable when the other form has a co
   const disputed = new FixtureInput();
   disputed.form.id = 'first-login';
   disputed.form.name = 'reused-form-name';
-  Object.assign(disputed.form, { elements: [disputed] });
+  disputed.form.fields = [disputed];
   const other = new FixtureInput();
   other.id = 'other-password';
   other.form.id = 'other-login';
   other.form.name = disputed.form.name;
-  Object.assign(other.form, { elements: [other] });
+  other.form.fields = [other];
   const fixture = await focusedPage([{
     conflict: 'fixture-conflict',
     form: { id: disputed.form.id, name: disputed.form.name },
@@ -202,7 +317,7 @@ it('keeps a separate form with the same name usable when the other form has a co
   fixture.focus(disputed);
   expect(fixture.overlays.size).toBe(0);
   fixture.focus(other);
-  expect(fixture.overlays.size).toBe(1);
+  await expect.poll(() => fixture.sendMessage.mock.calls.some(([message]) => message.type === 'begin')).toBe(true);
 });
 
 it.each([
@@ -210,7 +325,7 @@ it.each([
   { attribute: 'disabled', prepare: (field: FixtureInput) => { field.disabled = true; }, allow: (field: FixtureInput) => { field.disabled = false; } },
   { attribute: 'type', prepare: (field: FixtureInput) => { field.type = 'text'; field.autocomplete = ''; },
     allow: (field: FixtureInput) => { field.type = 'password'; } },
-])('restores a focused field’s fill entry on a $attribute change without opening an account menu', async ({ attribute, prepare, allow }) => {
+])('requests a menu for a focused field when a $attribute change makes it eligible', async ({ attribute, prepare, allow }) => {
   const browser = await focusedPage();
   const field = new FixtureInput();
   prepare(field);
@@ -219,8 +334,8 @@ it.each([
   browser.sendMessage.mockClear();
   allow(field);
   browser.changed(field, attribute);
-  expect(browser.overlays.size).toBe(1);
-  expect(browser.sendMessage).not.toHaveBeenCalled();
+  await expect.poll(() => browser.sendMessage.mock.calls.some(([message]) => message.type === 'begin')).toBe(true);
+  expect(browser.sendMessage.mock.calls.some(([message]) => message.type === 'fill')).toBe(false);
 });
 
 it('does not open a fill entry on an unfocused field or a field removed from the page', async () => {

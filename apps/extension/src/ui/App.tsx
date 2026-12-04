@@ -8,6 +8,13 @@ const Welcome = lazy(() => import('./Welcome'));
 const KitScreen = lazy(async () => ({ default: (await import('./Welcome')).KitScreen }));
 const SyncConflicts = lazy(async () => ({ default: (await import('./SyncConflicts')).SyncConflicts }));
 
+function clearRecoveryRoute() {
+  const url = new URL(location.href);
+  if (url.searchParams.get('view') !== 'recover') return;
+  url.searchParams.delete('view');
+  history.replaceState(null, '', url);
+}
+
 export default function App({ readOpening }: { readOpening?: () => Promise<VaultOpening | undefined> }) {
   const [status, setStatus] = useState<VaultStatus>();
   const [initialItems, setInitialItems] = useState<ItemSummary[]>();
@@ -62,6 +69,10 @@ export default function App({ readOpening }: { readOpening?: () => Promise<Vault
   }, [readOpening, refresh]);
   const unlocked = status?.unlocked;
   const configured = status?.configured;
+  const recoveryRoute = location.pathname === '/sidepanel.html' && new URLSearchParams(location.search).get('view') === 'recover';
+  useEffect(() => {
+    if (unlocked && recoveryRoute) clearRecoveryRoute();
+  }, [unlocked, recoveryRoute]);
   useEffect(() => {
     if (readOpening || configured !== false || new URLSearchParams(location.search).get('view') !== 'setup') return;
     const onFocus = () => void refresh().catch(() => undefined);
@@ -124,7 +135,7 @@ export default function App({ readOpening }: { readOpening?: () => Promise<Vault
         </main> : <Main status={status} refresh={refresh} initialItems={initialItems} startBackupImport={startBackupImport} />
         : <Suspense fallback={<div className="door" role="status">正在打开密码库…</div>}>
           {setup?.kit && unlocked ? <KitScreen kit={setup.kit} restoreBackup={setup.restoreBackup} onDone={() => finishSetup(setup.restoreBackup)} />
-            : <Welcome key={String(status.configured)} status={status} refresh={refresh} onCreated={(kit, restoreBackup) => {
+            : <Welcome key={String(status.configured)} status={status} refresh={refresh} onRecoveryEntry={recoveryRoute ? clearRecoveryRoute : undefined} onCreated={(kit, restoreBackup) => {
               if (version !== statusVersion.current) return;
               statusVersion.current++;
               setStatus(old => old && { ...old, configured: true, unlocked: true });

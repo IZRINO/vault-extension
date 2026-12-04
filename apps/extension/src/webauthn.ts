@@ -1,8 +1,8 @@
 type PrfExtensions = AuthenticationExtensionsClientInputs & { prf: { eval: { first: Uint8Array<ArrayBuffer> } } };
 type PrfResults = AuthenticationExtensionsClientOutputs & { prf?: { enabled?: boolean; results?: { first: ArrayBuffer } } };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
-export async function readPrf(credentialId: number[], salt: number[]): Promise<number[]> {
-  const credential = await navigator.credentials.get({ publicKey: {
+export async function readPrf(credentialId: number[], salt: number[], signal?: AbortSignal): Promise<number[]> {
+  const credential = await navigator.credentials.get({ signal, publicKey: {
     challenge: random(), allowCredentials: [{ id: new Uint8Array(credentialId), type: 'public-key' }],
     userVerification: 'required', timeout: 60000,
     extensions: { prf: { eval: { first: new Uint8Array(salt) } } } as PrfExtensions,

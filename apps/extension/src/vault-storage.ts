@@ -65,6 +65,8 @@ export interface SessionState {
 export interface LocalSettings {
   pinWrap?: Uint8Array; pinFailures: number; autoLockMinutes: number | null;
   prf?: { credentialId: number[]; salt: number[]; wrap: number[] };
+  lockedAccountListEnabled?: boolean;
+  autofillCopyOtpEnabled?: boolean;
 }
 let dbPromise: Promise<IDBPDatabase<VaultDbSchema>> | undefined;
 function database() {
@@ -183,6 +185,8 @@ export async function loadSettings(): Promise<LocalSettings> {
     autoLockMinutes: minutes === null ||
       typeof minutes === 'number' && Number.isInteger(minutes) && minutes >= 1 && minutes <= 240 ? minutes : 15,
     prf: settings?.prf,
+    lockedAccountListEnabled: typeof settings?.lockedAccountListEnabled === 'boolean' ? settings.lockedAccountListEnabled : undefined,
+    autofillCopyOtpEnabled: typeof settings?.autofillCopyOtpEnabled === 'boolean' ? settings.autofillCopyOtpEnabled : undefined,
   };
 }
 export async function saveSettings(settings: LocalSettings): Promise<void> {
@@ -190,5 +194,7 @@ export async function saveSettings(settings: LocalSettings): Promise<void> {
   const record: Record<string, unknown> = { pinFailures: settings.pinFailures, autoLockMinutes: settings.autoLockMinutes };
   if (settings.pinWrap) record.pinWrap = Array.from(settings.pinWrap);
   if (settings.prf) record.prf = settings.prf;
+  if (settings.lockedAccountListEnabled !== undefined) record.lockedAccountListEnabled = settings.lockedAccountListEnabled;
+  if (settings.autofillCopyOtpEnabled !== undefined) record.autofillCopyOtpEnabled = settings.autofillCopyOtpEnabled;
   await browser.storage.local.set({ settings: record });
 }

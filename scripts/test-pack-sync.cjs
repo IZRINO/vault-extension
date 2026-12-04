@@ -90,7 +90,11 @@ async function testConnection(view, config) {
   const fields = {
     'WebDAV 根地址': config.base, '同步目录名': config.folder, '网盘账号': config.username, '应用专用密码': config.password,
   };
-  await view.getByLabel('服务商').selectOption('custom');
+  const connect = view.getByRole('button', { name: '连接已有网盘', exact: true });
+  const providers = view.getByLabel('服务商', { exact: true });
+  await expect(connect.or(providers)).toBeVisible();
+  if (await connect.isVisible()) await connect.click();
+  await providers.selectOption('custom');
   for (const [label, value] of Object.entries(fields)) await view.getByLabel(label, { exact: true }).fill(value);
   await view.getByRole('checkbox', { name: /允许本机 HTTP 调试/ }).check();
   await view.getByRole('button', { name: '测试连接', exact: true }).click();

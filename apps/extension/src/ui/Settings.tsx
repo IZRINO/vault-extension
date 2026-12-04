@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRightLeft, ChevronRight, Cloud, Download, FileUp, Fingerprint, GitCompareArrows, Globe, HardDrive, KeyRound, Lock, Upload } from 'lucide-react';
 import { MAX_VAULTPACK_BYTES, request, type BackupExport, type BackupReceipt, type Proof, type VaultPackImportResult, type VaultPackPreview, type VaultStatus } from '../vault-messages';
 import { registerPrf } from '../webauthn';
-import { Ico, SecretField, SelectField } from './components';
+import { Ico, SecretField, SelectField, SwitchRow } from './components';
 import { useDialogs } from './dialogs';
 import { download, errorText } from './lib';
 import { useOps } from './Main';
@@ -100,6 +100,16 @@ function Security({ status, refresh }: { status: VaultStatus; refresh(): Promise
       {[1, 5, 15, 30, 60, 240].map(minutes => <option key={minutes} value={minutes}>{minutes} 分钟无操作后</option>)}
       <option value="browser">仅关闭浏览器时锁定</option>
     </SelectField>
+    <SwitchRow label="锁库时显示账号列表（快速回填）" hint="在这台设备上保留匹配网站的账号名称。填入前仍需解锁。"
+      checked={status.lockedAccountListEnabled !== false} disabled={busy} onChange={enabled => void work(async () => {
+        await request({ type: 'set-locked-account-list', enabled });
+        await refresh();
+      })} />
+    <SwitchRow label="回填后自动复制时间验证码" hint="验证码约 30 秒后从剪贴板清除。"
+      checked={status.autofillCopyOtpEnabled !== false} disabled={busy} onChange={enabled => void work(async () => {
+        await request({ type: 'set-autofill-copy-otp', enabled });
+        await refresh();
+      })} />
     <form className="section" onSubmit={event => { event.preventDefault(); void work(() => verified(async proof => {
       await request({ type: 'create-pin', pin, proof }); setPin(''); await refresh(); notify('已设置本机 PIN。');
     })); }}>

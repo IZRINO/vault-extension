@@ -89,7 +89,7 @@ async function run(name) {
     // Deny browser downloads in the first run to exercise a real browser-side cancellation.
     await withVault('source', false, 'popup', async ({ page, send }) => {
       const setupTab = await waitForSetupTab(page.context(), page.url());
-      await expect(setupTab.getByRole('heading', { name: '连接网盘', exact: true })).toBeVisible();
+      await expect(setupTab.getByRole('heading', { name: '开始使用 Vault', exact: true })).toBeVisible();
       await send({ type: 'create', masterPassword: sourcePassword, calibrate: false });
       await setupTab.evaluate(() => window.dispatchEvent(new Event('focus')));
       await expect(setupTab.getByRole('button', { name: '设置', exact: true })).toBeVisible();

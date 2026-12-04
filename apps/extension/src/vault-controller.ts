@@ -6,6 +6,8 @@ import { capacityErrorText, MAX_BROWSER_CSV_BYTES, MAX_ENTE_BYTES, MAX_OTP_SETUP
 import { planEnteImport, type EnteBatch } from './ente-auth';
 import { defaultFlags, loginUrisMatch, resolveSiteFlags, validateGroups, validateSiteRule, webUrl, type AutofillSettings } from './autofill-policy';
 import { SITE_FLAG_KEYS, validSiteFlags } from './autofill-settings';
+import { buildLockedAccountIndex, LOCKED_ACCOUNT_INDEX_KEY, LOCKED_ACCOUNT_LIMIT, lockedAccountIndexIsCurrent,
+  lockedAccountState, LockedAutofillDisabled, matchLockedAccounts, type LockedAccountSource } from './locked-account-index';
 import type { CaptureTarget, FillCandidate, FillKind, FillPayload } from './autofill-messages';
 import { planMigration, type MigrationBatch } from './migration';
 import { AUTH_BACKUP_FORMATS, MAX_AUTH_BACKUP_BYTES, MAX_MIGRATION_BYTES, PORTABLE_FORMATS, STALE_EDIT, type AuthBackupPreview, type MigrationExport, type MigrationPreview } from './vault-messages';
@@ -23,13 +25,13 @@ import { listHistory, prepareRestore, restoreHistory, restoreHistoryLocally } fr
 import { LOGIN_MARKS_CAPABILITY, newPackVersionId, PackIntegrityError, PackTransport, preparePackVersion, type PackVersion } from './sync/pack-transport';
 import { openPackContent, openSetupRecovery, sealPackContent, sealSetupRecovery } from './sync/pack-content';
 import { applyPackFiles, applyPackView, combinePacks, equalPackBytes, fromPackMerge, hasPendingPackWork, inspectPack, latestPackWrap, loadPackContent, newPackAnchor,
-  packGraph, packMaterial, runWholeSync, type PackView } from './sync/pack-sync';
+  packGraph, packMaterial, runWholeSync, type PackView, type SyncedMarkSource } from './sync/pack-sync';
 import { emptySiteRules, openPackRules, preservePackRuleConflicts, resolvePackRuleConflict, sealPackRules, validatePackRules } from './sync/pack-settings';
 import { wholeHistory } from './sync/pack-history';
 import type { PasskeyCandidate, PasskeyPerformResult, PasskeyReply, PasskeyResolution, PasskeySelection, TrustedRequest } from './passkeys/protocol';
 import { checkScanSource, type ScanSource, type ScanTicket } from './qr-scan';
 import { emptyLoginMarkPolicy } from './login-marks';
-import { LoginMarks, readLoginMarkState, recordLoginMarkChange } from './login-mark-state';
+import { acceptSyncedLoginMarks, LoginMarks, readLoginMarkState, recordLoginMarkChange } from './login-mark-state';
 
 export const LOCK_ALARM = 'vault-lock';
 export const DAV_LEGACY_ALARM = 'vault-webdav-legacy';
@@ -46,6 +48,7 @@ type Core = Awaited<ReturnType<typeof loadVaultCore>>;
 type Engine = InstanceType<Core['WasmVaultEngine']>;
 type LoginMatchUris = Parameters<typeof loginUrisMatch>[0];
 type LoginFillData = { username: string; uris: LoginMatchUris; requireReprompt: boolean; otpKind?: 'totp' | 'hotp' };
+type LockedAccountPolicy = { kind: string; pack: boolean; ciphertext?: Uint8Array };
 type Created = { head: number[]; snap: number[]; wrap: number[]; vaultId: string; keyEpoch: number; recoveryCode: string };
 type Rotation = { head: number[]; wrap: number[]; keyEpoch: number };
 type Mutation = { head_bytes: Uint8Array; snap_bytes: Uint8Array; count: number; free(): void };
@@ -138,6 +141,7 @@ export class VaultController {
   private generation = 0;
   private lastCaptureMs = -Infinity;
   private autofill?: AutofillSettings;
+  private lockedAccountPolicyRevision = 0;
   private readonly loginMarks = new LoginMarks(
     () => ({ files: this.files!, session: this.session!, snapshot: () => this.engine!.login_marks_json() }),
     async (files, check, loginMarkConflicts) => {
@@ -171,6 +175,29 @@ export class VaultController {
     return !!this.files && !this.files.remoteKeyUpdate && this.engine?.is_unlocked() === false;
   }
 
+  lockedFillCandidates(url: URL, kind: FillKind): Promise<FillCandidate[] | null> {
+    return this.enqueue(async check => {
+      const files = this.files;
+      if (!files || this.engine?.is_unlocked() || this.settings?.lockedAccountListEnabled === false) return null;
+      try {
+        if (await this.needsRemoteKey(files)) return null;
+        const { [LOCKED_ACCOUNT_INDEX_KEY]: index } = await browser.storage.local.get(LOCKED_ACCOUNT_INDEX_KEY);
+        check();
+        if (!index) return null;
+        const state = await this.lockedAccountBinding(files, check);
+        return state ? await matchLockedAccounts(index, state, webUrl(url.href), kind) : null;
+      } catch (error) {
+        if (error instanceof LockedAutofillDisabled) throw error;
+        return null;
+      }
+    });
+  }
+
+  async shouldCopyAutofillOtp(): Promise<boolean> {
+    try { return (await store.loadSettings()).autofillCopyOtpEnabled !== false; }
+    catch { return false; }
+  }
+
   handle(message: VaultMessage, diagnostic?: DavDiagnosticTrace): Promise<unknown> {
     if (message.type === 'lock') return this.lock();
     if (message.type === 'webdav-indicator') return davIndicator(this.davRunning,
@@ -185,6 +212,40 @@ export class VaultController {
 
   changeLoginMark(message: Extract<VaultMessage, { type: 'login-mark' }>, confirmSource: () => Promise<void>) {
     return this.enqueue(check => this.dispatch(message, check, confirmSource));
+  }
+
+  unlockFromInline(message: Extract<VaultMessage, { type: 'unlock' | 'unlock-pin' | 'unlock-prf' }>,
+    identity: { vaultId: string; keyEpoch: number }, confirm: () => Promise<unknown>): Promise<VaultStatus> {
+    return this.enqueue(async check => {
+      if (this.engine!.is_unlocked() || this.files?.vaultId !== identity.vaultId ||
+          this.files.keyEpoch !== identity.keyEpoch) throw new Error('密码库状态已变化，请重新选择。');
+      const confirmPage = async () => { await confirm(); check(); };
+      await confirmPage();
+      return await this.dispatch(message, check, confirmPage) as VaultStatus;
+    });
+  }
+
+  deliverInlineFill<T>(message: Extract<VaultMessage, { type: 'autofill-read' }>, context: {
+    vaultId: string; keyEpoch: number; frameId: number; manual: boolean; markSet?: string;
+  }, confirm: () => Promise<void>, deliver: (payload: FillPayload) => Promise<T>) {
+    return this.enqueue(async check => {
+      if (!this.session || !this.engine?.is_unlocked() || this.files?.vaultId !== context.vaultId ||
+          this.files.keyEpoch !== context.keyEpoch || this.files.remoteKeyUpdate) {
+        throw new Error('密码库状态已变化，请重新选择。');
+      }
+      const url = webUrl(message.url), settings = await this.readAutofillSettings(check);
+      if (!context.manual && resolveSiteFlags(settings.sites, url).inlineDisabled) throw new Error('此网站已停用填充。');
+      if (context.frameId === 0 && ['login', 'username', 'otp'].includes(message.kind) &&
+          (await this.loginMarks.page(url, check)).policy.stamp !== context.markSet) {
+        throw new Error('登录框标记已变化，请重新选择。');
+      }
+      await confirm();
+      check();
+      const payload = await this.dispatch({ ...message, groups: settings.equivalentDomains }, check) as FillPayload;
+      await confirm();
+      check();
+      return deliver(payload);
+    });
   }
 
   deliverContinuedLogin(request: import('./autofill-messages').ContinuedLogin, confirmSource: () => Promise<void>,
@@ -229,11 +290,16 @@ export class VaultController {
         if (policy.stamp !== request.markSet) throw new Error('登录框标记已变化。');
       }
       const account = this.loginFillData(request.id, false);
-      if (!account || account.requireReprompt || account.username !== request.account ||
+      if (!account || account.username !== request.account ||
           !loginUrisMatch(account.uris, url, settings.equivalentDomains)) throw new Error('匹配凭证已变化。');
       await confirmSource();
       check();
-      const password = engine.staged_login_password(request.id);
+      let password: string;
+      if (account.requireReprompt) {
+        const payload = await this.dispatch({ type: 'autofill-read', kind: 'login', id: request.id, url: request.url,
+          groups: settings.equivalentDomains, proof: request.proof }, check) as FillPayload;
+        password = payload.values.password ?? '';
+      } else password = engine.staged_login_password(request.id);
       if (!password) throw new Error('匹配凭证已变化。');
       await confirmSource();
       check();
@@ -249,8 +315,21 @@ export class VaultController {
       check();
       await this.prepare();
       check();
+      const previousFiles = this.files;
+      const previousSession = this.session;
+      const previousPolicy = this.lockedAccountPolicyRevision;
+      const previousEnabled = this.settings?.lockedAccountListEnabled !== false;
       const value = await operation(check);
       check();
+      const files = this.files;
+      if (files && this.settings?.lockedAccountListEnabled !== false && this.session &&
+          (previousSession !== this.session || previousFiles?.head !== files.head ||
+            previousFiles?.snap !== files.snap || previousFiles?.packRules !== files.packRules ||
+            previousFiles?.localPackRules !== files.localPackRules || previousPolicy !== this.lockedAccountPolicyRevision ||
+            !previousEnabled)) {
+        await this.refreshLockedAccounts(files, check).catch(() => undefined);
+        check();
+      }
       return value;
     });
     this.tail = run.catch(() => undefined);
@@ -433,6 +512,7 @@ export class VaultController {
       this.engine ??= new core.WasmVaultEngine();
       this.settings = settings;
       this.files = files;
+      if (!files) await this.clearLockedAccounts().catch(() => undefined);
       if (!saved) return;
       if (!files || idle === 'locked' || sessionExpired(saved, settings)) {
         await this.lock(false);
@@ -474,6 +554,8 @@ export class VaultController {
 
   private status(): VaultStatus {
     return { configured: !!this.files, unlocked: !!this.engine?.is_unlocked(), pinEnabled: !!this.settings?.pinWrap,
+      ...(this.settings?.lockedAccountListEnabled !== undefined && { lockedAccountListEnabled: this.settings.lockedAccountListEnabled }),
+      ...(this.settings?.autofillCopyOtpEnabled !== undefined && { autofillCopyOtpEnabled: this.settings.autofillCopyOtpEnabled }),
       prf: this.settings?.prf ? { credentialId: this.settings.prf.credentialId, salt: this.settings.prf.salt } : undefined,
       vaultId: this.files?.vaultId, keyEpoch: this.files?.keyEpoch,
       autoLockMinutes: this.settings!.autoLockMinutes, changesSinceBackup: this.files?.changesSinceBackup ?? 0,
@@ -493,6 +575,72 @@ export class VaultController {
       this.notifyDavIndicator();
       this.scheduleDav(1200, 'unlock');
     } catch (error) { await this.lock(); throw error; }
+  }
+
+  private clearLockedAccounts() {
+    return browser.storage.local.remove(LOCKED_ACCOUNT_INDEX_KEY);
+  }
+
+  private async lockedAccountPolicy(files: store.VaultFiles, check: () => void): Promise<LockedAccountPolicy | null> {
+    if (files.packRules) {
+      const pack = (await store.loadRemoteAnchor(files.vaultId))?.pack;
+      check();
+      if (!pack) return null;
+      return { kind: `pack:${pack.siteRules}`, pack: true,
+        ciphertext: pack.siteRules === 'applied' ? files.packRules : files.localPackRules };
+    }
+    const stored = await browser.storage.local.get<{ autofillSealed?: { vaultId: string; bytes: number[] }; autofill?: unknown }>(
+      ['autofillSealed', 'autofill']);
+    check();
+    const sealed = stored.autofillSealed;
+    if (!sealed) return stored.autofill ? null : { kind: 'local:none', pack: false };
+    if (sealed.vaultId !== files.vaultId || !Array.isArray(sealed.bytes) || sealed.bytes.length > 256 * 1024 + 1024 ||
+        !sealed.bytes.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)) return null;
+    return { kind: 'local:sealed', pack: false, ciphertext: new Uint8Array(sealed.bytes) };
+  }
+
+  private async lockedAccountBinding(files: store.VaultFiles, check: () => void) {
+    const policy = await this.lockedAccountPolicy(files, check);
+    return policy ? lockedAccountState(files.vaultId, files.keyEpoch, files.head, files.snap, policy.kind, policy.ciphertext) : null;
+  }
+
+  private async refreshLockedAccounts(files: store.VaultFiles, check: () => void) {
+    const session = this.session;
+    if (!session || !this.engine?.is_unlocked()) return;
+    try {
+      if (await this.needsRemoteKey(files)) { check(); await this.clearLockedAccounts(); return; }
+      const policy = await this.lockedAccountPolicy(files, check);
+      if (!policy) { await this.clearLockedAccounts(); return; }
+      const [state, stored] = await Promise.all([
+        lockedAccountState(files.vaultId, files.keyEpoch, files.head, files.snap, policy.kind, policy.ciphertext),
+        browser.storage.local.get(LOCKED_ACCOUNT_INDEX_KEY),
+      ]);
+      check();
+      if (await lockedAccountIndexIsCurrent(stored[LOCKED_ACCOUNT_INDEX_KEY], state)) return;
+      check();
+      const settings = !policy.ciphertext ? { sites: {}, equivalentDomains: [] } : policy.pack
+        ? await openPackRules(session, policy.ciphertext)
+        : this.validateAutofillSettings(JSON.parse(await derive<string>('open-preferences',
+          [session.key, session.wrap, policy.ciphertext])));
+      check();
+      const summaries = (JSON.parse(this.engine.list_summaries_json()) as ItemSummary[])
+        .filter(summary => summary.kind === 'login' && !summary.trashed);
+      if (summaries.length > LOCKED_ACCOUNT_LIMIT) { await this.clearLockedAccounts(); return; }
+      const accounts: LockedAccountSource[] = [];
+      for (const { id, title } of summaries) {
+        const data = this.loginFillData(id, true);
+        if (!data || !data.uris.length) continue;
+        accounts.push({ itemId: id, title, username: data.username, uris: data.uris,
+          requireReprompt: data.requireReprompt, hasOtp: !!data.otpKind });
+      }
+      const index = await buildLockedAccountIndex(state, accounts, settings);
+      check();
+      if (index) await browser.storage.local.set({ [LOCKED_ACCOUNT_INDEX_KEY]: index });
+      else await this.clearLockedAccounts();
+    } catch {
+      check();
+      await this.clearLockedAccounts();
+    }
   }
 
   private async touch() {
@@ -523,7 +671,8 @@ export class VaultController {
     if (!valid) throw new Error('主密码验证失败。');
   }
 
-  private async withPinAttempt(pin: string, check: () => void, verifyOnly = false): Promise<number[] | boolean> {
+  private async withPinAttempt(pin: string, check: () => void, verifyOnly = false,
+    confirmPage?: () => Promise<void>): Promise<number[] | boolean> {
     const settings = this.settings!;
     if (!settings.pinWrap || settings.pinFailures >= 5) throw new Error('PIN 已禁用，请使用主密码解锁。');
     const wrap = new Uint8Array(settings.pinWrap);
@@ -542,7 +691,10 @@ export class VaultController {
       settings.pinFailures = 0;
       await store.saveSettings(settings);
       check();
-      if (!verifyOnly) await this.activate(key, result as number[], check);
+      if (!verifyOnly) {
+        await confirmPage?.();
+        await this.activate(key, result as number[], check);
+      }
       return result;
     } catch (error) {
       if (settings.pinFailures >= 5) throw new Error('PIN 连续验证失败，快捷解锁已移除，请使用主密码。');
@@ -550,10 +702,29 @@ export class VaultController {
     } finally { key.fill(0); wrap.fill(0); }
   }
 
-  private async requireItemProof(id: string, proof: Proof | undefined, check: () => void) {
+  private async verifyItem(proof: import('./vault-messages').ItemProof | undefined, check: () => void) {
+    if (proof?.method !== 'prf') return this.verify(proof, check);
+    const prf = this.settings!.prf;
+    if (!prf) throw new Error('未设置系统解锁。');
+    if (!Array.isArray(proof.output) || proof.output.length !== 32 ||
+      !proof.output.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+      throw new Error('系统验证失败，请改用 PIN 或主密码。');
+    }
+    const output = new Uint8Array(proof.output);
+    const key = randomBytes(32);
+    let wrap: Uint8Array | undefined;
+    try {
+      wrap = this.core!.wasm_unlock_with_prf_wrap(this.files!.head, new Uint8Array(prf.wrap), output, key);
+    } catch {
+      throw new Error('系统验证失败，请改用 PIN 或主密码。');
+    } finally { output.fill(0); key.fill(0); wrap?.fill(0); }
+    check();
+  }
+
+  private async requireItemProof(id: string, proof: import('./vault-messages').ItemProof | undefined, check: () => void) {
     const summary = (JSON.parse(this.engine!.list_summaries_json()) as ItemSummary[]).find(item => item.id === id);
     if (!summary) throw new Error('条目不存在。');
-    if (summary.requireReprompt) await this.verify(proof, check);
+    if (summary.requireReprompt) await this.verifyItem(proof, check);
   }
 
   private async generateOtp(setup: string, check: () => void) {
@@ -836,7 +1007,9 @@ export class VaultController {
         const bytes = await derive<number[]>('sync:local-wal', [key, wrap!, version.id, version.state.deviceId,
           files.head, files.snap, next.head, next.snap, false]);
         check();
-        const settings = { autoLockMinutes: this.settings!.autoLockMinutes, pinFailures: 0 };
+        const { autoLockMinutes, lockedAccountListEnabled, autofillCopyOtpEnabled } = this.settings!;
+        const settings = { autoLockMinutes, lockedAccountListEnabled, autofillCopyOtpEnabled, pinFailures: 0 };
+        await this.clearLockedAccounts();
         await store.saveSettings(settings);
         this.settings = settings;
         check();
@@ -898,8 +1071,16 @@ export class VaultController {
       const anchor = newPackAnchor(endpoint, listing, first, firstView, wrap.head, 'pending');
       const view = listing.tips.length === 1 ? firstView : await combinePacks(listing, firstView, first.id, listing.tips, load, session, check);
       let nextAnchor = applyPackView(anchor, view);
-      let files = applyPackFiles({ vaultId, keyEpoch, head: view.head, snap: view.snap, updatedAtMs: Date.now(),
+      const joined = applyPackFiles({ vaultId, keyEpoch, head: view.head, snap: view.snap, updatedAtMs: Date.now(),
         changesSinceBackup: 0, remoteKeyUpdate: false }, view);
+      let files = joined;
+      const acceptTargetMarks = async () => {
+        if (!view.loginMarksSupported) return;
+        const authenticated = await readLoginMarkState(session!, joined, check);
+        const state = files === joined ? authenticated : await readLoginMarkState(session!, files, check);
+        files = { ...files, loginMarkChoices: await acceptSyncedLoginMarks(session!, files, state, check,
+          files === joined ? undefined : { authenticated }) };
+      };
       if (listing.tips.length > 1) nextAnchor = { ...nextAnchor, pack: { ...nextAnchor.pack!, integrated: listing.tips.map(tip => tip.id).sort() } };
       if (message.type === 'webdav-merge') {
         if (source!.vaultId === vaultId) throw new Error('两个库的身份相同。请使用新浏览器配置加入远端，或验证并导入 .vaultpack。');
@@ -918,8 +1099,11 @@ export class VaultController {
         const merged = fromPackMerge(output, view.rules);
         files = { ...applyPackFiles(files, merged), changesSinceBackup: sourceCount };
         nextAnchor = applyPackView({ ...nextAnchor, pack: { ...nextAnchor.pack!, dirty: true } }, merged);
+        await acceptTargetMarks();
         const clock = nextJournalVersion(undefined, Date.now(), output.hlc).state;
-        const settings = { autoLockMinutes: this.settings!.autoLockMinutes, pinFailures: 0 };
+        const { autoLockMinutes, lockedAccountListEnabled, autofillCopyOtpEnabled } = this.settings!;
+        const settings = { autoLockMinutes, lockedAccountListEnabled, autofillCopyOtpEnabled, pinFailures: 0 };
+        await this.clearLockedAccounts();
         await store.saveSettings(settings);
         this.settings = settings;
         check();
@@ -927,6 +1111,7 @@ export class VaultController {
         this.files = files;
         await this.lock(false);
       } else {
+        await acceptTargetMarks();
         await store.saveRemoteAnchor(nextAnchor, files, undefined, true);
         this.files = files;
       }
@@ -1141,10 +1326,10 @@ export class VaultController {
             writable, verifyCurrentPackage: !priorProgress?.cloudCopyAt ||
               writable && priorProgress.writableSyncChangeCount !== localChangeCount(files),
             check: current,
-            commit: (next, updated, verified) => this.enqueue(async () => {
+            commit: (next, updated, verified, markSource) => this.enqueue(async () => {
               current();
               // Record coverage for the committed revision before a queued edit can change it.
-              await this.commitWholePack(next, updated, current, verified && progress(verified, true));
+              await this.commitWholePack(next, updated, current, { markSource, progress: verified && progress(verified, true) });
               reported ||= !!verified;
               if (next.observedHead) await this.reflectDavProgress(current, { target, outcome: 'key-update' });
               revision = ++this.packRevision;
@@ -1231,7 +1416,7 @@ export class VaultController {
   }
 
   private async commitWholePack(next: store.RemoteAnchor, files: store.VaultFiles, check: () => void,
-    progress?: DavProgressUpdate & { target?: DavTarget }) {
+    { progress, markSource }: { progress?: DavProgressUpdate & { target?: DavTarget }; markSource?: SyncedMarkSource } = {}) {
     check();
     const previous = this.files;
     const oldMarks = this.engine!.login_marks_json();
@@ -1240,9 +1425,16 @@ export class VaultController {
         (files.loginMarkChoices !== previous.loginMarkChoices || files.loginMarksMigrated !== previous.loginMarksMigrated)) {
       files = { ...files, loginMarkChoices: previous.loginMarkChoices, loginMarksMigrated: previous.loginMarksMigrated };
     }
-    if (previous?.snap !== files.snap && files.loginMarkChoices && !next.observedHead) {
-      const state = await readLoginMarkState(this.session!, files, check);
-      const loginMarkChoices = await this.loginMarks.keepAdoption(files, state, check);
+    const incoming = markSource && previous?.vaultId === files.vaultId && next.vaultId === files.vaultId;
+    if (previous?.snap !== files.snap && (files.loginMarkChoices || incoming) && !next.observedHead) {
+      const session = this.session!;
+      const state = await readLoginMarkState(session, files, check);
+      const loginMarkChoices = incoming
+        ? await acceptSyncedLoginMarks(session, files, state, check, {
+          before: previous && oldMarks !== 'null' ? await readLoginMarkState(session, previous, check) : undefined,
+          merged: markSource === 'merged',
+        })
+        : await this.loginMarks.keepAdoption(files, state, check);
       if (loginMarkChoices !== files.loginMarkChoices) files = { ...files, loginMarkChoices };
     }
     check();
@@ -1359,8 +1551,9 @@ export class VaultController {
             const prior = target && await readDavProgress(target);
             const result = await runWholeSync({ files: restored, session, anchor: next, material, transport, writable: true,
               check, authorize: async stamp => stamp === guard.stamp,
-              commit: (updated, current, verified) => this.commitWholePack(updated, current, check, verified && { target, linked: true,
-                ...davResultProgress(verified, { writable: true, observedData: true, writableSyncAt: prior?.writableSyncAt }) }) });
+              commit: (updated, current, verified, markSource) => this.commitWholePack(updated, current, check, { markSource,
+                progress: verified && { target, linked: true,
+                  ...davResultProgress(verified, { writable: true, observedData: true, writableSyncAt: prior?.writableSyncAt }) } }) });
             if (result.kind === 'confirm-deletion' || result.kind === 'deferred' || result.kind === 'key-update' || result.kind === 'empty')
               return { kind: 'local-saved-pending' } satisfies SyncRestoreResult;
           }
@@ -1537,6 +1730,7 @@ export class VaultController {
       this.packRevision++;
       check();
       this.autofill = undefined;
+      this.lockedAccountPolicyRevision++;
       this.onSiteRulesChanged();
       return;
     }
@@ -1645,6 +1839,17 @@ export class VaultController {
       if (!engine.is_unlocked() || !this.session) return { sites: {}, equivalentDomains: [] };
       return this.readAutofillSettings(check);
     }
+    if (message.type === 'set-locked-account-list' || message.type === 'set-autofill-copy-otp') {
+      if (typeof message.enabled !== 'boolean') throw new Error('填充设置无效。');
+      const lockedList = message.type === 'set-locked-account-list';
+      const next = { ...settings, [lockedList ? 'lockedAccountListEnabled' : 'autofillCopyOtpEnabled']: message.enabled };
+      if (lockedList && !message.enabled) await this.clearLockedAccounts();
+      check();
+      await store.saveSettings(next);
+      this.settings = next;
+      if (lockedList) this.onSiteRulesChanged();
+      return this.status();
+    }
     if (message.type === 'login-mark-policy') {
       if (!engine.is_unlocked() || !this.session || !this.files) return emptyLoginMarkPolicy();
       return (await this.loginMarks.page(webUrl(message.url), check)).policy;
@@ -1670,7 +1875,10 @@ export class VaultController {
     if (!this.files) throw new Error('请先创建密码库。');
     if (['unlock', 'unlock-pin', 'unlock-prf', 'recover', 'change-password'].includes(message.type) &&
         await this.needsRemoteKey(this.files)) throw new Error('请先用远端库的新主密码验证。');
-    if (message.type === 'unlock-pin') { await this.withPinAttempt(message.pin, check); return this.status(); }
+    if (message.type === 'unlock-pin') {
+      await this.withPinAttempt(message.pin, check, false, confirmPageSource);
+      return this.status();
+    }
     if (message.type === 'unlock' || message.type === 'unlock-prf') {
       const key = randomBytes(32);
       try {
@@ -1679,6 +1887,7 @@ export class VaultController {
           ? await derive<number[]>('wasm_unlock_head_with_password', [this.files.head, message.password, key])
           : Array.from(core.wasm_unlock_with_prf_wrap(this.files.head, new Uint8Array(settings.prf!.wrap), new Uint8Array(message.output), key));
         check();
+        await confirmPageSource?.();
         await this.activate(key, wrap, check);
         return this.status();
       } finally { key.fill(0); }
@@ -1693,6 +1902,7 @@ export class VaultController {
           [this.files.head, message.type === 'recover' ? message.recoveryCode : message.currentPassword, message.newPassword, key, Date.now()]);
         check();
         const nextFiles = { ...this.files, head: new Uint8Array(output.head), keyEpoch: output.keyEpoch, updatedAtMs: Date.now() };
+        if (message.type === 'recover') { await this.clearLockedAccounts(); check(); }
         if (anchor) await this.markDavPending(this.files.vaultId, check);
         if (anchor) await store.saveRemoteAnchor({ ...anchor, rotationFrom: this.files.keyEpoch,
           pack: anchor.pack && { ...anchor.pack, dirty: true } }, nextFiles, undefined, false, false);
@@ -1953,6 +2163,7 @@ export class VaultController {
         return { values, ...(Object.keys(custom).length ? { custom } : {}) } satisfies FillPayload;
       }
       case 'autofill-copy-otp': {
+        if (settings.autofillCopyOtpEnabled === false) return null;
         await this.requireItemProof(message.id, message.proof, check);
         const item = JSON.parse(engine.get_item_json(message.id, true)) as VaultItem;
         if (!this.autofillMatches(item, 'otp', webUrl(message.url), message.groups)) throw new Error('验证码不匹配此网页。');
@@ -2314,6 +2525,7 @@ export class VaultController {
     const bytes = await derive<number[]>('seal-preferences', [this.session!.key, this.session!.wrap, json]);
     check();
     await browser.storage.local.set({ autofillSealed: { vaultId: this.files!.vaultId, bytes } });
+    this.lockedAccountPolicyRevision++;
     check();
     this.autofill = valid;
     await browser.storage.local.remove('autofill');

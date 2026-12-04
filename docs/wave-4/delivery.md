@@ -1,8 +1,73 @@
-# Wave 4 · 统一候选包与验收
+# Wave 4 · 极速回填统一候选包与验收
 
-登录框标记及删除墓碑随加密 `.vaultpack` 和 #52 整包携带。文件恢复与历史恢复默认保留当前标记。外部规则新增或变更后，用户在对应网站预览并在本机采用。争议表单暂停普通登录识别和标记填充，「填充诊断」可打开对应裁决。本机采用按设备、密码库和规则内容绑定。旧增量库沿用原协议，规则仍随本地加密备份恢复。 [执行规格](spec.md) · [切片](tickets.md) · [界面定型](ux.md) · [ADR-0007](../adr/0007-login-mark-portability.md)
+候选包包含聚焦账号列表、原地 PIN 解锁、同表单接续、自动复制时间码和首次使用入口。经认证的同库标记无冲突时到达即生效，保留本机停用。文件与历史恢复默认保留当前标记，争议表单由填充诊断直达裁决。 [极速回填规格](fast-fill/spec.md) · [切片](tickets.md) · [界面定型](fast-fill/ux.md)
 
 ## 候选包
+
+2026-12-04 冻结。安装和复验使用同一解压树，在独立 Edge、Helium 配置加载直接包含 `manifest.json` 的目录。正式版仍以 GitHub Releases 的附件为准。
+
+| 项目 | 实测 |
+| --- | --- |
+| ZIP | [Vault-Fast-Fill-c0d88309df80-chrome-mv3.zip（本机）](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/Vault-Fast-Fill-c0d88309df80-chrome-mv3.zip) |
+| ZIP SHA-256 | `c0d88309df800412ae78b1455fd13f5f50d26776b70058821ef3454d8c113a50` |
+| 解压树 SHA-256 | `24f3fc33018a0de8452f23d99c5427eea007cc9146d66cb6f45f8b59c9156d2a`，55 个文件 |
+| Manifest 版本 | `0.2.1` |
+| 解压目录 | [unpacked（本机）](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/unpacked/) |
+
+## 构建与密文边界
+
+`pnpm run build`、WXT 打包、`node scripts/check-wasm.cjs`、TypeScript、Rust 和 Vitest 均退出 0。Rust 117 项与 1 个 doctest 通过。Vitest 26 个文件，504 项通过、4 项跳过。包内 `assets/background.wasm` 为 258,444 B，低于 320 KiB 门禁 69,236 B，SHA-256 `9889f4eef89dd647211259112ee644fb84b349d1a592ea123c966f6ad7030a48`，与本机生产主核逐字节一致。Manifest 各字段与 Wave 3 基线一致，包括权限、主机权限和 CSP。
+
+本机索引仅允许不透明匹配键、条目 ID、名称、用户名和两个布尔标志。关闭即清除，旧库或不匹配状态拒绝使用。备份、远端和内容脚本均无法读取这份索引。 [ADR-0008](../adr/0008-locked-account-index.md) · [冻结数据（本机）](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/package-evidence.json) · [构建及测试日志（本机）](../../test-results/wave-4/fast-fill-preflight/)
+
+## 回归与准出
+
+最终 13 项门禁均退出 0，包含同包补跑的标记与 Wave 4 检查。Edge `158.0.4370.45` 和 Helium `158.0.8127.88` 使用同一解压树、独立浏览器配置、合成凭证和回环服务。旧 `.vaultpack` 单列历史 WASM 迁移验证。 [候选验证汇总（本机）](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/verification-summary.json) · [首轮矩阵退出码（本机）](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/matrix/runs.json)
+
+| 同包检查 | 退出码及证据 |
+| --- | --- |
+| `test:smoke`、`test:sidepanel`、`test:data-safety` | 0 / 0 / 0。安装、恢复码、虚拟 PRF、剪贴板清理和原生侧栏 PIN。 [冒烟](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/matrix/browser-smoke.json) · [侧栏](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/matrix/sidepanel.json) · [数据安全](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/matrix/test-data-safety.log) |
+| `test:autofill`、`test:locked-fill`、`test:wave-2` | 0 / 0 / 0。聚焦列表、同表单接续、跨源确认后留在原 iframe、变形表单、PIN 一次续填及授权取消。`test:autofill` 扩展后用同一解压树补跑退出 0。两端通过选账号填密、实际剪贴板复制正确 TOTP、约 30 秒清空及全局关闭。 [Edge](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/autofill-r1/autofill-edge.json) · [Helium](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/autofill-r1/autofill-helium.json) · [锁库](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/matrix/locked-fill.json) · [Wave 2](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/matrix/wave-2-forms.json) |
+| `test:pack-sync`、`test:wave-3`、`test:wave-3 --diagnostics` | 0 / 0 / 0。整包往返、只读与写入验证、历史恢复、脱敏诊断和复制。 [整包](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/matrix/pack-sync-loopback.json) · [Wave 3](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/matrix/wave-3-webdav.json) · [诊断](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/matrix/wave-3-webdav-faults.json) |
+| `test-login-marks.cjs` | 同包补跑退出 0。两端通过原生右键、标记表单和锁库后标记续填、变更或未标记的密码框拒填。首轮在保存标记后未展开列表，夹具随后重新加载页面。第一次补跑时 Windows 原生右键事件未送达测试输入框。 [首轮](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/matrix/test-login-marks.log) · [第一次补跑](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/marks-r1/test-login-marks.log) · [最终退出码](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/marks-r2/runs.json) · [Edge](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/marks-r2/login-marks-edge.json) · [Helium](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/marks-r2/login-marks-helium.json) |
+| `test:wave-4` | 首轮的 CDP 指针动作未打开原生 Popup 诊断折叠。使用扩展页原有 DOM 点击路径，在同一解压树补跑退出 0。Edge 和 Helium 原生 400×600 Popup 从诊断直达对应裁决候选并聚焦，返回恢复诊断焦点。 [首轮](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/matrix/test-wave-4.log) · [补跑退出码](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/wave4-r1/runs.json) · [双端报告](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/wave4-r1/wave-4-login-marks.json) |
+| `test:wave-4-old-client`、`test-legacy-vaultpack.cjs` | 0 / 0。实际 v0.2.0 / v0.2.1 在两端停写并保全编辑。历史 WASM 生成的旧备份经现行 WASM 认证恢复，预览只读，错误文件密码被拒。 [旧客户端](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/matrix/test-wave-4-old-client.log) · [旧备份](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/matrix/test-legacy-vaultpack.log) |
+
+Wave 4 补跑扫描了本机 IndexedDB、扩展持久存储、含实际合成凭证的 `.vaultpack`、14 个回环远端对象和 258 个原始请求或响应正文。密码、TOTP 种子、备注、Passkey 私钥、两份恢复码与标记定位的原始字节及常见文本编码均为零命中。分别通过认证备份恢复和同库同步确认合成登录、TOTP、备注及 Passkey 随密文到达。 [扫描与恢复报告](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/wave4-r1/wave-4-login-marks.json)
+
+可见浏览器用界面资源和合成 API 核对 400×600 Popup 的 PIN 焦点、330 px Sidepanel 的并列首装入口、300 px 内联保存主按钮焦点，以及双重来源提示在窄浮层的折行。比对解压文件确认最终包的这些界面资源与可见预览逐字节相同。风险场景控制台警告、错误和失败请求均为零。Impeccable 源码扫描 108 个文件，0 个反模式，15 条已有样式建议。 [界面验收记录](fast-fill/ux.md) · [检测日志（本机）](../../test-results/wave-4/fast-fill-preflight/impeccable-detect.log)
+
+### ADR-0006 冷唤醒
+
+同一生产解压树两批各跑单条和千条，四组均退出 0。每个浏览器每批每种规模 10 个样本，共 80 个。表中保留两位小数，门禁用原始样本判定。Worker 与恢复计算为中位数 / 最大值，Popup 记录中位数 / P90 / 最大值，单位为 ms。 [四组退出码（本机）](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/wake/runs.json) · [ADR-0006](../adr/0006-cold-wake-budgets.md)
+
+| 批次 / 条目 | 浏览器 | Worker 总冷恢复 | 恢复计算 | Popup 首屏 | 原始报告 |
+| --- | --- | ---: | ---: | ---: | --- |
+| A / 1 | Edge | 58.25 / 139.90 | 4.55 / 4.90 | 535.28 / 576.58 / 669.42 | [A 单条](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/wake/wakeup.ff-c0d88309df80-wake-a.json) |
+| A / 1 | Helium | 50.20 / 66.70 | 3.90 / 4.10 | 482.04 / 552.84 / 559.39 | 同上 |
+| A / 1,000 | Edge | 79.75 / 90.20 | 16.80 / 18.70 | 516.11 / 598.09 / 2,111.53 | [A 千条](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/wake/wakeup-1000.ff-c0d88309df80-wake-a.json) |
+| A / 1,000 | Helium | 66.25 / 86.10 | 15.65 / 16.90 | 577.97 / 596.53 / 622.70 | 同上 |
+| B / 1 | Edge | 66.60 / 92.20 | 4.55 / 4.70 | 518.56 / 550.15 / 594.90 | [B 单条](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/wake/wakeup.ff-c0d88309df80-wake-b.json) |
+| B / 1 | Helium | 56.35 / 96.00 | 3.95 / 4.40 | 463.32 / 531.79 / 580.08 | 同上 |
+| B / 1,000 | Edge | 69.95 / 106.10 | 16.45 / 17.10 | 584.69 / 621.96 / 622.88 | [B 千条](../../test-results/wave-4/fast-fill-candidate-c0d88309df80/wake/wakeup-1000.ff-c0d88309df80-wake-b.json) |
+| B / 1,000 | Helium | 66.60 / 78.70 | 15.60 / 20.50 | 560.03 / 610.65 / 619.54 | 同上 |
+
+两端均在停止 Worker 后触发原生 Popup，核对完整认证先于列表渲染。单条组用键盘打开保护条目，并验证手动锁定、会话过期及异常认证冷开均拒绝读取列表。千条组通过了分页、搜索和键盘焦点检查。Edge A 批千条有一次 Popup 首屏 2,111.53 ms，原样归档。首屏按 ADR 记录，Worker 和恢复计算均通过预算。
+
+## 双轴审查
+
+- Standards 核对了锁库索引白名单、`TRUSTED_CONTEXTS`、消息授权、原文档和同窗口校验。按审查补上真实 HTTP 与跨源页禁用网页按键转发、索引不可用时抑制自动浮层，以及只有密码实际填入才复制时间码。
+- Spec 核对了 PIN 优先、锁库选定账号、五秒同表单、同步和恢复来源。按审查补上外点图标重开、提交目标及提交控件属性比较、同表单成功后复制时间码。定向复查覆盖选定时已生效的密码标记、跨源风险确认、原 `documentId` 和密码框节点。仅靠自定义定位的输入框须先解锁才能应用加密标记。
+
+### 极速回填前版 c8b254916757
+
+这份产物早于标记表单和跨源 iframe 的五秒接续。首轮矩阵 11 项通过，两条失败的夹具修正后在同一解压树复跑通过。两批冷唤醒共四组退出 0。保留首测与补跑记录。 [矩阵（本机）](../../test-results/wave-4/fast-fill-candidate-c8b254916757/matrix/runs.json) · [两项补跑（本机）](../../test-results/wave-4/fast-fill-candidate-c8b254916757/fixture-r1/runs.json) · [冷唤醒（本机）](../../test-results/wave-4/fast-fill-candidate-c8b254916757/wake/runs.json)
+
+## 上一候选 6a9f0f3262f5
+
+以下记录对应重构前的 Wave 4。其同步交互要求接收设备预览后本机采用，新候选以 ADR-0007 的修订为准。
+
+### 历史候选包
 
 用同一个生产 ZIP 验证 Edge 和 Helium。以完整 ZIP SHA-256 和解压树 SHA-256 区分每次构建，尤其是 Manifest 版本相同的正式包与候选包。下表的本机路径相对于仓库根目录。
 
@@ -21,7 +86,7 @@
 2. 在独立的 Edge 和 Helium 测试配置打开 `edge://extensions` 和 `chrome://extensions`，开启开发者模式，选择「加载解压缩的扩展」，指向直接包含 `manifest.json` 的目录。装载中间构建过的测试配置继续使用原目录时，在管理页点「重新加载」，确认后台来自新包后再做后续测试。
 3. 与正式版并测时分别保存浏览器配置、扩展目录、同步目录及证据。在另一台机器上复建，使用与候选对应的源码和锁文件，再用仓库根目录的 `pnpm install --frozen-lockfile`、`pnpm run build`、`pnpm --filter ./apps/extension zip`。WXT 将 ZIP 放在 `apps/extension/.output/`。重新生成的包实测摘要单独记录。
 
-## 构建与密文边界
+### 历史构建与密文边界
 
 | 主核生产构建 | 原始字节 | SHA-256 |
 | --- | ---: | --- |
@@ -32,7 +97,7 @@
 
 清理回收 `5,990 B`。冻结包主核超出原 250 KiB 门禁 `2,444 B`，在调整后的 320 KiB（`327,680 B`）门禁内剩余 `69,236 B`。`vault-core` 保留快照认证、编解码及有界结构验证，三路合并与更重的规范化检查由按需 `vault-sync` Worker 完成。`crates/vault-core/pkg/vault_core_bg.wasm` 与 ZIP 内主核原始字节及 SHA-256 完全一致。Manifest 各字段和 Wave 3 生产包一致，包括权限、主机权限和 CSP。 [切片 1 实测](slice-1.md) · [WASM 门禁](../../scripts/check-wasm.cjs) · [全局工程红线](../../分期开发与验证计划.md#0-全局工程红线与通用验证基线每期必检)
 
-## 回归与准出
+### 历史回归与准出
 
 每行以本轮实际产物和执行结果为准。浏览器使用独立合成库与回环服务，实体设备和真实网盘另走签收向导。
 
@@ -69,7 +134,7 @@ ZIP `36fda6269a49…`、解压树 `893daa5fbf52…` 的第一轮有九项双浏�
 - 通用整包回环在并发合并恢复中因测试扩展页面关闭而中断。 [整包日志（本机）](../../test-results/wave-4/candidate-36fda6269a49/matrix/test-pack-sync.log)
 - Edge 的原生标记通过。Helium 测试右键途中失去窗口前台。 [标记日志（本机）](../../test-results/wave-4/candidate-36fda6269a49/matrix/test-login-marks.log)
 
-### 冷唤醒
+### 历史冷唤醒计划
 
 同一无插桩包，两批独立配置，每批每浏览器、每规模各取 10 个样本。Worker 总冷恢复和纯恢复计算按未舍入的中位数及最大值判定。表内按毫秒列示，Popup 首屏记录中位数、P90、最大值。每轮检查 Worker 冷停、完整认证、锁库和超时及原生列表可操作性。 [ADR-0006](../adr/0006-cold-wake-budgets.md) · [运行口径](../cold-wake-diagnostics.md)
 
@@ -82,7 +147,7 @@ ZIP `36fda6269a49…`、解压树 `893daa5fbf52…` 的第一轮有九项双浏�
 | 第 2 批 / 1 条 | 待记录 | 待记录 | 待记录 | 待记录 | 待记录 | 待记录 | 待采样 |
 | 第 2 批 / 1,000 条 | 待记录 | 待记录 | 待记录 | 待记录 | 待记录 | 待记录 | 待采样 |
 
-## 双轴审查
+### 历史双轴审查
 
 - Standards 初审发现恢复预览触发旧标记持久迁移、旧增量历史发布丢本机规则、标记定位变化回退普通识别、旧增量误报标记已有云副本、采用容量读写不一致。当前版本只在内存中准备预览迁移，确认后才提交。旧增量恢复分别保存本机规则与远端原协议快照，并独立跟踪旧协议未覆盖的标记。已标记表单变化后暂停普通识别，采用记录统一限制为 1,024 条。Vitest 全量回归通过。 [控制器回归](../../apps/extension/src/vault-controller.test.ts) · [填充回归](../../apps/extension/src/autofill-dom.test.ts) · [采用状态](../../apps/extension/src/login-mark-state.ts)
 - Spec 复核覆盖不同表单的暂停范围、规则变更与已有菜单授权、文件恢复确认和裁决重放。完整定位指向同名表单中的一处时，另一处可继续主动填充。其他页面的规则变化可保留当前页面已有授权，当前路由的有效策略变化会撤销旧授权。原备份的已裁决版本由加密回执识别，重复导入不恢复分歧，墓碑按验证过的来源处理。裁决页面可识别网站和匿名版本，当事设备或来源渠道仍无法区分。 [填充回归](../../apps/extension/src/autofill-dom.test.ts) · [授权回归](../../apps/extension/src/autofill-controller.test.ts) · [裁决回归](../../crates/vault-sync/src/login_mark_tests.rs) · [界面定型](ux.md)
@@ -93,10 +158,12 @@ ZIP `36fda6269a49…`、解压树 `893daa5fbf52…` 的第一轮有九项双浏�
 
 | 工单 | 本轮证据对应项 | 待人工操作 |
 | --- | --- | --- |
-| [#51](https://github.com/IZRINO/vault-extension/issues/51) | D1 备份，D2 合并与跨端采用，D4 同包双端标记和填充，D5 三种窗口及键盘，Q1 冷唤醒，Q3 整包同步与安全。Q2、Q4 逐项关联实际报告 | W1 坚果云、W2 Koofr、H1 实体 Hello / PIN / Win+L、H3 实际多步登录。其余 H/M 项按各自签收条件执行 |
+| [#51](https://github.com/IZRINO/vault-extension/issues/51) | D1 备份，D2 合并与跨端生效，D4 同包双端标记和填充，D5 三种窗口及键盘，Q1 冷唤醒，Q3 整包同步与安全。Q2、Q4 逐项关联实际报告 | W1 坚果云、W2 Koofr、H1 实体 Hello / PIN / Win+L、H3 实际多步登录。其余 H/M 项按各自签收条件执行 |
 | [#52](https://github.com/IZRINO/vault-extension/issues/52) | 发布与加入、独占写、只读恢复、并发与历史、外部标记合并、真实旧客户端停写保全、空闲整包字节 | 用各自专用新目录实测坚果云与 Koofr，记录写入读回和远端版本，无写入证明时记录实际停止点 |
 | [#53](https://github.com/IZRINO/vault-extension/issues/53) | 网盘状态和备份提示、解锁续填、标记入口、疑难表单及当前网站诊断，争议和诊断联动 | 实体锁屏及真实站点流程分别登记 |
 
 安装统一候选包后依次在专用目录验坚果云和 Koofr，再验证 Windows Hello 有/无 PRF、PIN 与实际 `Win+L`，最后走专用测试账号的真实多步登录和右键标记。现有 v0.2.1 正式包与 Wave 3 对照证据仍可按各自 SHA-256 查询。 [人工签收向导](../wave-3/manual-signoff-wizard.md) · [Wave 3 正式包与候选证据](../wave-3/delivery.md)
+
+围绕登录框标记仍有细项待补证，包括规则变化时等待中的授权、本机恢复争议的诊断路径、330 px 侧栏裁决及不同历史确认失效场景。逐项验收状态见 [Wave 4 切片](tickets.md)。
 
 #51 的 Q1 使用已接受的 ADR-0006，Q4 的本轮主核门禁为 320 KiB。Q2 的完整 Passkey、设备生命周期、原生 Popup 明暗首扫和 Q3 的旧增量门禁仍按各自报告核对。 [ADR-0006](../adr/0006-cold-wake-budgets.md) · [Wave 4 工程门禁](../../分期开发与验证计划.md#wave-4)
