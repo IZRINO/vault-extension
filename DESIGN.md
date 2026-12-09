@@ -164,3 +164,17 @@ components:
 - Do 在 400×600 和约 330 px 两种窄视图里检查主要动作、键盘焦点和长中文文案。
 - Do 复用主题变量、控件和简体中文动作名称。错误写出发生的事和下一步。
 - Do 用同一组中性色面和圆角延伸现有界面。橙红用于外壳与当前位置。
+
+## Assets & Provenance
+
+- **Source Vector:** [scripts/vault-icon.svg](scripts/vault-icon.svg) (`481 B`, SHA-256 `8f9c092931f9e5450e0870d6832be4d4e49b3f22ec07a42d494a073f76e3f955`) — recreated on 2026-12-09 from the user-approved Swiss industrial parcel-locker icon design (`128×128` viewBox, transparent background) using DESIGN.md `#CB431E` (`door`) and `#FFFFFF` (`panel` / `on-door`) tokens.
+- **Deterministic Build Script:** [scripts/build-icons.cjs](scripts/build-icons.cjs) — renders `scripts/vault-icon.svg` in headless Chromium/Edge (`omitBackground: true`, `deviceScaleFactor: 1`) at exact viewports and verifies PNG magic header + `IHDR` dimensions.
+- **Unused Raster Removal:** Removed unused template asset `apps/extension/public/wxt.svg`. No third-party or unverified raster assets ship in the extension package.
+
+| Shipping Raster | Dimensions | Byte Size | SHA-256 |
+| --- | --- | ---: | --- |
+| `apps/extension/public/icon/16.png` | `16×16` | `395 B` | `67ea9bfbbf51da30b667963ca36a87439019f0f94c400ce387b77ccdab4f6071` |
+| `apps/extension/public/icon/32.png` | `32×32` | `657 B` | `88031f002a4e0f798988a32954f8f0b2355825e8ce3d7c17256460075218387c` |
+| `apps/extension/public/icon/48.png` | `48×48` | `862 B` | `f71903373aca5151703adde42ef01459ec5616639d020cfd2afb806ad3d8a7dc` |
+| `apps/extension/public/icon/96.png` | `96×96` | `1,736 B` | `9ddeec915cb97ca8795eb4e2d9a423e9956d3b7588e1dc18bda7ac6ab1cc851b` |
+| `apps/extension/public/icon/128.png` | `128×128` | `2,191 B` | `49532d6f0b96351f8d83996a8e837611f70368e0653cd6156f6e660902891d18` |

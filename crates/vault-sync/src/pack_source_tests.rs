@@ -97,3 +97,52 @@ fn two_remote_authors_in_one_pack_appear_in_review_and_in_the_displaced_password
         &phone.head(), &phone.snap(), &[], &[], None).unwrap();
     assert_eq!(review_source(merge(&base, &local, &historical), "second"), "Work phone");
 }
+
+#[test]
+fn bulk_history_restore_preserves_write_guard_stamp_across_publication_merge() {
+    let key = vec![29u8; 32];
+    let params = KdfParams { m_cost_kib: 32768, t_cost: 2, p_cost: 1, salt: [29; 32] };
+    let (mut head, mut snap, _, wrap, _, _) = initialize_new_vault(b"Synthetic-Guard-Master#2026", params, &key, 100).unwrap();
+    let mut engine = WasmVaultEngine::new();
+    engine.restore_from_session(&key, &wrap, &head, &snap).unwrap();
+    let mut upsert = |head: &mut Vec<u8>, snap: &mut Vec<u8>, json: String, now: f64| {
+        let next = engine.upsert_item_json(json, now, None).unwrap();
+        let edited = crate::wasm_sync_pack_edit(key.clone(), wrap.clone(), head, snap,
+            &next.head_bytes(), &next.snap_bytes(), LAPTOP, &[]).unwrap();
+        if let Some(marked) = edited {
+            *head = marked.head();
+            *snap = marked.snap();
+            engine.restore_from_session(&key, &wrap, head, snap).unwrap();
+        } else {
+            *head = next.head_bytes();
+            *snap = next.snap_bytes();
+        }
+    };
+    let canonical_hotp = |counter: u64| format!(
+        "otpauth://hotp/History?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA1&digits=6&period=30&issuer=&counter={counter}"
+    );
+    upsert(&mut head, &mut snap, format!(r#"{{"id":"hotp-1","title":"HOTP","data":{{"kind":"login","username":"u","password":"p","totpUri":"{}"}}}}"#,
+        canonical_hotp(0)), 101.0);
+    for i in 2..=4 {
+        upsert(&mut head, &mut snap, format!(r#"{{"id":"base-{i}","title":"Base {i}","data":{{"kind":"login","username":"u","password":"p"}}}}"#), 100.0 + i as f64);
+    }
+    let (hist_head, hist_snap) = (head.clone(), snap.clone());
+    // Advance the HOTP counter so restore_counters makes the restored item semantically identical to current.
+    upsert(&mut head, &mut snap, format!(r#"{{"id":"hotp-1","title":"HOTP","data":{{"kind":"login","username":"u","password":"p","totpUri":"{}"}}}}"#,
+        canonical_hotp(1)), 150.0);
+    for i in 1..=6 {
+        upsert(&mut head, &mut snap, format!(r#"{{"id":"added-{i}","title":"Added {i}","data":{{"kind":"login","username":"u","password":"p"}}}}"#), 200.0 + i as f64);
+    }
+    let restored = crate::wasm_sync_pack_restore(key.clone(), wrap.clone(), &head, &snap,
+        &hist_head, &hist_snap, &[], &[], Some(false)).unwrap();
+    let preview_guard = crate::wasm_sync_write_guard(key.clone(), wrap.clone(), &head, &snap,
+        &restored.head(), &restored.snap(), true).unwrap();
+    assert_eq!((preview_guard.before(), preview_guard.after(), preview_guard.removed()), (10, 4, 6));
+    assert!(!preview_guard.stamp().is_empty());
+    let merged = wasm_sync_pack_merge(key.clone(), wrap.clone(), &head, &snap,
+        &restored.head(), &restored.snap(), &head, &snap,
+        &[], &restored.conflicts(), &[], None, None).unwrap();
+    let publish_guard = crate::wasm_sync_write_guard(key.clone(), wrap.clone(), &head, &snap,
+        &merged.head(), &merged.snap(), true).unwrap();
+    assert_eq!(publish_guard.stamp(), preview_guard.stamp());
+}

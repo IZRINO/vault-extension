@@ -437,6 +437,118 @@ describe('autofill authorization', () => {
       } finally { vi.restoreAllMocks(); }
     });
 
+  it('retains a top-level capture when same-origin navigation commits before source checks tabs.get and blocks cross-origin or iframe capture', async () => {
+    const submittedUrl = 'https://login.example.com/plain';
+    const oldTop = { id: extensionId, url: submittedUrl, origin: 'https://login.example.com', documentId: 'plain-document', frameId: 0,
+      tab: { id: 1, url: submittedUrl } };
+    const landedUrl = 'https://login.example.com/success';
+    tabUrl = landedUrl;
+    const captured = await controller.handle({ type: 'capture', username: 'account', password: 'typed fixture' }, oldTop) as { token: string };
+    expect(captured.token).toBeTruthy();
+
+    const landed = { ...oldTop, url: landedUrl, tab: { id: 1, url: landedUrl }, documentId: 'success-document' };
+    await expect(controller.handle({ type: 'pending' }, landed)).resolves.toEqual(captured);
+    await expect(controller.handle({ type: 'menu', token: captured.token }, { ...menu, tab: { id: 1, url: landedUrl } }))
+      .resolves.toMatchObject({ capture: { account: 'account' } });
+
+    tabUrl = 'https://other.example/success';
+    await expect(controller.handle({ type: 'capture', username: 'account', password: 'typed fixture' }, oldTop)).rejects.toThrow('已导航');
+    const crossOriginLanded = { ...oldTop, url: tabUrl, origin: 'https://other.example', tab: { id: 1, url: tabUrl }, documentId: 'other-document' };
+    await expect(controller.handle({ type: 'pending' }, crossOriginLanded)).resolves.toBeNull();
+
+    tabUrl = 'https://top.evil.test/navigated';
+    await expect(controller.handle({ type: 'capture', username: 'account', password: 'typed fixture' }, source)).rejects.toThrow('已导航');
+  });
+
+  it('keeps a capture grant transferable across same-origin navigation when the original inline menu connected, disconnected, or checked mid-navigation', async () => {
+    const connectPort = (token: string, sender: typeof menu) => {
+      let onDisconnect: (() => void) | undefined;
+      const accepted = Promise.withResolvers<boolean>();
+      const disconnect = vi.fn(() => { accepted.resolve(false); });
+      const port = {
+        sender,
+        disconnect,
+        onDisconnect: { addListener: (callback: () => void) => { onDisconnect = callback; } },
+        onMessage: { addListener: vi.fn() },
+        postMessage: (response: { type?: string }) => {
+          if (response.type === 'connected') accepted.resolve(true);
+        },
+      };
+      controller.connectInline(token, port as unknown as Parameters<typeof controller.connectInline>[1], Promise.resolve());
+      return { accepted: accepted.promise, disconnect, fireDisconnect: () => onDisconnect?.() };
+    };
+
+    const submittedUrl = 'https://login.example.com/plain';
+    const landedUrl = 'https://login.example.com/success';
+    const oldTop = { id: extensionId, url: submittedUrl, origin: 'https://login.example.com', documentId: 'plain-doc', frameId: 0,
+      tab: { id: 1, url: submittedUrl } };
+    const landed = { ...oldTop, url: landedUrl, tab: { id: 1, url: landedUrl }, documentId: 'success-doc' };
+
+    // Variant 1: old inline menu connects on /plain, checks menu after URL flips to /success (rejected without consuming), and disconnects before /success calls pending.
+    tabUrl = submittedUrl;
+    const captured = await controller.handle({ type: 'capture', username: 'account', password: 'typed fixture' }, oldTop) as { token: string };
+    const plainMenuSender = { ...menu, documentId: 'plain-menu', frameId: 4, tab: { id: 1, url: submittedUrl } };
+    const oldPort = connectPort(captured.token, plainMenuSender);
+    await expect(oldPort.accepted).resolves.toBe(true);
+
+    tabUrl = landedUrl;
+    await expect(controller.handle({ type: 'menu', token: captured.token }, { ...plainMenuSender, tab: { id: 1, url: landedUrl } }))
+      .rejects.toThrow('导航');
+    oldPort.fireDisconnect();
+
+    await expect(controller.handle({ type: 'pending' }, landed)).resolves.toEqual(captured);
+    const successMenuSender = { ...menu, documentId: 'success-menu', frameId: 5, tab: { id: 1, url: landedUrl } };
+    const newPort = connectPort(captured.token, successMenuSender);
+    await expect(newPort.accepted).resolves.toBe(true);
+    await expect(controller.handle({ type: 'menu', token: captured.token }, successMenuSender))
+      .resolves.toMatchObject({ capture: { account: 'account' } });
+
+    // Variant 2: pending runs while oldPort is still connected -> pending disconnects oldPort, newPort connects, and late oldPort disconnect leaves newPort intact.
+    const lateOldPort = connectPort(captured.token, { ...menu, documentId: 'plain-menu-late', frameId: 6, tab: { id: 1, url: landedUrl } });
+    // Connect fails because grant.inlinePort is already bound to newPort; test directly on a fresh capture:
+    await expect(lateOldPort.accepted).resolves.toBe(false);
+
+    tabUrl = submittedUrl;
+    const captured2 = await controller.handle({ type: 'capture', username: 'account', password: 'typed fixture' }, oldTop) as { token: string };
+    const activeOldPort = connectPort(captured2.token, plainMenuSender);
+    await expect(activeOldPort.accepted).resolves.toBe(true);
+
+    tabUrl = landedUrl;
+    await expect(controller.handle({ type: 'pending' }, landed)).resolves.toEqual(captured2);
+    expect(activeOldPort.disconnect).toHaveBeenCalledTimes(1);
+    const activeNewPort = connectPort(captured2.token, successMenuSender);
+    await expect(activeNewPort.accepted).resolves.toBe(true);
+    activeOldPort.fireDisconnect();
+    await expect(controller.handle({ type: 'menu', token: captured2.token }, successMenuSender))
+      .resolves.toMatchObject({ capture: { account: 'account' } });
+
+    // Cross-origin navigation during menu MUST reject and consume the capture grant.
+    tabUrl = 'https://other.example/success';
+    await expect(controller.handle({ type: 'menu', token: captured2.token }, { ...successMenuSender, tab: { id: 1, url: tabUrl } }))
+      .rejects.toThrow('导航');
+    const crossOriginLanded = { ...oldTop, url: tabUrl, origin: 'https://other.example', tab: { id: 1, url: tabUrl }, documentId: 'other-doc' };
+    await expect(controller.handle({ type: 'pending' }, crossOriginLanded)).resolves.toBeNull();
+  });
+
+  it('still consumes a non-capture inline grant when its menu port disconnects', async () => {
+    let onDisconnect: (() => void) | undefined;
+    const accepted = Promise.withResolvers<boolean>();
+    const port = {
+      sender: menu,
+      disconnect: () => accepted.resolve(false),
+      onDisconnect: { addListener: (callback: () => void) => { onDisconnect = callback; } },
+      onMessage: { addListener: vi.fn() },
+      postMessage: (response: { type?: string }) => {
+        if (response.type === 'connected') accepted.resolve(true);
+      },
+    };
+    const { token } = await controller.handle({ type: 'begin', kind: 'login' }, source) as { token: string };
+    controller.connectInline(token, port as unknown as Parameters<typeof controller.connectInline>[1], Promise.resolve());
+    await expect(accepted.promise).resolves.toBe(true);
+    onDisconnect?.();
+    await expect(controller.handle({ type: 'menu', token }, menu)).rejects.toThrow('失效');
+  });
+
   it('rejects website rule management and applies new restrictions to pending fill and capture grants', async () => {
     const { sites } = settings;
     await expect(controller.handle({ type: 'site-rules', origin: source.origin }, source)).rejects.toThrow('仅密码库');

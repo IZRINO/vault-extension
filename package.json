@@ -22,6 +22,7 @@
     "test:migration": "node scripts/test-migration.cjs",
     "test:pack-sync": "node scripts/test-pack-sync.cjs",
     "test:passkeys": "node scripts/test-passkeys.cjs",
+    "test:passkeys-pack": "node scripts/test-passkeys-pack.cjs",
     "test:kdbx": "node scripts/test-kdbx.cjs"
   },
   "devDependencies": {

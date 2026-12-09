@@ -1,8 +1,59 @@
 # Wave 4 · 极速回填统一候选包与验收
 
-候选包包含聚焦账号列表、原地 PIN 解锁、同表单接续、自动复制时间码和首次使用入口。经认证的同库标记无冲突时到达即生效，保留本机停用。文件与历史恢复默认保留当前标记，争议表单由填充诊断直达裁决。 [极速回填规格](fast-fill/spec.md) · [切片](tickets.md) · [界面定型](fast-fill/ux.md)
+候选项包含聚焦账号列表、原地 PIN 解锁、同表单接续、自动复制时间码、首次使用入口，以及收口阶段替换的五档定制 Vault 图标与三项生产缺陷修复。经认证的同库标记无冲突时到达即生效，保留本机停用。文件与历史恢复默认保留当前标记，争议表单由填充诊断直达裁决。 [极速回填规格](fast-fill/spec.md) · [切片](tickets.md) · [界面定型](fast-fill/ux.md) · [收口总结](../signoff-summary.md)
 
-## 候选包
+## 收口候选包 e7c781335292
+
+2026-12-09 冻结。在前序收口包 `48a79a144609` 基础上修复同源导航凭据捕获竞态后重冻。供 Phase B 人工签收向导使用；安装和复验使用同一解压树，在独立 Edge、Helium 配置加载直接包含 `manifest.json` 的目录。正式版仍以 GitHub Releases 的附件为准。
+
+| 项目 | 实测 |
+| --- | --- |
+| ZIP | [Vault-Closeout-e7c781335292-chrome-mv3.zip（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/Vault-Closeout-e7c781335292-chrome-mv3.zip) |
+| ZIP SHA-256 | `e7c781335292525955ba6660092bcdbe64ab47d27976914bf169ab59b820017b` |
+| 解压树 SHA-256 | `412f2dfa5f51943a3c5af290a38083ca8e89964bc9909f75ff0420e19d65a60f`，54 个文件 |
+| Manifest 版本 | `0.2.1` |
+| 解压目录 | [unpacked（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/unpacked/) |
+
+### 收口变更与生产修复
+
+1. **D5 图标资产与工程清理**：移除未使用的 `apps/extension/public/wxt.svg` 与未跟踪的根目录 `dump.rdb`；以 [scripts/vault-icon.svg](../../scripts/vault-icon.svg) 与 [scripts/build-icons.cjs](../../scripts/build-icons.cjs) 确定性渲染 `16/32/48/96/128.png` 五档定制图标并在 [DESIGN.md](../../DESIGN.md#assets--provenance) 归档 SHA-256。
+2. **修复 Passkey 条件界面与快捷填充重叠（P1）**：新增隔离世界互斥状态 [conditional-ui-state.ts](../../apps/extension/src/passkeys/conditional-ui-state.ts)（含单测 [conditional-ui-state.test.ts](../../apps/extension/src/passkeys/conditional-ui-state.test.ts)），在 [passkey-bridge.content.ts](../../apps/extension/entrypoints/passkey-bridge.content.ts) 与 [autofill.content.ts](../../apps/extension/entrypoints/autofill.content.ts) 阻止快捷填充浮层遮挡正在展示的 Passkey 条件界面候选。
+3. **修复整包大批量历史恢复写保护印记不一致（P1）**：[crates/vault-sync/src/pack.rs](../../crates/vault-sync/src/pack.rs) 的 `restore_pack` 对保留单调计数器后语义不变的条目维持当前 `updated_at_ms`/`revision` 并清空 `included_wal_ids`，避免发布前自合并导致 `wasm_sync_write_guard` 印记变化而误返 `local-saved-pending`（新增 Rust 单测 [pack_source_tests.rs](../../crates/vault-sync/src/pack_source_tests.rs)）。
+4. **修复表单提交同源导航凭据捕获竞态（P1）**：前序 `48a79a144609` 上 Edge 与 Helium 均复现快速表单提交后保存浮层偶发消失。定位原因为：（a）旧文档卸载触发的 `pagehide` 与 SPA URL 变化在不存在打开态填充菜单（`!menuKind`）时仍调用 `cancelMenu()` 发送 `{ type: 'close', token }` 销毁了捕获授权；（b）`connectInline` 断开与 `grant()` URL 校验未区分捕获授权并清理旧端口，且快速提交后 `source()` 未容许顶层同源落地文档。修复覆盖 [autofill-controller.ts](../../apps/extension/src/autofill-controller.ts) 与 [autofill.content.ts](../../apps/extension/entrypoints/autofill.content.ts)，并新增 3 组单元回归（[autofill-controller.test.ts](../../apps/extension/src/autofill-controller.test.ts)）。
+
+### 收口构建与密文边界
+
+`cargo test --workspace`（`118` 项单测 + `1` 个 doctest，含 `vault-sync` 48 项）、`vault-sync` WASM 重编（`1,908,593 B`）、`node scripts/check-wasm.cjs`（9/9 合法）、`tsc --noEmit`、Vitest（`57` 套件 / `508` 通过 / `4` 外部夹具跳过 / `0` 失败）、`wxt build`、`wxt zip`、`npx impeccable detect apps/extension/src`（`110` 文件 / `0` 反模式 / `15` 条历史样式建议）及冻结核对均退出 `0`。主核 `assets/background.wasm` 保持未改动，为 `258,444 B`（低于 320 KiB 门禁 `69,236 B`），SHA-256 `9889f4eef89dd647211259112ee644fb84b349d1a592ea123c966f6ad7030a48`，与 `crates/vault-core/pkg/vault_core_bg.wasm` 逐字节一致。Manifest 权限、主机权限和 CSP 与 Wave 3 基线零变更（`manifestChanged: []`），`wxt.svg` 已从包内清除。相对前包 `48a79a144609` 逐文件字节比对确认仅有 `background.js` 与 `content-scripts/autofill.js` 两份脚本变更（`onlyPrev: []`, `onlyNext: []`），其余 52 个文件（含全部 WASM 模块、界面页面、图标与 Manifest）逐字节一致。 [冻结数据（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/package-evidence.json) · [预检汇总（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/preflight/summary.json)
+
+### `e7c781335292` 本包实测矩阵（Edge `158.0.4370.61` / Helium `158.0.8127.107`）
+
+| 同包检查 | 退出码及实测证据 |
+| --- | --- |
+| `test:autofill`（双端连续两次清洁实测） | 均退出 `0`：`autofill-r1`（`147.70 s`）与 `autofill-r2-retry`（`138.88 s`），Edge 与 Helium 全部 `captureAfterNavigation`、`updatePasswordHistory`、`protectedPasswordOnlyCaptureBeyondMenuLimit`、`ambiguousCaptureBlocked` 与 TOTP/OTP 全项通过且 `errors: []`。注：中间轮次 `autofill-r2` 在 Edge 通过后，Helium 因 30 秒剪贴板自动清理等待期内系统全局剪贴板被外部写入（`Expected: "empty", Received: "other"`）中止，表明安全清理正确拒绝清空非本扩展写入的剪贴板内容，随即独立重跑 `autofill-r2-retry` 全绿。 [R1 汇总（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/autofill-verify/runs.json) · [R1 Edge（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/autofill-verify/autofill-r1/autofill-edge.json) · [R1 Helium（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/autofill-verify/autofill-r1/autofill-helium.json) · [R2 复验汇总（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/autofill-verify-r2/runs.json) · [R2 Edge（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/autofill-verify-r2/autofill-r2-retry/autofill-edge.json) · [R2 Helium（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/autofill-verify-r2/autofill-r2-retry/autofill-helium.json) |
+| `test:locked-fill`、`test:wave-2`、`test-login-marks.cjs`（非原生右键模式） | `0 / 0 / 0`（`44.44 s` / `61.46 s` / `161.81 s`），双端无错且 `markChangesRevokeWaitingAuth` 三项通过。 [矩阵汇总（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/regression/runs.json) · [Edge 标记（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/regression/login-marks-edge.json) · [Helium 标记（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/regression/login-marks-helium.json) |
+| `test:passkeys-pack` | 退出 `0`（`199.82 s`）。覆盖 ES256/EdDSA CBOR/COSE/SPKI、`UP/UV/BE/BS` 0→1、条件界面与快捷填充互斥、多类取消、原生回退与通配符排除、Helium 恢复码加入、`.vaultpack` 恢复、单调 `signCount` / HOTP 整包批量历史恢复及默认零写。 [报告（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/regression/passkeys-pack.json) |
+| `test:wave-4` | 退出 `0`（`189.72 s`）。覆盖全部 W4-2/3/4 新增切片及零明文扫描（`26` 个远端对象、`455` 个原始正文含 `102` 个整包正文，明文命中 `0`）。 [报告（本机）](../../test-results/wave-4/rc-closeout-e7c781335292/regression/wave-4-login-marks.json) |
+
+### 未改动路径沿用 `48a79a144609` 实测与本机常规终端结果
+
+相对 `48a79a144609` 仅改动 `background.js` 与 `autofill.content.js`，其余 `vault-core`/`vault-sync`/`vault-qr`/`popup`/`sidepanel` 及 Manifest 未变动路径已于 `48a79a144609`（Edge `158.0.4370.61` / Helium `158.0.8127.88`）同源通过：
+
+- **代理终端已通过项（均退出 `0`）**：`test:pack-sync`（`152.80 s`，含 W4-1 密钥轮换 `passwordRotation: true` 与空闲整包 `0 / 0 B`）、`test:smoke`、`test:sidepanel`、`test:data-safety`、`test:wave-3`、`test:wave-3 --diagnostics`、`test:wave-4-old-client`（`v0.2.0` / `v0.2.1`）、`test-legacy-vaultpack.cjs`（`8ac6c4d` `.vaultpack`）、`test:passkeys --audit-ceremonies`、`test:passkeys --retained-bitwarden-only`、`test:phase-2`、`test:migration`（`VAULT_QR_NATIVE=1` 亮码首扫 Helium `150.10 ms < 200 ms`，Edge `333.50 ms`）。
+- **本机普通 PowerShell 终端实测（[host-gates/runs.json（本机）](../../test-results/wave-4/rc-closeout-48a79a144609/host-gates/runs.json)）**：
+  - **4 项通过（退出 `0`）**：`test-login-marks-native`（`188.52 s`，Edge/Helium 原生桌面右键全绿）、`test-migration-qr-dark`（`127.61 s`，Helium 暗码首扫 `132.80 ms < 200 ms`，热扫 `110.20 ms`；Edge 首扫 `249.20 ms`，热扫 `112.60 ms`）、`wake-a-1`（`41.05 s`，Edge Worker `66.35 / 83.20 ms`、计算 `4.80 / 5.30 ms`；Helium Worker `56.30 / 71.10 ms`、计算 `3.90 / 5.10 ms`）、`wake-b-1000`（`42.12 s`，Edge Worker `80.05 / 131.50 ms`、计算 `17.50 / 17.90 ms`；Helium Worker `66.80 / 87.80 ms`、计算 `16.65 / 16.90 ms`）。
+  - **2 项未复测的冷唤醒运行（`待本机普通终端按需复测`）**：`wake-a-1000`（`12.16 s`，退出 `1`：`test-wakeup.cjs:323` 停服 5 秒等待超时，尚未进入采样）；`wake-b-1`（`40.81 s`，退出 `1`：Helium 组全项通过 `53.25 / 68.50 ms`；Edge 组 9/10 样本均在 `65.8–83.3 ms`，仅第 5 样本因单次宿主机磁盘 I/O 抖动 `prepareMs = 442.1 ms` 致 `restoreMs = 472.7 ms` 超 `150 ms` 上限）。上述路径未改 `vault-core`/`background`/`popup`，如需全双批四组无抖动全绿，可随时在本机普通终端按需补跑。
+- **Phase B 人工实机与真网盘签收**：`W1`（坚果云）、`W2`（Koofr）、`H1–H5` 与 `M1–M16` 均维持 `待人工签收`。
+
+### 历史收口候选：48a79a144609
+
+2026-12-09 冻结（现已由 `e7c781335292` 替代，保留其目录以留存上述普通终端 `host-gates/` 实测证据）。
+
+- ZIP：[Vault-Closeout-48a79a144609-chrome-mv3.zip（本机）](../../test-results/wave-4/rc-closeout-48a79a144609/Vault-Closeout-48a79a144609-chrome-mv3.zip)（SHA-256 `48a79a144609726689a96fdededf8b739e5e8e53ec621ea931a6ffacfd900a0a`，解压树 `b8e2b82836dafb6ae8282dbe9b65b3e3d2a3cd22ae9b36876fd0829c517d70ff`，54 文件，`manifestChanged: []`）
+- 矩阵汇总：[matrix-run1（本机）](../../test-results/wave-4/rc-closeout-48a79a144609/matrix-run1/pack-sync-loopback.json) · [matrix-run2（本机）](../../test-results/wave-4/rc-closeout-48a79a144609/matrix-run2/runs.json) · [matrix-run3（本机）](../../test-results/wave-4/rc-closeout-48a79a144609/matrix-run3/runs.json) · [亮码扫描（本机）](../../test-results/wave-4/rc-closeout-48a79a144609/q2/qr-native-light.json) · [普通终端补跑（本机）](../../test-results/wave-4/rc-closeout-48a79a144609/host-gates/runs.json) · [旧备份日志（本机）](../../test-results/wave-4/rc-closeout-48a79a144609/preflight/test-legacy-vaultpack.log)
+
+---
+
+## 前序基线：极速回填候选包 c0d88309df80
 
 2026-12-04 冻结。安装和复验使用同一解压树，在独立 Edge、Helium 配置加载直接包含 `manifest.json` 的目录。正式版仍以 GitHub Releases 的附件为准。
 

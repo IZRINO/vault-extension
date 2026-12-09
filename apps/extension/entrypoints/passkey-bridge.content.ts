@@ -1,3 +1,4 @@
+import { setPasskeyConditionalActive } from '../src/passkeys/conditional-ui-state';
 import { PASSKEY_CHANNEL, PASSKEY_PORT } from '../src/passkeys/protocol';
 
 export default defineContentScript({
@@ -19,6 +20,8 @@ export default defineContentScript({
       if (!operation) return;
       pending.delete(id);
       operation.menu?.remove();
+      setPasskeyConditionalActive(operation.input, false);
+      operation.input = undefined;
       disconnect(operation);
       if (operation.ticket) {
         try {
@@ -114,6 +117,7 @@ export default defineContentScript({
           send(id, { type: 'cancel' }); close(id);
         } else if (input && operation.conditional && !operation.input) {
           operation.input = input;
+          setPasskeyConditionalActive(input, true);
           send(id, { type: 'interaction' });
           connect(id, operation, 'show');
         }

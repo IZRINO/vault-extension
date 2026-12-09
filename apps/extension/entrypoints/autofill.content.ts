@@ -1,4 +1,5 @@
 import { autofillRequest, STAGED_LOGIN_MS, type FillKind, type FillOpening, type FillPayload, type MenuKey } from '../src/autofill-messages';
+import { isPasskeyConditionalActive, onPasskeyConditionalActive } from '../src/passkeys/conditional-ui-state';
 import { controls, fieldKey, fillControls, fillKind, formValue, isCurrentPassword, safeAction, setValue, visible, type Control } from '../src/autofill-dom';
 import { defaultFlags, type SiteFlags } from '../src/autofill-settings';
 import type { FillDiagnosisProbe } from '../src/autofill-messages';
@@ -289,12 +290,14 @@ export default defineContentScript({
     const begin = async (manual?: true, automatic = false) => {
       if (token || picker || (!manual && flags.inlineDisabled)) return;
       const field = active, url = location.href;
+      if (automatic && isPasskeyConditionalActive(field)) return;
       if (!field || opening?.field === field || !visible(field) || !safeAction(field)) {
         if (!automatic && !opening) note('请先选择可见的输入框。跨域提交的表单需要在原网站手动填写。');
         return;
       }
       const request = opening = { field };
-      const current = () => opening === request && active === field && url === location.href && !ctx.isInvalid && !picker;
+      const current = () => opening === request && active === field && url === location.href && !ctx.isInvalid && !picker &&
+        (!automatic || !isPasskeyConditionalActive(field));
       try {
         if (!markPolicy) await getMarks();
         if (!current()) return;
@@ -330,7 +333,7 @@ export default defineContentScript({
       finally { if (opening === request) opening = undefined; }
     };
     const icon = (target: Control) => {
-      if (token || picker || locked) return;
+      if (token || picker || locked || isPasskeyConditionalActive(target)) return;
       remove();
       if (flags.inlineDisabled || !visible(target) || !choiceFor(target)) return;
       host = document.createElement('div');
@@ -354,7 +357,7 @@ export default defineContentScript({
       document.documentElement.append(host);
     };
     const openFocused = () => {
-      if (!active || !active.matches(':focus') || !document.hasFocus() || picker || token || writing) return;
+      if (!active || !active.matches(':focus') || !document.hasFocus() || picker || token || writing || isPasskeyConditionalActive(active)) return;
       if (staged && active.form === staged.form.form) return;
       if (active === dismissed) icon(active);
       else void begin(undefined, true);
@@ -391,7 +394,7 @@ export default defineContentScript({
       restoring = true;
       try {
         const response = await autofillRequest<{ token: string } | null>({ type: 'pending' });
-        if (response && !ctx.isInvalid && !picker && !flags.saveDisabled) showMenu(response.token);
+        if (response && !ctx.isInvalid && !picker && !flags.saveDisabled && token !== response.token) showMenu(response.token);
       } catch { /* A page without an unlocked vault has no save prompt. */ }
       finally { restoring = false; }
     };
@@ -405,7 +408,7 @@ export default defineContentScript({
       if (!password || password.value.length > 4096) return;
       const username = fields.find(field => ['username', 'email'].includes(fieldKey(field) ?? ''))?.value ?? recentUsername;
       void autofillRequest<{ token: string } | null>({ type: 'capture', username, password: password.value })
-        .then(response => { if (response && !ctx.isInvalid && !flags.saveDisabled) showMenu(response.token); }).catch(() => undefined);
+        .then(response => { if (response && !ctx.isInvalid && !flags.saveDisabled && token !== response.token) showMenu(response.token); }).catch(() => undefined);
     };
     const focusedAttributes = new MutationObserver(records => {
       const field = active;
@@ -480,7 +483,11 @@ export default defineContentScript({
       if (event.isTrusted && event.target instanceof HTMLFormElement) capture(event.target);
     }, true);
     ctx.addEventListener(window, 'beforeunload', () => { if (pendingSubmit) capture(active?.form ?? null); });
-    ctx.addEventListener(window, 'pagehide', () => { dismissMenu(); clearLocked(true); clearStage(); });
+    ctx.addEventListener(window, 'pagehide', () => {
+      if (menuKind || opening) dismissMenu();
+      else remove();
+      clearLocked(true); clearStage();
+    });
     ctx.addEventListener(document, 'visibilitychange', () => {
       if (document.visibilityState !== 'visible') { if (menuKind || opening) dismissMenu(); clearStage(); }
     });
@@ -506,7 +513,9 @@ export default defineContentScript({
     });
     ctx.setInterval(() => {
       if (location.href !== lastUrl) {
-        lastUrl = location.href; dismissed = undefined; opening = undefined; cancelMenu(); closePicker(); clearLocked(true); setMarkPolicy();
+        lastUrl = location.href; dismissed = undefined; opening = undefined;
+        if (menuKind) cancelMenu(); else remove();
+        closePicker(); clearLocked(true); setMarkPolicy();
         clearStage();
         void refreshPageSettings().then(pending);
       }
@@ -784,8 +793,13 @@ export default defineContentScript({
         respond(null);
       }
     };
+    const offPasskeyConditional = onPasskeyConditionalActive(input => {
+      if (token && menuField === input) cancelMenu();
+      else if (opening?.field === input) opening = undefined;
+      if (host && !token && active === input) remove();
+    });
     browser.runtime.onMessage.addListener(onMessage);
-    ctx.onInvalidated(() => { clearStage(); browser.runtime.onMessage.removeListener(onMessage); });
+    ctx.onInvalidated(() => { offPasskeyConditional(); clearStage(); browser.runtime.onMessage.removeListener(onMessage); });
     let focused = document.activeElement;
     while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
     if (focused && (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement || focused instanceof HTMLSelectElement)) active = focused;

@@ -404,10 +404,24 @@ fn restore_pack(
     let mut authors = device::Provenance::read(&current.sync_provenance)?;
     let historical = device::Provenance::read(&history.sync_provenance)?;
     let current_items = batch::indexed(&current)?;
-    for item in &history.items {
+    for item in &mut history.items {
+        if let Some(&existing) = current_items.get(item.id.as_str()) {
+            if merge::same(Some(item), Some(existing)) {
+                // Keep current revision/timestamp metadata when restored content (after
+                // monotonic counter preservation) is semantically identical, so a subsequent
+                // self-merge during publication preserves the previewed write-guard stamp.
+                *item = existing.clone();
+                if !authors.writers.contains_key(&item.id) {
+                    if let Some(writer) = historical.writers.get(&item.id) {
+                        authors.writers.insert(item.id.clone(), writer.clone());
+                    }
+                }
+                continue;
+            }
+        }
         if let Some(writer) = historical.writers.get(&item.id) {
             authors.writers.insert(item.id.clone(), writer.clone());
-        } else if !merge::same(Some(item), current_items.get(item.id.as_str()).copied()) {
+        } else {
             authors.writers.remove(&item.id);
         }
     }
@@ -415,6 +429,7 @@ fn restore_pack(
     history.items.extend(current.items.drain(..).filter(|item| held.contains(item.id.as_str())));
     current.items = std::mem::take(&mut history.items);
     current.items.sort_by(|a, b| a.id.cmp(&b.id));
+    current.included_wal_ids.clear();
     current.hlc_timestamp = current.hlc_timestamp.max(history.hlc_timestamp);
     authors.store(&mut current);
     update_tombstones(&mut staged, before, &current.items);

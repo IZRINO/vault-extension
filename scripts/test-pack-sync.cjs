@@ -14,6 +14,8 @@ const browsers = {
   helium: 'C:/Program Files/imput/Helium/Application/chrome.exe',
 };
 const master = 'Synthetic-Vault-Pack-Master#2026';
+const rotatedMaster = 'Synthetic-Vault-Pack-Rotated#2026';
+const pendingEditTitle = 'Helium offline edit across key rotation';
 const baseline = 'Pack fixture login';
 const hotpTitle = 'Pack fixture HOTP';
 const fixturePassword = 'Synthetic-Login#37';
@@ -63,7 +65,7 @@ const status = device => device.send({ type: 'webdav-status' });
 const indicator = device => device.send({ type: 'webdav-indicator' });
 const activeRules = device => device.send({ type: 'autofill-settings' });
 const sync = device => device.send({ type: 'webdav-sync' });
-const enable = device => device.send({ type: 'webdav-enable-write', masterPassword: master });
+const enable = (device, masterPassword = master) => device.send({ type: 'webdav-enable-write', masterPassword });
 const assertRulesFit = view => expect.poll(() => view.locator('.site-rule-list').evaluateAll(lists =>
   lists.length > 0 && lists.every(list => list.scrollWidth <= list.clientWidth))).toBe(true);
 const assertNoManualTestDirectory = view => expect(view.getByRole('textbox', { name: /测试目录/ })).toHaveCount(0);
@@ -238,7 +240,7 @@ function assertTargetPaths(dav) {
 
 function assertNoPlaintext(dav, recoveryCode) {
   const markers = [baseline, fixturePassword, rule, 'example.net', 'example.co.uk', 'fixture-user', 'fixture-app-password',
-    dav.config.password, master, recoveryCode, 'GEZDGNBVGY3TQOJQ'];
+    dav.config.password, master, rotatedMaster, recoveryCode, 'GEZDGNBVGY3TQOJQ'];
   assert(dav.objects.size > 0);
   for (const [name, { bytes }] of dav.objects) {
     assert(!proofPath.test(name), `Temporary proof objects must be cleaned: ${name}`);
@@ -528,7 +530,68 @@ async function verifyLockAndHistory(dav, edge, helium) {
   }
 }
 
-async function verifySafety(dav, edge) {
+async function verifyPasswordRotation(dav, edge, helium) {
+  const edgePin = '492715';
+  const heliumPin = '831604';
+  const previousEpoch = (await edge.send({ type: 'status' })).keyEpoch;
+  await edge.send({ type: 'create-pin', pin: edgePin, proof: { method: 'master', secret: master } });
+  await edge.send({ type: 'lock' });
+  assert.equal((await edge.send({ type: 'unlock-pin', pin: edgePin })).unlocked, true);
+
+  // Stage an offline local edit and PIN on Helium, then lock it so debounce sync cannot race Edge's key rotation.
+  await helium.send({ type: 'create-pin', pin: heliumPin, proof: { method: 'master', secret: master } });
+  await helium.send({ type: 'lock' });
+  assert.equal((await helium.send({ type: 'unlock-pin', pin: heliumPin })).unlocked, true);
+  await write(helium, pendingEditTitle);
+  assert.equal((await status(helium)).pending, true);
+  await helium.send({ type: 'lock' });
+
+  const rotated = await edge.send({ type: 'change-password', currentPassword: master, newPassword: rotatedMaster });
+  assert.equal(rotated.keyEpoch, previousEpoch + 1);
+  assert.equal(rotated.pinEnabled, false);
+  assert.equal(rotated.unlocked, true);
+
+  await edge.send({ type: 'lock' });
+  await assert.rejects(edge.send({ type: 'unlock-pin', pin: edgePin }), /PIN 已禁用/);
+  await assert.rejects(edge.send({ type: 'unlock', password: master }));
+  assert.equal((await edge.send({ type: 'unlock', password: rotatedMaster })).unlocked, true);
+  const baselineEntry = (await items(edge)).find(item => item.title === baseline);
+  assert(baselineEntry);
+  assert.equal((await edge.send({ type: 'get', id: baselineEntry.id })).data.password, fixturePassword);
+
+  assert.equal((await sync(edge)).pending, false);
+  assert(!(await titles(edge)).includes(pendingEditTitle));
+
+  // Unlock Helium locally with its old PIN before contacting WebDAV, then sync to detect Edge's key rotation.
+  assert.equal((await helium.send({ type: 'unlock-pin', pin: heliumPin })).unlocked, true);
+  const detected = await sync(helium);
+  assert.equal(detected.kind, 'key-update');
+  assert.equal(detected.pending, true);
+  const heliumLocked = await helium.send({ type: 'status' });
+  assert.equal(heliumLocked.remoteKeyUpdate, true);
+  assert.equal(heliumLocked.unlocked, false);
+  await assert.rejects(helium.send({ type: 'unlock-pin', pin: heliumPin }), /新主密码/);
+  await assert.rejects(helium.send({ type: 'unlock', password: master }), /新主密码/);
+  await assert.rejects(helium.send({ type: 'webdav-update-key', password: master }));
+  await assert.rejects(helium.send({ type: 'list' }), /先解锁/);
+
+  const updated = await helium.send({ type: 'webdav-update-key', password: rotatedMaster });
+  assert.equal(updated.unlocked, true);
+  assert.equal(updated.keyEpoch, rotated.keyEpoch);
+  assert.equal(updated.pinEnabled, false);
+  assert(!updated.remoteKeyUpdate);
+  assert((await titles(helium)).includes(pendingEditTitle), 'Helium must retain its local pending edit');
+
+  assert.equal((await sync(helium)).pending, false);
+  assert.equal((await sync(edge)).pending, false);
+  assert((await titles(edge)).includes(pendingEditTitle));
+  assert((await titles(helium)).includes(pendingEditTitle));
+  assert.equal((await edge.send({ type: 'status' })).keyEpoch, rotated.keyEpoch);
+  assert.equal((await helium.send({ type: 'status' })).keyEpoch, rotated.keyEpoch);
+  return rotatedMaster;
+}
+
+async function verifySafety(dav, edge, currentMaster = master) {
   const expected = await titles(edge);
   const name = records(dav).at(-1);
   const newest = dav.objects.get(name);
@@ -538,7 +601,7 @@ async function verifySafety(dav, edge) {
   try {
     dav.objects.delete(name);
     await edge.send({ type: 'lock' });
-    await edge.send({ type: 'unlock', password: master });
+    await edge.send({ type: 'unlock', password: currentMaster });
     await expect.poll(async () => (await status(edge)).checkFailed, {
       timeout: 15_000, message: 'The unlock check must leave a warning when authenticated history is missing',
     }).toBe(true);
@@ -571,7 +634,7 @@ async function verifySafety(dav, edge) {
     await edge.send({ type: 'webdav-test', input: dav.config, remember: true });
     assert.equal((await status(edge)).paused, undefined);
     assert.equal((await status(edge)).writeVerified, false);
-    await enable(edge);
+    await enable(edge, currentMaster);
   }
 
   const local = (await items(edge)).filter(item => !item.trashed);
@@ -690,13 +753,14 @@ async function run() {
     const mergeRecovery = await verifyPackMergeRecovery({ edge, helium, openSource: () => openBrowser('edge', resources),
       config: dav.config, master });
 
+    const activeMaster = await verifyPasswordRotation(dav, edge, helium);
     await helium.send({ type: 'lock' });
-    const safetySurface = await verifySafety(dav, edge);
+    const safetySurface = await verifySafety(dav, edge, activeMaster);
     const declined = await openBrowser('edge', resources);
     await joinFromUi(declined, dav.config, 'recovery', kit.recoveryCode, false);
     assert.equal((await declined.send({ type: 'status' })).vaultId, kit.vaultId);
     await declined.send({ type: 'lock' });
-    await declined.send({ type: 'unlock', password: master });
+    await declined.send({ type: 'unlock', password: activeMaster });
     assert.deepEqual(await activeRules(declined), { sites: {}, equivalentDomains: [] });
     assert((await titles(declined)).includes('Helium offline change'));
     assertTargetPaths(dav);
@@ -704,7 +768,7 @@ async function run() {
     const report = { build, edge: edge.version, helium: helium.version, create, idle, join, concurrentBranches: true,
       interruptedPublishResumed: true, lostResponseConverged: true, editsDuringNetwork: true,
       rulesAdoptedAndSkipped: true, concurrentRulesResolved: true, historyVersions, lockRetainsPending: true, historyPreservesHotp: true,
-      rollbackBlocked: true, authenticationAndThrottlingPaused: true, emptyAndBulkDeletionProtected: true, noPlaintext: true,
+      passwordRotation: true, rollbackBlocked: true, authenticationAndThrottlingPaused: true, emptyAndBulkDeletionProtected: true, noPlaintext: true,
       genesisRestartRetainsIdentity: true, canJoinAfterLosingGenesis: true, automaticWriteProofInTarget: true,
       concurrentStatusPreserved: true, failedCheckVisible: true, mergeRecovery,
       wave1: { off, edgeSynced, heliumReadOnly, heliumSynced, ruleConflictSurface, editDuringSyncSurface, safetySurface,

@@ -135,45 +135,65 @@ async function recordingDav(dav) {
   return { bodies, input: { ...dav.config, base: `${origin}/dav/` }, close: () => closeServer(server) };
 }
 
-async function browser(name, profiles, contexts, fixture, label = name) {
+async function browser(name, profiles, contexts, fixture, label = name, priorProfile) {
   const executablePath = browsers[name];
   await fs.access(executablePath);
-  const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'vault-wave-four-'));
-  profiles.add(profile);
-  const context = await chromium.launchPersistentContext(profile, {
-    executablePath, headless: name !== 'helium' && process.env.VAULT_HEADED !== '1',
-    viewport: { width: 820, height: 710 },
-    args: [`--disable-extensions-except=${install}`, `--load-extension=${install}`, '--no-proxy-server', '--enable-unsafe-extension-debugging'],
-  });
-  contexts.add(context);
-  const isVaultWorker = worker => worker.url().startsWith('chrome-extension://') && worker.url().endsWith('/background.js');
-  const worker = context.serviceWorkers().find(isVaultWorker) ||
-    await context.waitForEvent('serviceworker', { predicate: isVaultWorker, timeout: 20_000 });
-  await waitForBuiltInFilters(context, name);
-  const setup = await waitForSetupTab(context, worker.url());
-  const view = await context.newPage();
-  await view.goto(new URL('/sidepanel.html', worker.url()).href);
-  await setup.close();
-  const page = await context.newPage();
-  await page.goto(fixture.url);
-  const cdp = await context.newCDPSession(page);
-  const send = (message, target = 'vault') => view.evaluate(async ({ message, target }) => {
-    const reply = await chrome.runtime.sendMessage({ ...message, target });
-    if (!reply?.ok) throw new Error(reply?.error ?? 'Vault did not respond');
-    return reply.value;
-  }, { target, message });
-  const current = async () => {
-    await page.bringToFront();
-    return view.evaluate(async url => {
-      const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-      if (active?.url !== url || active.id == null) throw new Error('The expected synthetic tab is not active');
-      return { tabId: active.id, windowId: active.windowId, url };
-    }, fixture.url);
+  const profile = priorProfile || await fs.mkdtemp(path.join(os.tmpdir(), 'vault-wave-four-'));
+  if (!priorProfile) profiles.add(profile);
+  const open = async () => {
+    const context = await chromium.launchPersistentContext(profile, {
+      executablePath, headless: name !== 'helium' && process.env.VAULT_HEADED !== '1',
+      viewport: { width: 820, height: 710 },
+      args: [`--disable-extensions-except=${install}`, `--load-extension=${install}`, '--no-proxy-server', '--enable-unsafe-extension-debugging'],
+    });
+    contexts.add(context);
+    const isVaultWorker = worker => worker.url().startsWith('chrome-extension://') && worker.url().endsWith('/background.js');
+    const worker = context.serviceWorkers().find(isVaultWorker) ||
+      await context.waitForEvent('serviceworker', { predicate: isVaultWorker, timeout: 20_000 });
+    await waitForBuiltInFilters(context, name);
+    const setup = !priorProfile && await waitForSetupTab(context, worker.url());
+    const view = await context.newPage();
+    await view.goto(new URL('/sidepanel.html', worker.url()).href);
+    if (setup) await setup.close();
+    const page = await context.newPage();
+    await page.goto(fixture.url);
+    const cdp = await context.newCDPSession(page);
+    const send = (message, target = 'vault') => view.evaluate(async ({ message, target }) => {
+      const reply = await chrome.runtime.sendMessage({ ...message, target });
+      if (!reply?.ok) throw new Error(reply?.error ?? 'Vault did not respond');
+      return reply.value;
+    }, { target, message });
+    const current = async () => {
+      await page.bringToFront();
+      return view.evaluate(async url => {
+        const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        if (active?.url !== url || active.id == null) throw new Error('The expected synthetic tab is not active');
+        return { tabId: active.id, windowId: active.windowId, url };
+      }, fixture.url);
+    };
+    return {
+      context, view, page, cdp, send, current,
+      browserVersion: context.browser().version(),
+      manifestVersion: await view.evaluate(() => chrome.runtime.getManifest().version),
+      async close() { await context.close(); contexts.delete(context); },
+    };
   };
-  return { name, label, context, view, page, cdp, send, current, url: fixture.url, origin: fixture.origin,
-    browserVersion: context.browser().version(), manifestVersion: await view.evaluate(() => chrome.runtime.getManifest().version),
-    async close() { await context.close(); contexts.delete(context); },
+  const state = await open();
+  const device = {
+    name, label, profile, ...state, url: fixture.url, origin: fixture.origin,
+    async relaunch() {
+      await device.close();
+      const next = await browser(name, profiles, contexts, fixture, label, profile);
+      Object.assign(device, {
+        context: next.context, view: next.view, page: next.page, cdp: next.cdp,
+        send: next.send, current: next.current, close: next.close,
+        browserVersion: next.browserVersion, manifestVersion: next.manifestVersion,
+      });
+      await next.context.pages(); // keep handle live via device
+      return device;
+    },
   };
+  return device;
 }
 
 const sync = device => device.send({ type: 'webdav-sync' });
@@ -419,11 +439,31 @@ async function verifyBackup(source, receiver, initial) {
   assert.equal(after.keyEpoch, identity.keyEpoch);
   assert.equal(after.changesSinceBackup, 1);
   assert.equal((await preview(true)).loginMarks.identical, 1);
+
+  // Stale confirmation checks: mutate target vault, then mutate backup file bytes.
+  const staleTargetPreview = await preview(true);
+  await receiver.send({ type: 'upsert', itemJson: JSON.stringify({
+    id: '', title: 'Stale target mutation check', data: { kind: 'login', username: 'synthetic', password: 'Synthetic-Stale-Check#1', uris: [] },
+  }) });
+  await assert.rejects(perform(staleTargetPreview.stamp, true), /重新预览/);
+  const tempItem = (await receiver.send({ type: 'list' })).find(row => row.title === 'Stale target mutation check');
+  assert(tempItem);
+  await receiver.send({ type: 'trash', id: tempItem.id, trashed: true });
+  await receiver.send({ type: 'delete', id: tempItem.id });
+
+  const staleFilePreview = await preview(true);
+  const mutatedBytes = archive.bytes.slice();
+  mutatedBytes[mutatedBytes.length - 1] ^= 0xff;
+  await assert.rejects(receiver.send({
+    ...request, bytes: mutatedBytes, type: 'import', stamp: staleFilePreview.stamp, includeMarks: true,
+  }), /重新预览/);
+
   const scan = await scanLocal(receiver);
   assertLocalScan(scan);
-  return { bytes: bytes.length, sha256: digest(bytes), defaultPreservedSnapshot: true,
+  return { bytes: bytes.length, sha256: digest(bytes), archiveBytes: archive.bytes, defaultPreservedSnapshot: true,
     optionBoundConfirmation: true, markerOnlyCommitted: true, targetIdentityPreserved: true,
-    repeatedPreviewIdentical: true, pendingLocalAdoption: true, localStorage: scan };
+    repeatedPreviewIdentical: true, pendingLocalAdoption: true,
+    staleConfirmations: { backupTargetMutated: true, backupFileMutated: true }, localStorage: scan };
 }
 
 async function verifyCredentialBackup(source, receiver) {
@@ -440,12 +480,74 @@ async function verifyCredentialBackup(source, receiver) {
   return { bytes: bytes.length, sha256: digest(bytes), plaintextMatches: 0, restored: credential, localStorage: scan };
 }
 
-async function verifyDiagnosticNavigation(device) {
+async function attachCdpTarget(cdp, targetId) {
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: false });
+  const pending = new Map();
+  let seq = 0;
+  const onMessage = event => {
+    if (event.sessionId !== sessionId) return;
+    const message = JSON.parse(event.message);
+    const entry = pending.get(message.id);
+    if (!entry) return;
+    pending.delete(message.id);
+    if (message.error) entry.reject(new Error(message.error.message));
+    else entry.resolve(message.result);
+  };
+  cdp.on('Target.receivedMessageFromTarget', onMessage);
+  const send = async (method, params = {}) => {
+    const id = ++seq;
+    let timer;
+    const response = new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP target timed out in ${method}`)); }, 5000);
+    });
+    try {
+      const [, result] = await Promise.all([
+        cdp.send('Target.sendMessageToTarget', { sessionId, message: JSON.stringify({ id, method, params }) }),
+        response,
+      ]);
+      return result;
+    } finally { clearTimeout(timer); }
+  };
+  const evaluate = async (fn, ...args) => {
+    const { result, exceptionDetails } = await send('Runtime.evaluate', {
+      expression: `(${fn})(...${JSON.stringify(args)})`, returnByValue: true, awaitPromise: true,
+    });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value;
+  };
+  const press = async (key, shift = false) => {
+    const map = { Tab: { code: 'Tab', vk: 9 }, Enter: { code: 'Enter', vk: 13, text: '\r' }, ' ': { code: 'Space', vk: 32, text: ' ' } };
+    const spec = map[key];
+    const modifiers = shift ? 8 : 0;
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code: spec.code, windowsVirtualKeyCode: spec.vk, nativeVirtualKeyCode: spec.vk, modifiers });
+    if (spec.text) await send('Input.dispatchKeyEvent', { type: 'char', text: spec.text, modifiers });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: spec.code, windowsVirtualKeyCode: spec.vk, nativeVirtualKeyCode: spec.vk, modifiers });
+  };
+  await send('Runtime.enable');
+  return {
+    send, evaluate, press,
+    async detach() {
+      cdp.off('Target.receivedMessageFromTarget', onMessage);
+      await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => undefined);
+    },
+  };
+}
+
+async function tabToDom(isFocused, pressKey, shift = false, limit = 60) {
+  for (let i = 0; i < limit; i++) {
+    if (await isFocused()) return true;
+    await pressKey('Tab', shift);
+  }
+  return await isFocused();
+}
+
+async function verifyDiagnosticNavigation(device, candidateIds = [fields.edge, fields.helium]) {
   const { context, view, url, origin } = device;
   const popupUrl = new URL('/popup.html', view.url());
   const cdp = await context.browser().newBrowserCDPSession();
   const targets = async type => (await cdp.send('Target.getTargets', { filter: [{ type, exclude: false }] })).targetInfos;
-  let popup;
+  let popup, targetSession;
   try {
     const before = new Set((await targets('page')).map(target => target.targetId));
     const tab = (await targets('tab')).find(target => target.url === url);
@@ -455,16 +557,8 @@ async function verifyDiagnosticNavigation(device) {
       popup = (await targets('page')).find(target => target.url === popupUrl.href && !before.has(target.targetId));
       return !!popup;
     }, { timeout: 6000, message: `${device.name}: open the native Vault Popup for the disputed form` }).toBe(true);
-    const inspect = (fn, ...args) => evaluateNativePopup(cdp, popup.targetId, `(${fn})(...${JSON.stringify(args)})`);
-    // Wave 2 uses DOM activation in the native Popup target for its diagnostic controls.
-    const click = (selector, label) => expect.poll(() => inspect((selector, label) => {
-      const node = [...document.querySelectorAll(selector)].find(node =>
-        node.textContent.trim() === label && !node.disabled && node.getAttribute('aria-disabled') !== 'true' &&
-        node.getClientRects().length > 0);
-      if (!node) return false;
-      node.click();
-      return true;
-    }, selector, label), { message: `${device.name}: activate visible ${label}` }).toBe(true);
+    targetSession = await attachCdpTarget(cdp, popup.targetId);
+    const inspect = (fn, ...args) => targetSession.evaluate(fn, ...args);
     const diagnostic = '存在待裁决的登录框标记。此表单已暂停填充。';
     const focus = () => inspect(() => {
       const panel = [...document.querySelectorAll('.current-site details')].find(node =>
@@ -476,25 +570,193 @@ async function verifyDiagnosticNavigation(device) {
           panel?.contains(document.activeElement) === true,
       };
     });
-    await click('.current-site summary', '填充诊断');
+    const focusSummary = () => inspect(() => document.activeElement?.tagName === 'SUMMARY' &&
+      document.activeElement.textContent.trim() === '填充诊断');
+    await expect.poll(() => inspect(() => [...document.querySelectorAll('.current-site summary')]
+      .some(node => node.textContent.trim() === '填充诊断' && node.getClientRects().length > 0))).toBe(true);
+    assert(await tabToDom(focusSummary, targetSession.press), `${device.name}: Tab to 填充诊断`);
+    await targetSession.press(' ');
     await expect.poll(focus).toMatchObject({ opened: true, status: diagnostic });
-    await click('.current-site button', '前往裁决');
+    const focusGo = () => inspect(() => document.activeElement?.tagName === 'BUTTON' &&
+      document.activeElement.textContent.trim() === '前往裁决');
+    assert(await tabToDom(focusGo, targetSession.press), `${device.name}: Tab to 前往裁决`);
+    await targetSession.press('Enter');
     await expect.poll(() => inspect((origin, candidateIds) => {
       const summary = document.activeElement;
       const details = summary?.closest('.mark-review details');
       const candidates = details?.querySelector('.mark-comparison')?.textContent ?? '';
       return summary?.tagName === 'SUMMARY' && summary.textContent.trim() === `${origin} · 2 版` &&
         details?.open === true && candidateIds.every(id => candidates.includes(id));
-    }, origin, [fields.edge, fields.helium]), { message: `${device.name}: open and focus the matching candidate` }).toBe(true);
+    }, origin, candidateIds), { message: `${device.name}: open and focus the matching candidate` }).toBe(true);
+    const noOverflow = await inspect(() => ['main', '.mark-review', '.mark-comparison'].every(sel => {
+      const nodes = [...document.querySelectorAll(sel)];
+      return nodes.length > 0 && nodes.every(node => node.scrollWidth <= node.clientWidth + 1);
+    }));
+    assert.equal(noOverflow, true);
     const viewport = await inspect(() => ({ width: innerWidth, height: innerHeight }));
-    await click('.sync-conflicts button', '返回');
+    const focusBack = () => inspect(() => document.activeElement?.tagName === 'BUTTON' &&
+      document.activeElement.textContent.trim() === '返回' && !!document.activeElement.closest('.sync-conflicts'));
+    assert(await tabToDom(focusBack, targetSession.press, true), `${device.name}: Shift+Tab to 返回`);
+    await targetSession.press('Enter');
     await expect.poll(focus, { message: `${device.name}: return to the focused diagnostic action` })
       .toEqual({ opened: true, status: diagnostic, returned: true });
-    return { context: 'native-popup', viewport, candidateFocused: true, returnedToDiagnostic: true };
+    return { context: 'native-popup', viewport, candidateFocused: true, returnedToDiagnostic: true, noOverflow };
   } finally {
+    await targetSession?.detach();
     if (popup) await cdp.send('Target.closeTarget', { targetId: popup.targetId }).catch(() => undefined);
     await cdp.detach();
   }
+}
+
+async function verifySidePanel330(device, candidateIds, { localRestoreOnly = false } = {}) {
+  const { context, view, page, origin } = device;
+  const panelUrl = new URL('/sidepanel.html', view.url()).href;
+  const worker = context.serviceWorkers().find(item => item.url().endsWith('/background.js'));
+  const probeCdp = await context.browser().newBrowserCDPSession();
+  const beforeTargetIds = new Set((await probeCdp.send('Target.getTargets', { filter: [{ type: 'page' }] }))
+    .targetInfos.map(entry => entry.targetId));
+  await probeCdp.detach();
+  await view.bringToFront();
+  await view.reload();
+  await view.getByRole('button', { name: '打开浏览器侧栏', exact: true }).click();
+  let openedNative = false;
+  try {
+    await expect.poll(async () => (await worker.evaluate(url =>
+      chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'], documentUrls: [url] }), panelUrl)).length,
+    { timeout: 2500 }).toBe(1);
+    openedNative = true;
+  } catch { openedNative = false; }
+
+  if (openedNative) {
+    await page.bringToFront();
+    const cdp = await context.browser().newBrowserCDPSession();
+    let panelSession;
+    try {
+      let target;
+      await expect.poll(async () => {
+        const { targetInfos } = await cdp.send('Target.getTargets', { filter: [{ type: 'page' }] });
+        target = targetInfos.find(entry => entry.url === panelUrl && !beforeTargetIds.has(entry.targetId));
+        return !!target;
+      }).toBe(true);
+      panelSession = await attachCdpTarget(cdp, target.targetId);
+      await panelSession.send('Emulation.setDeviceMetricsOverride', { width: 330, height: 600, deviceScaleFactor: 1, mobile: false });
+      const viewport = await panelSession.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+      assert.deepEqual(viewport, { width: 330, height: 600 });
+      const diagnostic = '存在待裁决的登录框标记。此表单已暂停填充。';
+      const focusSummary = () => panelSession.evaluate(() => document.activeElement?.tagName === 'SUMMARY' &&
+        document.activeElement.textContent.trim() === '填充诊断');
+      await expect.poll(() => panelSession.evaluate(() => [...document.querySelectorAll('.current-site summary')]
+        .some(node => node.textContent.trim() === '填充诊断' && node.getClientRects().length > 0))).toBe(true);
+      assert(await tabToDom(focusSummary, panelSession.press));
+      await panelSession.press(' ');
+      await expect.poll(() => panelSession.evaluate(() => ({
+        opened: [...document.querySelectorAll('.current-site details')].find(node =>
+          node.querySelector('summary')?.textContent.trim() === '填充诊断')?.open === true,
+        status: [...document.querySelectorAll('.current-site details')].find(node =>
+          node.querySelector('summary')?.textContent.trim() === '填充诊断')?.querySelector('[role="status"]')?.textContent.trim(),
+      }))).toEqual({ opened: true, status: diagnostic });
+      const focusGo = () => panelSession.evaluate(() => document.activeElement?.tagName === 'BUTTON' &&
+        document.activeElement.textContent.trim() === '前往裁决');
+      assert(await tabToDom(focusGo, panelSession.press));
+      await panelSession.press('Enter');
+      await expect.poll(() => panelSession.evaluate((origin, candidateIds) => {
+        const summary = document.activeElement;
+        const details = summary?.closest('.mark-review details');
+        const candidates = details?.querySelector('.mark-comparison')?.textContent ?? '';
+        return summary?.tagName === 'SUMMARY' && summary.textContent.trim() === `${origin} · 2 版` &&
+          details?.open === true && candidateIds.every(id => candidates.includes(id));
+      }, origin, candidateIds)).toBe(true);
+      const noOverflow = await panelSession.evaluate(() => ['main', '.mark-review', '.mark-comparison'].every(sel => {
+        const nodes = [...document.querySelectorAll(sel)];
+        return nodes.length > 0 && nodes.every(node => node.scrollWidth <= node.clientWidth + 1);
+      }));
+      assert.equal(noOverflow, true, '330px sidepanel mark conflict view must have zero horizontal overflow');
+      const focusBack = () => panelSession.evaluate(() => document.activeElement?.tagName === 'BUTTON' &&
+        document.activeElement.textContent.trim() === '返回' && !!document.activeElement.closest('.sync-conflicts'));
+      assert(await tabToDom(focusBack, panelSession.press, true));
+      await panelSession.press('Enter');
+      await expect.poll(() => panelSession.evaluate(() => {
+        const panel = [...document.querySelectorAll('.current-site details')].find(node =>
+          node.querySelector('summary')?.textContent.trim() === '填充诊断');
+        return document.activeElement?.textContent.trim() === '前往裁决' && panel?.contains(document.activeElement) === true;
+      })).toBe(true);
+      await panelSession.evaluate(() => window.close()).catch(() => undefined);
+      return { context: 'native-sidepanel', viewport, candidateFocused: true, returnedFocus: true, noOverflow };
+    } finally {
+      await panelSession?.detach();
+      await cdp.detach();
+    }
+  }
+
+  // Fallback for headless environments where native sidePanel.open does not materialize a SIDE_PANEL target.
+  const panel = await context.newPage();
+  try {
+    await panel.setViewportSize({ width: 330, height: 600 });
+    await panel.goto(panelUrl);
+    const press = (key, shift = false) => panel.keyboard.press(shift ? `Shift+${key}` : key);
+    if (localRestoreOnly) {
+      const settingsBtn = panel.getByRole('button', { name: '设置', exact: true });
+      assert(await tabToDom(() => settingsBtn.evaluate(el => document.activeElement === el), press));
+      await panel.keyboard.press('Enter');
+      const markRow = panel.getByRole('button', { name: /登录框标记裁决/ });
+      assert(await tabToDom(() => markRow.evaluate(el => document.activeElement === el), press));
+      await panel.keyboard.press('Enter');
+    } else {
+      const reviewBtn = panel.getByRole('button', { name: '处理 1 项登录框标记冲突', exact: true });
+      assert(await tabToDom(() => reviewBtn.evaluate(el => document.activeElement === el), press));
+      await panel.keyboard.press('Enter');
+    }
+    const reviewHeading = panel.locator('.mark-review h2');
+    await expect(reviewHeading).toBeFocused();
+    const candidateSummary = panel.locator('.mark-review details summary').filter({ hasText: `${origin} · 2 版` });
+    assert(await tabToDom(() => candidateSummary.evaluate(el => document.activeElement === el), press));
+    await panel.keyboard.press(' ');
+    await expect(candidateSummary.locator('..')).toHaveAttribute('open', '');
+    await expect.poll(() => candidateSummary.evaluate((el, ids) => {
+      const text = el.closest('details')?.querySelector('.mark-comparison')?.textContent ?? '';
+      return ids.every(id => text.includes(id));
+    }, candidateIds)).toBe(true);
+    const noOverflow = await panel.evaluate(() => ['main', '.mark-review', '.mark-comparison'].every(sel => {
+      const nodes = [...document.querySelectorAll(sel)];
+      return nodes.length > 0 && nodes.every(node => node.scrollWidth <= node.clientWidth + 1);
+    }));
+    assert.equal(noOverflow, true, '330px sidepanel mark conflict view must have zero horizontal overflow');
+    const backBtn = panel.locator('.sync-conflicts').getByRole('button', { name: '返回', exact: true });
+    assert(await tabToDom(() => backBtn.evaluate(el => document.activeElement === el), press, true));
+    await panel.keyboard.press('Enter');
+    const expectedTrigger = localRestoreOnly
+      ? panel.getByRole('button', { name: /登录框标记裁决/ })
+      : panel.getByRole('button', { name: '处理 1 项登录框标记冲突', exact: true });
+    await expect(expectedTrigger).toBeFocused();
+    return { context: 'sidepanel-page-330', viewport: { width: 330, height: 600 }, candidateFocused: true, returnedFocus: true, noOverflow };
+  } finally { await panel.close(); }
+}
+
+async function verifyLocalRestoreConflict(archiveBytes, profiles, contextSet, fixture) {
+  const localTarget = await browser('edge', profiles, contextSet, fixture, 'local restore conflict target');
+  try {
+    await create(localTarget, targetMaster);
+    await markPassword(localTarget, fields.helium);
+    const req = { bytes: archiveBytes, password: backupPassword, proof: masterProof(targetMaster), includeMarks: true };
+    const preview = await localTarget.send({ type: 'preview-vaultpack', ...req });
+    assert.equal(preview.loginMarks?.present, true);
+    assert.equal(preview.loginMarks.conflicts, 1);
+    const imported = await localTarget.send({ type: 'import', ...req, stamp: preview.stamp });
+    assert.equal(imported.loginMarks.conflicts, 1);
+    const review = await controversies(localTarget);
+    assert.equal(review.conflicts.length, 1);
+    const page = await localTarget.current();
+    const diagnosis = await localTarget.send({
+      type: 'diagnose', page: { tabId: page.tabId, windowId: page.windowId, origin: localTarget.origin },
+    }, 'vault-autofill');
+    assert.equal(diagnosis.state, 'mark-conflict');
+    assert.equal(diagnosis.conflict, review.conflicts[0].ids[0]);
+    const popupNav = await verifyDiagnosticNavigation(localTarget, [fields.original, fields.helium]);
+    const sidePanel330 = await verifySidePanel330(localTarget, [fields.original, fields.helium], { localRestoreOnly: true });
+    const localScan = await scanLocal(localTarget);
+    assertLocalScan(localScan);
+    return { diagnosis: 'mark-conflict', popupNav, sidePanel330, localScan };
+  } finally { await localTarget.close(); }
 }
 
 async function verifyConflict(edge, helium, dav, original) {
@@ -539,6 +801,15 @@ async function verifyConflict(edge, helium, dav, original) {
   const scanDuringConflict = await scanLocal(edge);
   assertLocalScan(scanDuringConflict);
 
+  // Offline restart checkpoint (a1): pending conflict survives full browser restart before resolution.
+  await edge.relaunch();
+  assert.equal((await edge.send({ type: 'unlock', password: master })).unlocked, true);
+  const afterPendingRestart = await controversies(edge);
+  assert.equal(afterPendingRestart.conflicts.length, 1);
+  assert.deepEqual(afterPendingRestart.conflicts[0].ids, [original.id]);
+  assert.deepEqual(await marks(edge), []);
+  assertLocalScan(await scanLocal(edge));
+
   const diagnosticNavigation = {};
   for (const device of [edge, helium]) {
     const page = await device.current();
@@ -547,6 +818,9 @@ async function verifyConflict(edge, helium, dav, original) {
     assert.equal(diagnosis.state, 'mark-conflict');
     assert.equal(diagnosis.conflict, (await controversies(device)).conflicts[0].ids[0]);
     diagnosticNavigation[device.name] = await verifyDiagnosticNavigation(device);
+    if (device === helium) {
+      diagnosticNavigation.heliumSidePanel330 = await verifySidePanel330(helium, [fields.edge, fields.helium]);
+    }
     await noFill(device, fields.ordinary);
     await fill(device, fields.other);
     await expect(device.page.locator(`#${fields.ordinary}`)).toHaveValue('');
@@ -554,12 +828,19 @@ async function verifyConflict(edge, helium, dav, original) {
   }
 
   const keep = { id: original.id, index: row.versions.findIndex(mark => mark.fields.password.id === fields.edge) };
-  const decision = { type: 'login-mark-resolve', token: group.token, keep, adopt: true };
+  const decision = { type: 'login-mark-resolve', token: afterPendingRestart.conflicts[0].token, keep, adopt: true };
   await edge.send(decision);
   await assert.rejects(edge.send(decision), /重新预览/);
+  const prior = [...dav.objects.keys()].filter(key => versionRecord.test(key)).length;
+
+  // Offline restart checkpoint (a2): local resolution persists across restart before syncing.
+  await edge.relaunch();
+  assert.equal((await edge.send({ type: 'unlock', password: master })).unlocked, true);
+  assert.deepEqual((await controversies(edge)).conflicts, []);
   const [resolved] = await marks(edge);
   assert(resolved.enabled && !resolved.pending && resolved.fields.password.id === fields.edge);
-  const prior = [...dav.objects.keys()].filter(key => versionRecord.test(key)).length;
+  assertLocalScan(await scanLocal(edge));
+
   assert.equal((await sync(edge)).pending, false);
   assert([...dav.objects.keys()].filter(key => versionRecord.test(key)).length > prior);
   assert.equal((await sync(helium)).pending, false);
@@ -604,8 +885,33 @@ async function verifyHistory(edge, helium, dav, olderId) {
   await noFill(edge, fields.original);
   await helium.page.reload();
   await fill(helium, fields.original);
+
+  // Stale confirmation check (c): history preview invalidated after a newer remote version is published.
+  const latestHistory = await edge.send({ type: 'webdav-history' });
+  const priorEntry = latestHistory.find(entry => !entry.current);
+  assert(priorEntry, 'Expected a non-current history version for stale confirmation check');
+  const stalePreview = await edge.send({ type: 'webdav-history-preview', id: priorEntry.id, includeMarks: true });
+  await helium.send({ type: 'upsert', itemJson: JSON.stringify({
+    id: '', title: 'History stale version marker', data: { kind: 'login', username: 'synthetic', password: 'Synthetic-History-Stale#1', uris: [] },
+  }) });
+  assert.equal((await sync(helium)).pending, false);
+  await assert.rejects(edge.send({
+    type: 'webdav-history-restore', id: priorEntry.id, stamp: stalePreview.stamp, includeMarks: true, destination: 'remote', proof: masterProof(),
+  }), /重新预览/);
+  assert.equal((await sync(edge)).pending, false);
+  await assert.rejects(edge.send({
+    type: 'webdav-history-restore', id: priorEntry.id, stamp: stalePreview.stamp, includeMarks: true, destination: 'remote', proof: masterProof(),
+  }), /重新预览/);
+  const markerItem = (await edge.send({ type: 'list' })).find(item => item.title === 'History stale version marker');
+  assert(markerItem);
+  await edge.send({ type: 'trash', id: markerItem.id, trashed: true });
+  await edge.send({ type: 'delete', id: markerItem.id });
+  assert.equal((await sync(edge)).pending, false);
+  assert.equal((await sync(helium)).pending, false);
+
   return { defaultRetainedCurrentMark: true, optionBoundConfirmation: true, publishedNewVersion: true,
-    replaced: selected.loginMarks.changed, restoringDeviceAwaitsAdoption: true, peerAppliedPublishedVersion: true };
+    replaced: selected.loginMarks.changed, restoringDeviceAwaitsAdoption: true, peerAppliedPublishedVersion: true,
+    staleHistoryVersionRejected: true };
 }
 
 async function verifyDeletion(edge, helium) {
@@ -617,7 +923,115 @@ async function verifyDeletion(edge, helium) {
   assert.deepEqual(await marks(helium), []);
   await helium.page.reload();
   await noFill(helium, fields.original);
-  return { localAndRemoteDeleted: true };
+
+  // Offline restart checkpoint (b): deleted mark tombstone persists across restart and repeated pull.
+  await helium.relaunch();
+  assert.equal((await helium.send({ type: 'unlock', password: master })).unlocked, true);
+  assert.deepEqual(await marks(helium), []);
+  assertLocalScan(await scanLocal(helium));
+  assert.equal((await sync(helium)).pending, false);
+  assert.deepEqual(await marks(helium), []);
+  await noFill(helium, fields.original);
+  return { localAndRemoteDeleted: true, offlineRestartTombstoneIntact: true };
+}
+
+async function verifyKeepDeletionWorkbench(edge, helium) {
+  // Also prove a pure background mark addition (via peer sync, zero clicks on waiting tab) revokes an open inline menu.
+  await helium.page.reload();
+  await menuFor(helium, fields.ordinary);
+  const fresh = await markPassword(edge, fields.original);
+  assert.equal((await sync(edge)).pending, false);
+  assert.equal((await sync(helium)).pending, false);
+  await expect.poll(() => menuFrames(helium.page).length).toBe(0);
+  await expect(helium.page.locator(`#${fields.ordinary}`)).toHaveValue('');
+  const [peerFresh] = await marks(helium);
+  assert.equal(peerFresh?.id, fresh.id);
+
+  await markPassword(edge, fields.edge, fresh);
+  await helium.send({ type: 'mark-delete', page: await helium.current(), key: markKey(peerFresh) }, 'vault-autofill');
+  assert.equal((await sync(edge)).pending, false);
+  assert.equal((await sync(helium)).kind, 'conflicts');
+  assert.equal((await sync(edge)).kind, 'conflicts');
+
+  await edge.view.reload();
+  await edge.view.getByRole('button', { name: '密码库', exact: true }).click();
+  await edge.view.getByRole('button', { name: '处理 1 项登录框标记冲突', exact: true }).click();
+  const groupSummary = edge.view.locator('.mark-review details summary').filter({ hasText: '含删除' });
+  await expect(groupSummary).toBeVisible();
+  await groupSummary.click();
+  await edge.view.getByLabel('裁决登录框标记', { exact: true }).selectOption('delete');
+  const adoptCheckbox = edge.view.getByRole('checkbox', { name: '在本机采用所选标记', exact: true });
+  await expect(adoptCheckbox).toBeDisabled();
+  await edge.view.getByRole('button', { name: '确认裁决', exact: true }).click();
+  await expect(edge.view.locator('.mark-review [role="status"]').filter({ hasText: '已保留删除' })).toBeVisible();
+
+  assert.equal((await sync(edge)).pending, false);
+  assert.equal((await sync(helium)).pending, false);
+  assert.deepEqual(await marks(edge), []);
+  assert.deepEqual(await marks(helium), []);
+  assert.equal((await sync(edge)).pending, false);
+  assert.equal((await sync(helium)).pending, false);
+  assert.deepEqual(await marks(edge), []);
+  assert.deepEqual(await marks(helium), []);
+  await edge.page.reload();
+  await helium.page.reload();
+  await noFill(edge, fields.edge);
+  await noFill(helium, fields.original);
+  return { selectDeleteDisabledAdopt: true, noticeConfirmed: true, syncedDeletionAndTombstoneIntact: true };
+}
+
+async function verifyReadOnlyHistoryRestore(dav, recorder, profiles, contextSet, fixture) {
+  const reader = await browser('edge', profiles, contextSet, fixture, 'read-only history reader');
+  try {
+    await reader.send({ type: 'webdav-join', input: recorder.input, method: 'master', secret: master });
+    await reader.send({ type: 'set-autolock', minutes: null });
+    const options = await reader.send({ type: 'webdav-site-rules' });
+    if (options) await reader.send({ type: 'webdav-site-rules-choice', use: false, stamp: options.stamp });
+    assert.equal((await reader.send({ type: 'webdav-status' })).writeVerified, false);
+    assert.deepEqual(await marks(reader), []);
+
+    const versions = await reader.send({ type: 'webdav-history' });
+    let targetIndex = -1;
+    for (let i = 0; i < versions.length; i++) {
+      if (versions[i].current) continue;
+      const candidate = await reader.send({ type: 'webdav-history-preview', id: versions[i].id, includeMarks: true });
+      if (candidate.loginMarks?.present && candidate.loginMarks.added > 0) {
+        targetIndex = i;
+        break;
+      }
+    }
+    assert(targetIndex >= 0, 'Expected a restorable history version containing a login mark');
+
+    await reader.view.reload();
+    await reader.view.getByRole('button', { name: '设置', exact: true }).click();
+    await reader.view.getByRole('button', { name: /^网盘连接/ }).click();
+    await reader.view.getByRole('button', { name: '查看历史版本', exact: true }).click();
+    await expect(reader.view.getByRole('heading', { name: '网盘历史', exact: true })).toBeVisible();
+    const versionButtons = reader.view.locator('.sync-history-version');
+    await expect(versionButtons).toHaveCount(versions.length);
+    await versionButtons.nth(targetIndex).click();
+    await expect(reader.view.getByRole('heading', { name: '恢复预览', exact: true })).toBeVisible();
+    await expect(reader.view.getByText('此版本仅可恢复到本机。', { exact: true })).toBeVisible();
+    const includeMarksBox = reader.view.getByRole('checkbox', { name: '同时恢复登录框标记', exact: true });
+    await includeMarksBox.click();
+    await expect(includeMarksBox).toBeChecked();
+    await expect(reader.view.getByText('正在更新标记恢复预览…')).toHaveCount(0);
+    await reader.view.getByLabel('主密码', { exact: true }).fill(master);
+
+    const beforeRestoreReq = dav.requests.length;
+    await reader.view.getByRole('button', { name: '仅恢复到本机', exact: true }).click();
+    await expect(reader.view.getByRole('status').filter({ hasText: '历史已恢复到本机。' })).toBeVisible({ timeout: 20_000 });
+    await expect(reader.view.locator('.mark-restore')).toContainText('新增 1 条');
+    const writeMethods = new Set(['PUT', 'MOVE', 'DELETE', 'MKCOL']);
+    assert.deepEqual(dav.requests.slice(beforeRestoreReq).filter(req => writeMethods.has(req.method)), [],
+      'Read-only local history restore must make zero WebDAV write requests');
+
+    const [restoredMark] = await marks(reader);
+    assert(restoredMark && restoredMark.pending === true && restoredMark.enabled === false);
+    await reader.page.reload();
+    await noFill(reader, fields.original);
+    return { zeroWebDavWrites: true, noticeAndMarkSummaryVisible: true, restoredMarkPendingDisabled: true };
+  } finally { await reader.close(); }
 }
 
 async function create(device, secret) {
@@ -648,13 +1062,20 @@ async function main() {
     await create(edge, master);
     const original = await markPassword(edge, fields.original);
     const receiver = await browser('edge', profiles, contextSet, fixture, 'independent backup target');
+    let archiveBytes;
     try {
       await create(receiver, targetMaster);
-      report.backup = await verifyBackup(edge, receiver, original);
+      const backupReport = await verifyBackup(edge, receiver, original);
+      archiveBytes = backupReport.archiveBytes;
+      delete backupReport.archiveBytes;
+      report.backup = backupReport;
+      report.staleConfirmations = { ...backupReport.staleConfirmations };
       steps('credential backup and synthetic secret scan');
       await addCredential(edge, fixture.origin);
       report.credentialBackup = await verifyCredentialBackup(edge, receiver);
     } finally { await receiver.close(); }
+    steps('local-restore mark conflict diagnostics and 330px layout');
+    report.localRestoreConflict = await verifyLocalRestoreConflict(archiveBytes, profiles, contextSet, fixture);
     steps('whole-pack genesis and join');
     await edge.send({ type: 'webdav-create', input: recorder.input, masterPassword: master, deviceName: 'Wave Four Edge' });
     const root = dav.objects.get(rootRecord);
@@ -680,8 +1101,14 @@ async function main() {
     report.conflict = await verifyConflict(edge, helium, dav, original);
     steps('history preview, option binding and publication');
     report.history = await verifyHistory(edge, helium, dav, initialVersion);
+    report.staleConfirmations.historyVersionMutated = report.history.staleHistoryVersionRejected;
     steps('synchronized mark deletion');
     report.deletion = await verifyDeletion(edge, helium);
+    report.offlineRestartPersistence = true;
+    steps('workbench keep-deletion resolution');
+    report.keepDeletionWorkbench = await verifyKeepDeletionWorkbench(edge, helium);
+    steps('read-only local history restore with marks');
+    report.readOnlyHistoryRestore = await verifyReadOnlyHistoryRestore(dav, recorder, profiles, contextSet, fixture);
     steps('raw bytes and local persistence');
     const local = await Promise.all([scanLocal(edge), scanLocal(helium)]);
     for (const scan of local) assertLocalScan(scan);

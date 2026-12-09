@@ -292,7 +292,9 @@ export class AutofillController {
     let bound: Grant | undefined, disconnected = false;
     port.onDisconnect.addListener(() => {
       disconnected = true;
-      if (bound && !bound.staging && this.grants.get(token) === bound) this.consume(token);
+      if (!bound) return;
+      if (bound.inlinePort === port) bound.inlinePort = undefined;
+      if (!bound.staging && !bound.capture && this.grants.get(token) === bound) this.consume(token);
     });
     const connection = ready.then(async () => {
       const grant = await this.grant(token, sender);
@@ -458,15 +460,22 @@ export class AutofillController {
     try { return await diagnoseCurrentPage(this.vault, message.page, sender, current); }
     finally { if (current()) this.inspecting.delete(tabId); }
   }
-  private async source(sender: Sender): Promise<FillSource> {
+  private async source(sender: Sender, allowSameOriginCapture = false): Promise<FillSource> {
     if (sender.id !== browser.runtime.id || !Number.isInteger(sender.tab?.id) || !Number.isInteger(sender.frameId) || !sender.documentId) {
       throw new Error('无法确认网页来源。');
     }
     const url = webUrl(sender.url);
     if (sender.origin !== url.origin || !sender.tab?.url) throw new Error('网页来源不一致。');
+    const senderTop = webUrl(sender.tab.url);
     const tab = await browser.tabs.get(sender.tab.id!);
     const top = webUrl(tab.url);
-    if (top.href !== webUrl(sender.tab.url).href || (sender.frameId === 0 && top.href !== url.href)) throw new Error('网页已导航，请重新点击填充。');
+    if (allowSameOriginCapture && sender.frameId === 0) {
+      if (senderTop.origin !== url.origin || top.origin !== url.origin) {
+        throw new Error('网页已导航，已取消保存提示。');
+      }
+      return { tabId: tab.id!, frameId: 0, documentId: sender.documentId, url: url.href, topUrl: url.href };
+    }
+    if (top.href !== senderTop.href || (sender.frameId === 0 && top.href !== url.href)) throw new Error('网页已导航，请重新点击填充。');
     return { tabId: tab.id!, frameId: sender.frameId!, documentId: sender.documentId, url: url.href, topUrl: top.href };
   }
   private sameSource(a: FillSource, b: FillSource) {
@@ -489,8 +498,9 @@ export class AutofillController {
     if (this.grants.get(token) !== grant || grant.source !== source || grant.expires <= Date.now() ||
         (grant.menuDocument && grant.menuDocument !== sender.documentId)) throw new Error('填充窗口已失效，请重新点击网页中的锁图标。');
     const windowId = grant.inlineWindow ?? grant.continuedWindow ?? grant.stagedWindow;
-    if (webUrl(tab.url).href !== grant.source.topUrl || windowId !== undefined && (tab.windowId !== windowId || !tab.active)) {
-      this.consume(token);
+    const currentTop = webUrl(tab.url);
+    if (currentTop.href !== grant.source.topUrl || windowId !== undefined && (tab.windowId !== windowId || !tab.active)) {
+      if (!grant.capture || currentTop.origin !== webUrl(grant.source.topUrl).origin) this.consume(token);
       throw new Error('网页已导航或切换，已取消填充。');
     }
     grant.menuDocument = sender.documentId;
@@ -551,7 +561,7 @@ export class AutofillController {
         sender.id === browser.runtime.id && Number.isInteger(sender.tab?.id)
         ? { url: webUrl(sender.url), capture: message.type === 'capture', manual, windowId: sender.tab!.windowId } : undefined;
       if (action) this.actions.set(sender.tab!.id!, action);
-      const source = await this.source(sender);
+      const source = await this.source(sender, message.type === 'capture');
       const settings = await this.settings();
       const flags = resolveSiteFlags(settings.sites, webUrl(source.url));
       if (message.type === 'flags') return flags;
@@ -564,7 +574,10 @@ export class AutofillController {
               grant.source.frameId === 0 && source.frameId === 0) &&
             webUrl(grant.source.url).origin === webUrl(source.url).origin &&
             webUrl(grant.source.topUrl).origin === webUrl(source.topUrl).origin && !flags.saveDisabled) {
+            const previousPort = grant.inlinePort;
+            grant.inlinePort = undefined;
             grant.source = source; grant.menuDocument = undefined; grant.capture.target = undefined;
+            try { previousPort?.disconnect(); } catch { /* Previous document may already be unloading. */ }
             return { token };
           }
         }

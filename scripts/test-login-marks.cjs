@@ -529,6 +529,103 @@ async function run(name, primary, secondary, buildHash) {
     await expect(page.locator('#step-two')).toHaveValue(password);
     await expect(page.locator(fillHost)).toHaveCount(0);
     await noSubmittedForm();
+
+    stage('mark changes and deletion revoke waiting auth and staged continuation');
+    const currentPage = async () => {
+      await page.bringToFront();
+      return vault.evaluate(async url => {
+        const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        if (active?.url !== url || active.id == null) throw new Error('The fixture tab is not active');
+        return { tabId: active.id, windowId: active.windowId, url };
+      }, page.url());
+    };
+    const marksOnPage = async () => vault.evaluate(async page => {
+      const reply = await chrome.runtime.sendMessage({ target: 'vault-autofill', type: 'mark-manage', page });
+      if (!reply?.ok) throw new Error(reply?.error ?? 'mark-manage failed');
+      return reply.value.marks;
+    }, await currentPage());
+    const keyOf = mark => `${mark.id}:${mark.revision}:${mark.contentId ?? ''}:${mark.pending ? 'pending' : mark.enabled ? 'enabled' : 'disabled'}`;
+    const enableMark = async (mark, enabled) => vault.evaluate(async ({ page, key, enabled }) => {
+      const reply = await chrome.runtime.sendMessage({ target: 'vault-autofill', type: 'mark-enable', page, key, enabled });
+      if (!reply?.ok) throw new Error(reply?.error ?? 'mark-enable failed');
+      return reply.value.marks;
+    }, { page: await currentPage(), key: keyOf(mark), enabled });
+    const deleteMark = async mark => vault.evaluate(async ({ page, key }) => {
+      const reply = await chrome.runtime.sendMessage({ target: 'vault-autofill', type: 'mark-delete', page, key });
+      if (!reply?.ok) throw new Error(reply?.error ?? 'mark-delete failed');
+      return reply.value.marks;
+    }, { page: await currentPage(), key: keyOf(mark) });
+    const openProtectedPrompt = async field => {
+      const promptMenu = await openMenu(page, field);
+      await promptMenu.getByRole('button', { name: /Fixture protected/ }).click();
+      await expect(promptMenu.getByLabel('本机 PIN', { exact: true })).toBeFocused();
+      return promptMenu;
+    };
+    const markChangesRevokeWaitingAuth = { added: false, changed: false, deleted: false };
+
+    // 1. Waiting reprompt prompt on /gate revoked by mark change, deletion, and addition.
+    await page.goto(`${primary.origin}/gate`);
+    const gateMark = (await marksOnPage()).find(entry => entry.fields.password?.id === 'new-pin');
+    assert(gateMark);
+    const changedPrompt = await openProtectedPrompt('#new-pin');
+    const disabledGateMarks = await enableMark(gateMark, false);
+    await expect.poll(() => changedPrompt.isDetached()).toBe(true);
+    await expect(page.locator('#new-pin')).toHaveValue('');
+    await expect(page.locator('#badge')).toHaveValue('');
+    const enabledGateMarks = await enableMark(disabledGateMarks.find(entry => entry.id === gateMark.id), true);
+
+    const activeGateMark = enabledGateMarks.find(entry => entry.id === gateMark.id);
+    assert(activeGateMark);
+    const deletedPrompt = await openProtectedPrompt('#new-pin');
+    await deleteMark(activeGateMark);
+    await expect.poll(() => deletedPrompt.isDetached()).toBe(true);
+    await expect(page.locator('#new-pin')).toHaveValue('');
+    await expect(page.locator('#badge')).toHaveValue('');
+
+    // With /gate unmarked, #spare-pass is an ordinary password input; adding a new mark revokes its waiting prompt.
+    const addedPrompt = await openProtectedPrompt('#spare-pass');
+    await saveField('#new-pin', '密码');
+    await expect.poll(() => addedPrompt.isDetached()).toBe(true);
+    await expect(page.locator('#spare-pass')).toHaveValue('');
+    await expect(page.locator('#new-pin')).toHaveValue('');
+    await expect(page.locator('#badge')).toHaveValue('');
+
+    // 2. Five-second staged login continuation on /steps revoked by mark change, add, and deletion.
+    const expectStagedRevoked = async () => {
+      await page.locator('#next').click();
+      await expect(page.locator('#step-two')).toHaveCount(1);
+      await new Promise(resolve => setTimeout(resolve, 600));
+      await expect(page.locator('#step-two')).toHaveValue('');
+      await expect(page.locator(fillHost)).toHaveCount(0);
+      await noSubmittedForm();
+    };
+    await page.goto(`${primary.origin}/steps`);
+    const stepTwoMark = (await marksOnPage()).find(entry => entry.fields.password?.id === 'step-two');
+    assert(stepTwoMark);
+    await filledFirstStep();
+    const disabledStepMarks = await enableMark(stepTwoMark, false);
+    await expectStagedRevoked();
+    markChangesRevokeWaitingAuth.changed = true;
+    await enableMark(disabledStepMarks.find(entry => entry.id === stepTwoMark.id), true);
+
+    await page.goto(`${primary.origin}/steps`);
+    const otherMark = (await marksOnPage()).find(entry => entry.fields.username?.id === 'other-badge');
+    if (otherMark) await deleteMark(otherMark);
+    await page.reload();
+    await filledFirstStep();
+    await saveField('#other-badge', '用户名');
+    await expectStagedRevoked();
+    markChangesRevokeWaitingAuth.added = true;
+
+    await page.goto(`${primary.origin}/steps`);
+    const liveStepTwoMark = (await marksOnPage()).find(entry => entry.fields.password?.id === 'step-two');
+    assert(liveStepTwoMark);
+    await filledFirstStep();
+    await deleteMark(liveStepTwoMark);
+    await expectStagedRevoked();
+    markChangesRevokeWaitingAuth.deleted = true;
+    assert.deepEqual(markChangesRevokeWaitingAuth, { added: true, changed: true, deleted: true });
+
     if (!headless) {
       stage('native SidePanel marking entry');
       await page.goto(`${primary.origin}/gate`);
@@ -544,7 +641,8 @@ async function run(name, primary, secondary, buildHash) {
       selectedRoles: ['username', 'password', 'otp'], noAutofillBeforeUse: true, protectedFill: true, protectedPinFocused: true,
       unmarkedFieldsUntouched: true, firstFocusAfterNavigation: true, ambiguityRejected: true, hiddenFallbackRejected: true,
       routeAndPortIsolated: true, partialFillWarned: true, separateFormsAndSteps: true,
-      markedSameFormContinuation: true, lockedThenMarkedContinuation: true, changedOrUnmarkedTargetsRejected: true, errors };
+      markedSameFormContinuation: true, lockedThenMarkedContinuation: true, changedOrUnmarkedTargetsRejected: true,
+      markChangesRevokeWaitingAuth, errors };
     await fs.writeFile(path.join(output, `login-marks-${name}.json`), JSON.stringify(report, null, 2) + '\n');
     console.log(JSON.stringify(report));
   } catch (error) {
